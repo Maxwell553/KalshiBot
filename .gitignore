@@ -1,0 +1,35 @@
+# Secrets & credentials - NEVER commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Kill switch trigger file
+KILL_SWITCH
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Collected runtime data & logs
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.parquet
+logs/
+*.log
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
