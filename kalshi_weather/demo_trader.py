@@ -167,6 +167,18 @@ def select_capital_recycle_candidates(
     return candidates
 
 
+def _passive_exit_expiry(close_iso: str | None, buffer_minutes: int) -> int | None:
+    """Don't re-post canceled exits. Measure from submission, not cycle start."""
+    try:
+        close = datetime.fromisoformat(close_iso or "")
+        if close.tzinfo is None:
+            return None
+        cutoff = int(close.timestamp()) - 60 * buffer_minutes
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return cutoff if cutoff > time.time() + 5 else None
+
+
 def _order_age_minutes(created_iso: str | None, now: datetime) -> float:
     if not created_iso:
         return 0.0
@@ -1359,6 +1371,11 @@ class DemoTrader:
 
                 # --- $0-Fee, $0-Collateral Passive Closing Ladder (3 Modes, 100% Pure-Model Priced) ---
                 existing_closes = resting_by_ticker.get(tk, [])
+                tp_expiry = _passive_exit_expiry(
+                    close_by_ticker.get(tk), self.settings.strategy.min_minutes_to_close
+                )
+                if tp_expiry is None:
+                    continue
                 tp_mode = ""
                 target_tp_yes = 0.0
                 valid_tp = False
@@ -1435,7 +1452,9 @@ class DemoTrader:
                             and (best_yes_ask is None or target_tp_yes < best_yes_ask)
                         )
 
-                has_good_tp = False
+                # A cancel may race a fill. Reconcile quantity on the next cycle
+                # before placing any replacement, even on a successful cancel.
+                had_resting_order = bool(existing_closes)
                 for ro in list(existing_closes):
                     roid = str(ro.get("order_id") or "")
                     ro_px = parse_float(ro.get("yes_price_dollars") or ro.get("price"))
@@ -1451,10 +1470,8 @@ class DemoTrader:
                             self.demo_client.cancel_order(order_id=roid, market_ticker=tk)
                             summary.orders_canceled += 1
                             existing_closes.remove(ro)
-                        except Exception:
-                            pass
-                    else:
-                        has_good_tp = True
+                        except Exception as exc:
+                            logger.warning("Unconfirmed passive exit cancel on %s: %s", tk, exc)
 
                 # Reserve >=45% of max_orders_per_hour strictly for urgent AUTO-EXITs & Step C entries
                 # so resting $0-collateral passive TP orders can NEVER starve high-EV entries or salvage.
@@ -1465,7 +1482,7 @@ class DemoTrader:
                 if (
                     valid_tp
                     and worth_passive_slot
-                    and not has_good_tp
+                    and not had_resting_order
                     and passive_submitted_this_cycle < 3
                     and hourly_orders_used < passive_slot_cap
                 ):
@@ -1486,6 +1503,7 @@ class DemoTrader:
                             post_only=True,
                             reduce_only=False,
                             safety_ctx=tp_ctx,
+                            expiration_time=tp_expiry,
                         )
                         hourly_orders_used += 1
                         passive_submitted_this_cycle += 1
