@@ -2,7 +2,6 @@
 .env
 .env.*
 !.env.example
-!.env.live.example
 !.env.cost.example
 *.pem
 *.key
