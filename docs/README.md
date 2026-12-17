@@ -20,3 +20,4 @@
 - [Tests](../tests/README.md) maps behavior to focused checks.
 - [Research](../research/README.md) maps audits to inputs and expected outputs.
 - [December 2026 scaling handoff](history/2026-12-16-scaling.md) preserves historical experiments and assumptions.
+- [December 17, 2026 strategy & backtest milestones](history/2026-12-17-strategy-improvements.md) documents the parametric Student-t model, diversified 10/40 sizing, real public trade-tape benchmarks, and live-trader transfer architecture.

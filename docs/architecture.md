@@ -18,7 +18,7 @@ Suppose an observation describes 10:00, first arrives at 10:07 and is corrected 
 
 ## 3. Price and size
 
-The [model](../kalshi_weather/model.py) estimates probabilities. [Strategy](../kalshi_weather/strategy.py) compares them with the book and [fee schedule](../kalshi_weather/fees.py), then sizes a candidate. [Backtests](../kalshi_weather/backtest.py) replay historical inputs. Keep diagnostics, forward evidence and real fills distinct.
+The [model](../kalshi_weather/model.py) estimates probabilities and, for complete temperature partitions, can fit a 2-parameter Student-t market distribution (`fit_parametric_market_temp_probs`) pooled with physical meteorology and a DSM-pinned-tail guard. [Strategy](../kalshi_weather/strategy.py) compares them with the book and [fee schedule](../kalshi_weather/fees.py), then sizes a candidate while [Trader](../kalshi_weather/demo_trader.py) (and its production subclass [LiveTrader](../kalshi_weather/live_trader.py)) ranks proposals by causal activity-weighted return on capital. [Backtests](../kalshi_weather/backtest.py) and the [real public trade-tape benchmark](../kalshi_weather/tape_backtest.py) replay historical inputs. Keep diagnostics, forward evidence and real fills distinct.
 
 For a maker ask selling YES at $0.20, each whole contract has $0.80 of downside before fees. A 100-contract order reserves $80. If 30 fill and the remaining 70 are confirmed canceled, $24 stays exposed and $56 becomes available. The [pilot tests](../tests/test_cost_pilot.py) exercise this sequence across a restart.
 

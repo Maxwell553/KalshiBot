@@ -11,6 +11,7 @@ The general form is `python -m kalshi_weather [--env-file PATH] COMMAND [OPTIONS
 | `check-safety` | Validate venue configuration and startup guards |
 | `report`, `demo-report`, `live-report` | Inspect the corresponding data or account ledger |
 | `backtest`, `scale-backtest` | Evaluate historical decisions and capacity assumptions |
+| `python -m kalshi_weather.tape_backtest` | Replay strategy against recorded Kalshi public trade prints with Dev/Holdout split, stress scenarios and future-invariance audit |
 | `lockbox`, `graduation-status` | Review or manage forward evidence and promotion criteria |
 | `cost-pilot`, `cost-pilot --report` | Check local configuration or read stored measurement receipts |
 

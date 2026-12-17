@@ -8,7 +8,7 @@ From the repository root, run `python -m pytest -v`. For a focused run, append o
 | --- | --- |
 | Venue locks, kill switch and risk checks | [Safety](test_safety.py), [trial](test_trial100.py) |
 | Weather timing and revisions | [Observation cutoffs](test_observation_cutoffs.py), [MOS revisions](test_mos_revision_history.py), [forecast receipts](test_forecast_receipts.py) |
-| Historical decisions | [Model and backtest](test_model_and_backtest.py), [as-of replay](test_asof_replay.py) |
+| Historical decisions | [Model and backtest](test_model_and_backtest.py), [as-of replay](test_asof_replay.py), [parametric model](test_parametric_model_and_replay.py), [real-tape benchmark](test_tape_backtest.py) |
 | Order states, duplicate submissions and expiry | [Transitions](test_order_transition.py), [receipts](test_order_receipts.py), [order history](test_pilot_order_history.py) |
 | Demo cancellations and history | [Integrity](test_cancel_integrity.py), [gap activity](test_gap_activity.py), [recovery](test_cancel_recovery.py) |
 | Streams, disconnects and workers | [WebSocket protection](test_ws_protection.py), [workers](test_pilot_workers.py) |

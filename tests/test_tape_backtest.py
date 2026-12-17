@@ -139,3 +139,44 @@ def test_real_tape_portfolio_future_observation_invariance() -> None:
     assert res["fills"] == 3
     assert res["wins"] == 3
     assert res["net_dollars"] > 0.0
+
+
+def test_live_trader_inherits_parametric_model_activity_ranking_and_diversified_concurrency(tmp_path) -> None:
+    """Verify Milestone 1 & 2 improvements transfer directly to LiveTrader while preserving prod locks."""
+    from kalshi_weather.config import BotSettings, LIVE_PRODUCTION_CONFIRM_PHRASE, SafetyLimits
+    from kalshi_weather.demo_trader import DemoTrader
+    from kalshi_weather.live_trader import LiveTrader, assert_production_execution
+    from kalshi_weather.safety import SafetyViolationError
+    import pytest
+
+    assert issubclass(LiveTrader, DemoTrader)
+
+    # Without two-key confirmation, production execution is still strictly refused
+    demo_settings = BotSettings(
+        _env_file=None,
+        db_path=tmp_path / "live_dry.sqlite",
+        enable_diversified_maker=True,
+    )
+    with pytest.raises(SafetyViolationError):
+        assert_production_execution(demo_settings, dry_run=True)
+
+    # Dry-run LiveTrader with production settings inherits _prev_vols and diversified concurrency flag
+    prod_settings = BotSettings(
+        _env_file=None,
+        db_path=tmp_path / "live_dry.sqlite",
+        trading_base_url="https://external-api.kalshi.com/trade-api/v2",
+        market_data_base_url="https://external-api.kalshi.com/trade-api/v2",
+        enable_diversified_maker=True,
+        safety=SafetyLimits(
+            _env_file=None,
+            trading_env="production",
+            live_production_confirmation=LIVE_PRODUCTION_CONFIRM_PHRASE,
+            max_single_market_exposure_dollars=15.0,
+        ),
+        strategy=StrategyConfig(_env_file=None, ladder_levels=2),
+    )
+    with LiveTrader(prod_settings, dry_run=True, verify_clock=False) as lt:
+        assert hasattr(lt, "_prev_vols")
+        assert isinstance(lt._prev_vols, dict)
+        assert lt.settings.enable_diversified_maker is True
+        assert lt.settings.strategy.ladder_levels == 2
