@@ -14,6 +14,8 @@ from typing import Any
 from kalshi_weather.config import BotSettings
 from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
 from kalshi_weather.safety import ProcessLock
+from kalshi_weather import settlement_queue
+from kalshi_weather.market_receipts import MarketPass
 from kalshi_weather.stations import (
     build_target_key,
     make_station_mapping,
@@ -237,14 +239,18 @@ class Stage1Collector:
 
         total_markets = 0
         total_obs = 0
+        receipts = MarketPass(self.storage.conn, ts)
 
         for series_ticker in tickers:
             try:
+                requested_at = datetime.now(timezone.utc).isoformat()
                 markets = self.kalshi.list_markets(
                     series_ticker=series_ticker,
                     status="open",
                     limit=200,
                 )
+                received_at = datetime.now(timezone.utc).isoformat()
+                receipts.received(series_ticker, markets, requested_at, received_at)
             except Exception as exc:
                 logger.error("Failed fetching open markets for %s: %s", series_ticker, exc)
                 continue
@@ -319,6 +325,7 @@ class Stage1Collector:
             inserted = self.storage.insert_market_snapshots(snapshot_rows)
             total_markets += inserted
 
+        receipts.finish(len(tickers), total_markets)
         logger.info(
             "Market snapshot pass complete: %d snapshots inserted, %d orderbooks fetched",
             total_markets,
@@ -581,7 +588,8 @@ class Stage1Collector:
         limit_per_series: int = 50,
     ) -> int:
         """Fetch recently settled Kalshi markets and record official expiration values."""
-        tickers = series_tickers or self.storage.get_active_series_tickers()
+        pending = settlement_queue.by_series(self.storage.conn)
+        tickers = series_tickers or list(dict.fromkeys([*self.storage.get_active_series_tickers(), *pending]))
         total_upserted = 0
 
         for series_ticker in tickers:
@@ -594,8 +602,11 @@ class Stage1Collector:
                 )
             except Exception as exc:
                 logger.warning("Settled markets fetch failed for %s: %s", series_ticker, exc)
-                continue
+                settled = []
 
+            if pending.get(series_ticker):
+                settled = settlement_queue.recover(self.kalshi, self.storage, series_ticker,
+                                                    pending[series_ticker], settled)
             if not settled:
                 continue
 

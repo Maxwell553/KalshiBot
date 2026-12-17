@@ -2,6 +2,8 @@
 
 A Python research, probability modeling, and demo trading framework for Kalshi daily weather markets (daily high temperature, daily low temperature, and daily rain).
 
+**[Isolated $100 execution-cost pilot](COST_PILOT.md)** can place real orders only with an explicit production configuration and execution flag. The example remains unarmed. The pilot accepts the risk of losing the entire $100 and has no profitability prerequisite.
+
 **Current Status:**
 - **Stage 1 (Read-Only Data Collector):** Implemented & verified live.
 - **Stage 2 (Probability Model, Exact Fees & Out-of-Sample Backtest):** Implemented & verified (`kalshi_weather/fees.py`, `kalshi_weather/model.py`, `kalshi_weather/backtest.py`).
@@ -17,7 +19,8 @@ All safety invariants are implemented in `kalshi_weather/config.py` and `kalshi_
    - `KALSHI_TRADING_BASE_URL` defaults to Kalshi's official recommended demo host:
      `https://external-api.demo.kalshi.co/trade-api/v2`
      (also accepted: legacy demo host `https://demo-api.kalshi.co/trade-api/v2`).
-   - Startup checks refuse to initialize any order-placing component if the scheme is not `https`, if embedded URL credentials exist, or if the hostname is not in the strict demo allowlist.
+   - `demo-trade` and `DemoTrader` require a demo profile and the demo V2 endpoint even when the production settings are present. The guard binds each client to the endpoint chosen at startup. Switching environments requires a separate client and guard.
+   - `check-safety` only validates configuration. `prod-readiness` only checks engineering health. Neither command authorizes spending or establishes profitability. The lower-level authenticated client still supports the two-key production configuration. Treat those credentials as sensitive. The separate `cancel-all` command targets the configured environment and can cancel orders with the kill switch engaged.
 2. **Production Public Market Data Only (Read-Only, No Login)**
    - Stage 1 uses `KALSHI_MARKET_DATA_BASE_URL=https://external-api.kalshi.com/trade-api/v2` exclusively via `GET` requests with **no authentication headers**.
    - Demo-environment prices and liquidity do not reflect real production books, so research/collection uses public production market data while Stage 3 execution will target demo only.

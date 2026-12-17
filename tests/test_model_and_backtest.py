@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from unittest.mock import patch
 
 from kalshi_weather.backtest import brier_score, calibration_bins, log_loss
 from kalshi_weather.model import (
@@ -14,6 +15,13 @@ from kalshi_weather.model import (
     price_rain_probability,
     price_temperature_brackets,
 )
+
+
+def _insert_timely_observations(store, rows):
+    """Simulate timely arrival at ingestion, without backdating stored evidence."""
+    for row in rows:
+        with patch("kalshi_weather.storage.utc_now_iso", return_value=row["obs_time_utc"]):
+            store.insert_nws_observations([row])
 
 
 def _sample_nyc_brackets() -> list[BracketSpec]:
@@ -220,7 +228,7 @@ def test_remaining_day_nowcast_asos_persistence_anchoring(tmp_path) -> None:
 
     st = WeatherStorage(tmp_path / "nowcast.sqlite")
     # Insert live 0.1°C ASOS obs at 15:51Z: T0172 = +17.2°C = 62.96°F (+3.0°F warmer than HRRR's 60.0°F!)
-    st.insert_nws_observations(
+    _insert_timely_observations(st,
         [
             {
                 "station_icao": "KNYC",
@@ -256,6 +264,12 @@ def test_remaining_day_nowcast_asos_persistence_anchoring(tmp_path) -> None:
         },
         daily_summaries=[],
     )
+    st.conn.execute("UPDATE open_meteo_runs SET fetched_at='2026-12-16T15:58:00Z'")
+    missing, _ = load_remaining_day_nowcast_extreme(
+        st.conn, station_icao="KNYC", target_date_lst="2026-12-16", metric="high",
+        as_of_utc="2026-12-16T15:57:00Z", tz_name="America/New_York",
+    )
+    assert missing is None
     rem_hi, hrs_left = load_remaining_day_nowcast_extreme(
         st.conn,
         station_icao="KNYC",
@@ -280,7 +294,7 @@ def test_exact_asos_ignores_coarse_whole_c_rounding_ghost(tmp_path) -> None:
 
     # Case 1: Within ±0.5°C (±0.9°F) quantization band (10.6°C=51.08°F exact vs 11°C=51.8°F coarse)
     st = WeatherStorage(tmp_path / "kphl_ghost.sqlite")
-    st.insert_nws_observations(
+    _insert_timely_observations(st,
         [
             {
                 "station_icao": "KPHL",
@@ -313,7 +327,7 @@ def test_exact_asos_ignores_coarse_whole_c_rounding_ghost(tmp_path) -> None:
 
     # Case 2: Genuine > 0.9°F sub-hourly excursion (50.0°F exact vs 51.8°F coarse -> captured, not exact)
     st2 = WeatherStorage(tmp_path / "kphl_excursion.sqlite")
-    st2.insert_nws_observations(
+    _insert_timely_observations(st2,
         [
             {
                 "station_icao": "KPHL",
@@ -353,7 +367,7 @@ def test_dsm_supersedes_pre_dsm_coarse_rounding_ghost(tmp_path) -> None:
     from kalshi_weather.storage import WeatherStorage
 
     st = WeatherStorage(tmp_path / "kphl_dsm.sqlite")
-    st.insert_nws_observations(
+    _insert_timely_observations(st,
         [
             {
                 "station_icao": "KPHL",
@@ -440,7 +454,7 @@ def test_dsm_supersedes_pre_dsm_coarse_rounding_ghost(tmp_path) -> None:
     assert probs["B52.5"] <= 0.025
 
     # Post-DSM warming at 18:00Z (13:00 LST > 08:00 LST) is still captured!
-    st.insert_nws_observations(
+    _insert_timely_observations(st,
         [
             {
                 "station_icao": "KPHL",
@@ -590,7 +604,18 @@ def test_rolling_model_station_biases_strictly_zero_lookahead(tmp_path) -> None:
             for d in (1, 2, 3, 4, 5)
         ]
     )
-    biases = load_rolling_model_station_biases(st.conn, before_date_lst="2026-12-05")
+    st.conn.execute("""INSERT INTO station_mappings
+        (target_key,series_ticker,city_name,icao_station,timezone,latitude,longitude,settlement_source,
+         rules_excerpt,is_non_obvious_station,dst_lst_note,verified_at)
+        VALUES ('KXHIGHNY','KXHIGHNY','New York','KNYC','America/New_York',40.78,-73.97,
+                'NWS CLI','Central Park',0,'LST','2026-11-01T00:00:00Z')""")
+    st.conn.execute("UPDATE historical_cli_daily SET fetched_at='2026-12-05T11:00:00Z'")
+    st.conn.execute("UPDATE historical_model_daily SET fetched_at='2026-12-05T11:30:00Z'")
+    assert not load_rolling_model_station_biases(st.conn, before_date_lst="2026-12-05")
+    assert not load_rolling_model_station_biases(
+        st.conn, before_date_lst="2026-12-05", as_of_utc="2026-12-05T11:30:00Z")
+    biases = load_rolling_model_station_biases(
+        st.conn, before_date_lst="2026-12-05", as_of_utc="2026-12-05T12:00:00Z")
     # 4 prior days at +2.0°F with shrinkage_n=5 -> 2.0 * (4/9) = +0.889°F (zero leakage from Dec 5!)
     assert abs(biases[("KNYC", "high")]["ecmwf_aifs025_single"] - 0.889) < 0.01
     assert abs(biases[("KNYC", "low")]["ecmwf_aifs025_single"] - (-0.444)) < 0.01
@@ -645,7 +670,7 @@ def test_asos_sensor_spike_filter_rejects_corrupted_readings(tmp_path) -> None:
     from kalshi_weather.storage import WeatherStorage
 
     st = WeatherStorage(tmp_path / "obs_spike.sqlite")
-    st.insert_nws_observations(
+    _insert_timely_observations(st,
         [
             {"station_icao": "KDCA", "obs_time_utc": "2026-12-14T10:52:00Z", "fetched_at": "2026-12-14T10:54:00Z", "temp_f": 38.5, "raw_metar": "KDCA RMK T0036"},
             {"station_icao": "KDCA", "obs_time_utc": "2026-12-14T11:52:00Z", "fetched_at": "2026-12-14T11:54:00Z", "temp_f": -77.8, "raw_metar": "KDCA RMK CORRUPT"},

@@ -1,0 +1,672 @@
+"""Production runner with mandatory pilot review and read-only smoke checks.
+
+Strictly isolated from `demo-trade` / `DemoTrader`:
+- `DemoTrader` continues to refuse `trading_env != "demo"` via `assert_demo_execution`.
+- `LiveTrader` refuses `trading_env != "production"`, requires the two-key production lock
+  (`KALSHI_TRADING_ENV=production` + `KALSHI_ALLOW_LIVE_PRODUCTION_TRADING=I_UNDERSTAND_REAL_MONEY_RISK`
+  + official Kalshi production HTTPS V2 host), forbids demo-only oracle/mirror flags, verifies
+  host clock sync against Kalshi's ±30s auth window, cancels all resting orders on stop/error,
+  and dispatches optional webhook alerts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import stat
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from kalshi_weather import order_receipts, order_transitions
+from kalshi_weather.config import BotSettings, LIVE_PRODUCTION_CONFIRM_PHRASE
+from kalshi_weather.demo_trader import (
+    DemoCycleSummary,
+    DemoTrader,
+    run_production_readiness_audit,
+)
+from kalshi_weather.kalshi_demo import KalshiDemoClient
+from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
+from kalshi_weather.kalshi_ws import KalshiWebSocketClient
+from kalshi_weather.model import CalibrationParams
+from kalshi_weather.pilot100 import launch_review
+from kalshi_weather.pilot100.policy import LIMITS
+from kalshi_weather.ops import AlertConfig, AlertDispatcher, check_clock_sync
+from kalshi_weather.safety import (
+    OrderSafetyContext,
+    ProcessLock,
+    SafetyGuard,
+    SafetyViolationError,
+    assert_trading_url_allowed,
+)
+from kalshi_weather.stations import is_celsius_contract
+from kalshi_weather.storage import WeatherStorage, utc_now_iso
+
+logger = logging.getLogger(__name__)
+
+
+def assert_production_execution(settings: BotSettings, *, dry_run: bool = False) -> None:
+    """Enforce every hard safety invariant required before touching Kalshi production."""
+    limits = settings.safety
+    env = (limits.trading_env or "").strip().lower()
+    if env != "production":
+        raise SafetyViolationError(
+            f"live-trade requires KALSHI_TRADING_ENV=production (got {limits.trading_env!r}). "
+            "Use `demo-trade` for Kalshi demo."
+        )
+    if (limits.live_production_confirmation or "").strip() != LIVE_PRODUCTION_CONFIRM_PHRASE:
+        raise SafetyViolationError(
+            "HARD SAFETY BLOCK: live-trade requires explicit confirmation "
+            f"KALSHI_ALLOW_LIVE_PRODUCTION_TRADING={LIVE_PRODUCTION_CONFIRM_PHRASE!r}."
+        )
+    assert_trading_url_allowed(settings.trading_base_url, limits)
+    if urlparse(settings.trading_base_url).path.rstrip("/") != "/trade-api/v2":
+        raise SafetyViolationError("live-trade requires the Kalshi V2 trading API root (/trade-api/v2)")
+
+    if settings.mirror_public_makers:
+        raise SafetyViolationError(
+            "KALSHI_MIRROR_PUBLIC_MAKERS is demo-only and strictly forbidden in production."
+        )
+    if settings.strategy.use_prod_reference_oracle:
+        raise SafetyViolationError(
+            "KALSHI_USE_PROD_REFERENCE_ORACLE must be false in production."
+        )
+    if limits.max_single_market_exposure_dollars <= 0.0:
+        raise SafetyViolationError(
+            "Production requires a positive KALSHI_MAX_SINGLE_MARKET_EXPOSURE_DOLLARS cap."
+        )
+
+    guard = SafetyGuard(settings.trading_base_url, limits)
+    guard.assert_startup_safe()
+
+    if not dry_run:
+        api_key = settings.api_key_id.get_secret_value().strip() if settings.api_key_id else ""
+        if not api_key:
+            raise SafetyViolationError(
+                "KALSHI_API_KEY_ID is required for live production trading (or pass --dry-run)."
+            )
+        if settings.private_key_path is None or not settings.private_key_path.is_file():
+            raise SafetyViolationError(
+                f"KALSHI_PRIVATE_KEY_PATH file not found for live production trading: {settings.private_key_path}"
+            )
+        try:
+            mode = stat.S_IMODE(os.stat(settings.private_key_path).st_mode)
+            if mode & 0o077:
+                raise SafetyViolationError("Production private key must be accessible only to its owner")
+        except OSError as exc:
+            raise SafetyViolationError("Could not verify production key permissions") from exc
+
+
+class LiveTrader(DemoTrader):
+    """Evaluate public books. Require independent qualification before any order-capable session."""
+
+    settlement_only = True
+
+    def __init__(
+        self,
+        settings: BotSettings,
+        *,
+        dry_run: bool = False,
+        calibration: CalibrationParams | None = None,
+        verify_clock: bool = True,
+        alerts: AlertDispatcher | None = None,
+    ) -> None:
+        if type(dry_run) is not bool or (not dry_run and verify_clock is not True):
+            raise SafetyViolationError("Live pilot requires clock sync and an explicit execution mode")
+        self._verify_clock = verify_clock
+        if not dry_run:
+            assert_production_execution(settings)
+            launch_review.require_launch(settings)
+            clk = check_clock_sync(allow_http_fallback=True)
+            if clk.healthy is not True:
+                raise SafetyViolationError(f"Host clock sync failed Kalshi auth tolerance check: {clk.detail}")
+        super().__init__(settings, dry_run=dry_run, calibration=calibration)
+        self.alerts = alerts or AlertDispatcher(AlertConfig.from_env())
+        self._live_close_by_ticker: dict[str, str | None] = {}
+
+    def _assert_execution_environment(self) -> None:
+        assert_production_execution(self.settings, dry_run=self.dry_run)
+        if not self.dry_run:
+            launch_review.require_launch(self.settings)
+
+    def _send_alert(
+        self,
+        *,
+        category: str,
+        title: str,
+        message: str,
+        severity: str = "INFO",
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            self.alerts.send(
+                category=category,
+                title=title,
+                message=message,
+                severity=severity,
+                metadata=metadata,
+            )
+        except Exception as exc:
+            logger.debug("Alert dispatch suppressed error: %s", exc)
+
+    def _compute_deadman_expiry(self, ticker: str) -> int | None:
+        """Compute a conservative exchange-enforced GTC expiry as a dead-man's-switch backup.
+
+        Normal stale-order management cancels orderly orders via `_cancel_stale_orders`;
+        this backup ensures orders cannot linger indefinitely if the host loses power/network.
+        """
+        close_iso = self._live_close_by_ticker.get(ticker)
+        if not close_iso:
+            return None
+        try:
+            close_dt = datetime.fromisoformat(close_iso.replace("Z", "+00:00"))
+            if close_dt.tzinfo is None:
+                return None
+        except ValueError:
+            return None
+        now_ts = int(time.time())
+        cfg = self.settings.strategy
+        ttl_sec = min(LIMITS.ttl_seconds, int(cfg.stale_order_minutes * 60))
+        close_cutoff = int(close_dt.timestamp()) - int(cfg.min_minutes_to_close * 60)
+        expiry = min(now_ts + ttl_sec, close_cutoff)
+        return expiry if expiry > now_ts + 30 else None
+
+    def _submit_order_idempotent(self, **kwargs: Any) -> dict[str, Any]:
+        if self.dry_run:
+            raise SafetyViolationError("Dry run cannot submit an order")
+        self._assert_execution_environment()
+        tk = kwargs.get("ticker")
+        launch_review.require_order_scope(
+            side=kwargs.get("side"), price=kwargs.get("yes_price"), contracts=kwargs.get("contracts"),
+            post_only=kwargs.get("post_only"), reduce_only=kwargs.get("reduce_only", False), ticker=tk,
+        )
+        expiry = self._compute_deadman_expiry(tk)
+        requested = kwargs.get("expiration_time")
+        if (expiry is None or type(requested) is not int or requested <= time.time()
+                or kwargs.get("time_in_force") not in (None, "good_till_canceled")):
+            raise SafetyViolationError("Missing or invalid pilot order deadline")
+        kwargs["expiration_time"] = min(expiry, requested)
+        return super()._submit_order_idempotent(**kwargs)
+
+    def run_cycle(self) -> DemoCycleSummary:
+        self._live_close_by_ticker = {}
+        try:
+            for row in self.storage.conn.execute(
+                "SELECT market_ticker, close_time FROM markets WHERE close_time IS NOT NULL"
+            ).fetchall():
+                self._live_close_by_ticker[str(row["market_ticker"])] = str(row["close_time"])
+        except Exception:
+            pass
+        summary = super().run_cycle()
+        if not self._last_reconciliation_ok:
+            self._send_alert(
+                category="API_ERROR",
+                title="Live reconciliation failed (entries paused)",
+                message=str(self._last_reconciliation_error or "Unknown reconciliation failure"),
+                severity="CRITICAL",
+                metadata={"trading_env": "production"},
+            )
+        return summary
+
+    def run_loop(
+        self,
+        *,
+        interval_minutes: int = 3,
+        max_cycles: int | None = None,
+        max_consecutive_failures: int = 3,
+    ) -> None:
+        """Run production live trading continuously with fail-safe cancel-all on exit or error."""
+        self._assert_execution_environment()
+
+        def _stop(signum: int, _frame: Any) -> None:
+            logger.info("Received signal %d; stopping live trader cleanly after current cycle.", signum)
+            self._stop_requested = True
+
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+
+        lock_path = self.settings.db_path.parent / ".trader_production.lock"
+        with ProcessLock(lock_path):
+            self._send_alert(
+                category="DAILY_DIGEST",
+                title="Live production trader started",
+                message=(
+                    f"interval={interval_minutes}m dry_run={self.dry_run} "
+                    f"max_open=${self.settings.safety.max_open_exposure_dollars:.2f} "
+                    f"daily_stop=${self.settings.safety.max_daily_loss_dollars:.2f}"
+                ),
+                severity="INFO",
+            )
+            cycle = 0
+            self._consecutive_cycle_failures = 0
+            try:
+                while not self._stop_requested:
+                    start = time.monotonic()
+                    try:
+                        res = self.run_cycle()
+                        self._consecutive_cycle_failures = 0
+                        logger.info("Live production cycle %d finished: %s", cycle + 1, res)
+                    except SafetyViolationError as exc:
+                        logger.error(
+                            "LIVE HARD SAFETY STOP: %s — canceling all resting orders before exit.",
+                            exc,
+                        )
+                        cancel_res = self.cancel_all_resting_orders(reason=f"SafetyViolationError: {exc}")
+                        self._send_alert(
+                            category="SAFETY_STOP",
+                            title="Live trader halted on SafetyViolationError",
+                            message=str(exc),
+                            severity="CRITICAL",
+                            metadata={
+                                "canceled": cancel_res.canceled,
+                                "failed": cancel_res.failed,
+                            },
+                        )
+                        break
+                    except Exception as exc:
+                        self._consecutive_cycle_failures += 1
+                        logger.exception(
+                            "Live cycle %d error (%d/%d consecutive failures)",
+                            cycle + 1,
+                            self._consecutive_cycle_failures,
+                            max_consecutive_failures,
+                        )
+                        if self._consecutive_cycle_failures >= max(1, int(max_consecutive_failures)):
+                            reason = f"{self._consecutive_cycle_failures} consecutive cycle failures (last: {exc})"
+                            logger.error("Triggering emergency cancel-all and halting live loop: %s", reason)
+                            cancel_res = self.cancel_all_resting_orders(reason=reason)
+                            self._send_alert(
+                                category="API_ERROR",
+                                title="Live trader halted after consecutive failures",
+                                message=reason,
+                                severity="CRITICAL",
+                                metadata={
+                                    "canceled": cancel_res.canceled,
+                                    "failed": cancel_res.failed,
+                                },
+                            )
+                            break
+
+                    cycle += 1
+                    if max_cycles is not None and cycle >= max_cycles:
+                        break
+                    sleep_for = max(5.0, interval_minutes * 60 - (time.monotonic() - start))
+                    deadline = time.monotonic() + sleep_for
+                    while not self._stop_requested and time.monotonic() < deadline:
+                        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+            finally:
+                if self._stop_requested and not self.dry_run:
+                    cancel_res = self.cancel_all_resting_orders(reason="Live trader graceful shutdown")
+                    logger.info(
+                        "Live trader graceful shutdown cancel-all: attempted=%d canceled=%d failed=%d",
+                        cancel_res.attempted,
+                        cancel_res.canceled,
+                        cancel_res.failed,
+                    )
+                    self._send_alert(
+                        category="DAILY_DIGEST",
+                        title="Live production trader stopped gracefully",
+                        message=f"Canceled {cancel_res.canceled}/{cancel_res.attempted} resting orders.",
+                        severity="INFO",
+                    )
+
+
+def _pick_smoke_test_market(
+    public_client: KalshiPublicClient,
+    storage: WeatherStorage,
+    *,
+    explicit_ticker: str | None = None,
+) -> dict[str, Any] | None:
+    """Pick an open US Fahrenheit weather market suitable for a $0.01 post-only bid smoke test."""
+    if explicit_ticker:
+        if is_celsius_contract(explicit_ticker):
+            raise SafetyViolationError("Refusing Celsius contract for smoke test")
+        mkt = public_client.get_market(explicit_ticker)
+        return mkt if mkt and str(mkt.get("status") or "").lower() == "active" else None
+
+    series = [
+        s
+        for s in storage.get_active_series_tickers()
+        if (s.startswith("KXHIGH") or s.startswith("KXLOWT")) and not is_celsius_contract(s)
+    ] or ["KXHIGHNY", "KXHIGHCHI", "KXHIGHLAX"]
+    for st in series:
+        try:
+            mkts = public_client.list_markets(series_ticker=st, status="open", limit=50, max_pages=1)
+        except Exception:
+            continue
+        for m in mkts:
+            tk = str(m.get("ticker") or "")
+            if not tk or is_celsius_contract(tk, m):
+                continue
+            bid = parse_float(m.get("yes_bid_dollars"))
+            ask = parse_float(m.get("yes_ask_dollars"))
+            # Ensure $0.01 YES bid is far below touch so post-only cannot cross or fill.
+            if bid is not None and ask is not None and bid >= 0.05 and ask <= 0.95:
+                return m
+    return None
+
+
+def _run_ws_smoke_check(
+    settings: BotSettings,
+    ticker: str,
+    *,
+    ws_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """Connect to Kalshi's authenticated production WebSocket and verify live messages."""
+    async def _probe() -> dict[str, Any]:
+        client = KalshiWebSocketClient(
+            trading_base_url=settings.trading_base_url,
+            safety_limits=settings.safety,
+            api_key_id=settings.api_key_id,
+            private_key_path=settings.private_key_path,
+        )
+        await client.stream_once(
+            market_tickers=[ticker],
+            channels=("orderbook_delta", "ticker"),
+            max_seconds=max(1.0, float(ws_seconds)),
+        )
+        bk = client.books.get(ticker)
+        return {
+            "passed": client.messages_received > 0,
+            "ticker": ticker,
+            "messages_received": client.messages_received,
+            "best_yes_bid": bk.best_yes_bid if bk else None,
+            "best_yes_ask": bk.best_yes_ask if bk else None,
+            "has_snapshot": bk.has_snapshot if bk else False,
+        }
+
+    try:
+        return asyncio.run(_probe())
+    except Exception as exc:
+        return {
+            "passed": False,
+            "ticker": ticker,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def run_live_smoke_test(
+    settings: BotSettings,
+    *,
+    check_ws: bool = True,
+    execute_order_test: bool = False,
+    test_ticker: str | None = None,
+    ws_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """Check connectivity only. A penny bid is outside the approved strategy."""
+    if execute_order_test:
+        _require_smoke_scope(test_ticker)
+    if check_ws is not True:
+        raise SafetyViolationError("Production preflight requires the WebSocket check")
+    assert_production_execution(settings, dry_run=False)
+
+    clock = check_clock_sync(allow_http_fallback=True)
+    readiness = run_production_readiness_audit(settings)
+
+    equity = readiness.get("equity") or {}
+    cash = float(equity.get("cash_dollars") or 0.0)
+    min_reserve = float(settings.safety.min_cash_reserve_dollars)
+    funded_above_reserve = cash >= (min_reserve + 1.0)
+
+    ws_result: dict[str, Any] | None = None
+    dry_run_cycle: dict[str, Any] | None = None
+    order_test_result: dict[str, Any] | None = None
+
+    with WeatherStorage(settings.db_path) as storage, KalshiPublicClient(
+        base_url=settings.trading_base_url
+    ) as pub:
+        sample_mkt = _pick_smoke_test_market(pub, storage, explicit_ticker=test_ticker)
+
+        if check_ws:
+            if sample_mkt is not None:
+                ws_result = _run_ws_smoke_check(
+                    settings,
+                    str(sample_mkt["ticker"]),
+                    ws_seconds=ws_seconds,
+                )
+            else:
+                ws_result = {
+                    "passed": False,
+                    "error": "No open US Fahrenheit temperature market found for WS probe.",
+                }
+
+    # Run a full dry-run live strategy cycle to prove observation + pricing + proposal pipeline
+    try:
+        with LiveTrader(settings, dry_run=True, verify_clock=False) as dry_trader:
+            cyc = dry_trader.run_cycle()
+            dry_run_cycle = {
+                "passed": cyc.markets_evaluated > 0,
+                "markets_evaluated": cyc.markets_evaluated,
+                "orders_proposed": cyc.orders_proposed,
+                "safety_blocks": cyc.safety_blocks,
+            }
+    except Exception as exc:
+        dry_run_cycle = {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # Optional real $0.01 1-contract post_only bid submit -> verify resting -> immediate cancel
+    if execute_order_test:
+        if not readiness.get("production_ready_engineering"):
+            order_test_result = {
+                "passed": False,
+                "error": "Refusing live order smoke test while prod-readiness blockers exist.",
+            }
+        elif not clock.healthy:
+            order_test_result = {
+                "passed": False,
+                "error": f"Refusing live order smoke test while host clock is unhealthy: {clock.detail}",
+            }
+        elif cash < 1.0:
+            order_test_result = {
+                "passed": False,
+                "error": f"Account cash (${cash:.2f}) is below $1.00; deposit funds first.",
+            }
+        elif sample_mkt is None:
+            order_test_result = {
+                "passed": False,
+                "error": "No eligible US Fahrenheit temperature market found with yes_bid >= $0.05.",
+            }
+        else:
+            order_test_result = _execute_penny_order_roundtrip(settings, sample_mkt)
+
+    all_passed = (
+        clock.healthy
+        and bool(readiness.get("production_ready_engineering"))
+        and bool(dry_run_cycle and dry_run_cycle.get("passed"))
+        and (not check_ws or bool(ws_result and ws_result.get("passed")))
+        and (not execute_order_test or bool(order_test_result and order_test_result.get("passed")))
+    )
+
+    return {
+        "environment": "production",
+        "ready_to_trade_live": False,
+        "live_authorized": False,
+        "scope": "connectivity_only",
+        "checks_passed": all_passed,
+        "funded_above_cash_reserve": funded_above_reserve,
+        "cash_dollars": cash,
+        "min_cash_reserve_dollars": min_reserve,
+        "clock_sync": clock.__dict__,
+        "prod_readiness": readiness,
+        "ws_check": ws_result,
+        "dry_run_cycle": dry_run_cycle,
+        "order_roundtrip_test": order_test_result,
+    }
+
+
+def _require_smoke_scope(ticker):
+    launch_review.require_order_scope(
+        side="bid", price=0.01, contracts=1, post_only=True, reduce_only=False, ticker=ticker,
+    )
+
+
+def _execute_penny_order_roundtrip(
+    settings: BotSettings,
+    market: dict[str, Any],
+) -> dict[str, Any]:
+    """Place a single 1-contract $0.01 post_only YES bid, verify resting + balance, then cancel."""
+    ticker = str(market["ticker"])
+    _require_smoke_scope(ticker)
+    series_ticker = ticker.split("-", 1)[0]
+    guard = SafetyGuard(settings.trading_base_url, settings.safety)
+    api_key = settings.api_key_id.get_secret_value().strip() if settings.api_key_id else ""
+    assert settings.private_key_path is not None
+
+    with WeatherStorage(settings.db_path) as storage, KalshiDemoClient(
+        trading_base_url=settings.trading_base_url,
+        api_key_id=api_key,
+        private_key_path=settings.private_key_path,
+        safety_guard=guard,
+    ) as client:
+        bal_before = client.get_balance(subaccount=0)
+        resting_before = client.list_orders(status="resting")
+        positions_before = client.get_positions(count_filter="position")
+        hourly_used = storage.count_demo_orders_last_hour(trading_env="production")
+        current_exp = sum(
+            order_transitions.position_risk(p) for p in positions_before
+        ) + sum(
+            float(o.get("remaining_count_fp") or o.get("remaining_count") or 0.0)
+            * float(o.get("yes_price_dollars") or 0.5)
+            for o in resting_before
+        )
+
+        ctx = OrderSafetyContext(
+            contracts=1,
+            order_max_loss_dollars=0.01,
+            current_open_exposure_dollars=current_exp,
+            orders_placed_last_hour=hourly_used,
+            realized_daily_loss_dollars=0.0,
+            current_market_exposure_dollars=0.0,
+            is_reduce_only=False,
+        )
+        cycle_bucket = f"smoke-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}"
+        coid = storage.make_deterministic_client_order_id(
+            trading_env="production",
+            market_ticker=ticker,
+            side="bid",
+            price=0.01,
+            contracts=1,
+            cycle_bucket=cycle_bucket,
+            reduce_only=False,
+            level_index=1,
+        )
+        storage.create_order_intent(
+            client_order_id=coid,
+            trading_env="production",
+            market_ticker=ticker,
+            series_ticker=series_ticker,
+            side="bid",
+            price=0.01,
+            count=1,
+            post_only=True,
+            reduce_only=False,
+            intent_key=f"{ticker}:bid:0.0100:1:L1:O:{cycle_bucket}",
+        )
+
+        order_id: str | None = None
+        seen_resting = False
+        bal_while_resting: float | None = None
+        canceled_ok = False
+        still_resting_after = True
+        try:
+            resp = client.create_order(
+                ticker=ticker,
+                side="bid",
+                contracts=1,
+                yes_price=0.01,
+                post_only=True,
+                reduce_only=False,
+                client_order_id=coid,
+                safety_ctx=ctx,
+            )
+            recorded = order_receipts.record_create(
+                storage,
+                resp,
+                trading_env="production",
+                ticker=ticker,
+                series_ticker=series_ticker,
+                client_id=coid,
+                side="bid",
+                price=0.01,
+                contracts=1,
+                post_only=True,
+                immediate=False,
+                now=utc_now_iso(),
+            )
+            order_id = str(recorded.get("order_id") or "")
+            resting_mid = client.list_orders(status="resting")
+            matched_resting = next((o for o in resting_mid if o.get("order_id") == order_id), None)
+            seen_resting = matched_resting is not None
+            bal_while_resting = client.get_balance(subaccount=0).balance_dollars
+        finally:
+            if order_id:
+                cancel_row = {
+                    "order_id": order_id,
+                    "ticker": ticker,
+                    "book_side": "bid",
+                    "yes_price_dollars": "0.0100",
+                    "initial_count_fp": "1.00",
+                    "fill_count_fp": "0.00",
+                    "remaining_count_fp": "1.00",
+                }
+                order_receipts.cancel_observed(client, cancel_row)
+                canceled_ok = True
+                storage.upsert_demo_order(
+                    {
+                        "order_id": order_id,
+                        "client_order_id": coid,
+                        "market_ticker": ticker,
+                        "series_ticker": series_ticker,
+                        "side": "bid",
+                        "price": 0.01,
+                        "count": 1.0,
+                        "fill_count": 0.0,
+                        "remaining_count": 0.0,
+                        "status": "canceled",
+                        "post_only": True,
+                        "canceled_reason": "live-smoke-test immediate cancel",
+                    },
+                    trading_env="production",
+                )
+
+        resting_after = client.list_orders(status="resting")
+        still_resting_after = any(o.get("order_id") == order_id for o in resting_after)
+        bal_after = client.get_balance(subaccount=0)
+
+        # Verify local production ledger reconciles cleanly with exchange after round-trip
+        fills_after = client.get_fills(limit=100)
+        positions_after = client.get_positions(count_filter="position")
+        settlements_after = client.get_settlements(limit=100)
+        order_transitions.check_account(
+            client,
+            storage.conn,
+            "production",
+            resting_after,
+            fills_after,
+            positions_after,
+            settlements_after,
+        )
+
+        cash_reserved_delta = (
+            round(bal_before.balance_dollars - bal_while_resting, 4)
+            if bal_while_resting is not None
+            else None
+        )
+        return {
+            "passed": bool(order_id and seen_resting and canceled_ok and not still_resting_after),
+            "ticker": ticker,
+            "order_id": order_id,
+            "price_dollars": 0.01,
+            "contracts": 1,
+            "seen_resting": seen_resting,
+            "canceled_ok": canceled_ok,
+            "still_resting_after_cancel": still_resting_after,
+            "cash_before_dollars": round(bal_before.balance_dollars, 4),
+            "cash_while_resting_dollars": round(bal_while_resting, 4) if bal_while_resting is not None else None,
+            "cash_reserved_by_exchange_dollars": cash_reserved_delta,
+            "cash_after_cancel_dollars": round(bal_after.balance_dollars, 4),
+            "reconciled_clean": True,
+        }

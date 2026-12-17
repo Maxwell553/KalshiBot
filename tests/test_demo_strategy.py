@@ -760,6 +760,9 @@ def test_cancel_stale_orders_preserves_closing_and_respects_budget(tmp_path, mon
         "KXHIGHTSEA-26DEC16-B44.5": near_close,
     }
 
+    mock_demo.cancel_order.side_effect = lambda order_id, market_ticker: dict(
+        order_id=order_id, reduced_by=next(o["remaining_count_fp"] for o in resting if o["order_id"] == order_id)
+    )
     # Tight hourly budget (35/40): ONLY close-window order cancels!
     canceled_tight, rem_tight = trader._cancel_stale_orders(
         resting, closes, now, positions=positions, hourly_orders_used=35
@@ -1261,6 +1264,13 @@ def test_zero_lookahead_causality_invariants(tmp_path: Path) -> None:
                 }
             ]
         )
+        # Model publication and local receipt are distinct clocks.
+        st.conn.execute("UPDATE open_meteo_runs SET fetched_at='2026-12-14T08:45:00Z'")
+        delayed = load_latest_ensemble_members(
+            st.conn, station_icao="KNYC", target_date_lst="2026-12-15",
+            as_of_utc="2026-12-14T08:45:00Z",
+        )
+        assert delayed["max_temp_f"] == []
         # Before publication (06:00Z < 08:30Z): MUST NOT see the 00Z run OR historical_model_daily!
         early = load_latest_ensemble_members(
             st.conn,
@@ -1282,24 +1292,26 @@ def test_zero_lookahead_causality_invariants(tmp_path: Path) -> None:
         assert ready["highres_max_f"] == {}
 
         # 3. ASOS METAR 2-minute dissemination lag + timestamp normalization deduplication
-        st.insert_nws_observations(
-            [
-                {
-                    "station_icao": "KNYC",
-                    "obs_time_utc": "2026-12-15T15:51:00+00:00",
-                    "temp_c": 10.0,
-                    "temp_f": 50.0,
-                    "raw_text": "KNYC 151551Z AUTO RMK AO2 T01000050",
-                },
-                {
-                    "station_icao": "KNYC",
-                    "obs_time_utc": "2026-12-15T15:51:00Z",
-                    "temp_c": 10.0,
-                    "temp_f": 50.0,
-                    "raw_text": "KNYC 151551Z AUTO RMK AO2 T01000050",
-                },
-            ]
-        )
+        from unittest.mock import patch
+        with patch("kalshi_weather.storage.utc_now_iso", return_value="2026-12-15T15:51:45Z"):
+            st.insert_nws_observations(
+                [
+                    {
+                        "station_icao": "KNYC",
+                        "obs_time_utc": "2026-12-15T15:51:00+00:00",
+                        "temp_c": 10.0,
+                        "temp_f": 50.0,
+                        "raw_text": "KNYC 151551Z AUTO RMK AO2 T01000050",
+                    },
+                    {
+                        "station_icao": "KNYC",
+                        "obs_time_utc": "2026-12-15T15:51:00Z",
+                        "temp_c": 10.0,
+                        "temp_f": 50.0,
+                        "raw_text": "KNYC 151551Z AUTO RMK AO2 T01000050",
+                    },
+                ]
+            )
         cnt = st.conn.execute("SELECT COUNT(*) FROM nws_observations").fetchone()[0]
         assert cnt == 1  # Normalized +00:00 and Z deduplicate cleanly!
 

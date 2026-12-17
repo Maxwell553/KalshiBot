@@ -28,8 +28,9 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import httpx
@@ -38,11 +39,14 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
+from kalshi_weather import order_receipts
+from kalshi_weather.stations import is_celsius_contract
 from kalshi_weather.kalshi_public import parse_float
 from kalshi_weather.safety import (
     OrderSafetyContext,
     SafetyGuard,
-    assert_trading_url_allowed,
+    SafetyViolationError,
+    assert_order_matches_context,
 )
 
 logger = logging.getLogger(__name__)
@@ -100,6 +104,8 @@ class DemoBalance:
 class KalshiDemoClient:
     """Authenticated Kalshi DEMO V2 client with hard demo-host and safety-limit enforcement."""
 
+    before_opening_dispatch: Callable[[str], None] | None = None
+
     def __init__(
         self,
         *,
@@ -111,7 +117,9 @@ class KalshiDemoClient:
         min_request_interval_seconds: float = 0.14,
     ) -> None:
         # HARD SAFETY CHECK: enforce demo host lock (or verified two-key production lock)
-        assert_trading_url_allowed(trading_base_url, safety_guard.limits)
+        safety_guard.assert_venue(trading_base_url)
+        if urlparse(trading_base_url).path.rstrip("/") != "/trade-api/v2":
+            raise SafetyViolationError("Expected the Kalshi V2 trading API root")
         if not api_key_id or not api_key_id.strip():
             raise ValueError(
                 "KALSHI_API_KEY_ID is not configured. Set it in `.env` from your Kalshi account."
@@ -128,6 +136,7 @@ class KalshiDemoClient:
         self._base_path = urlparse(self.base_url).path.rstrip("/")
         self._min_interval = max(0.0, float(min_request_interval_seconds))
         self._last_req_mono: float = 0.0
+        self.trading_session = object()
         self._client = httpx.Client(
             timeout=httpx.Timeout(timeout_seconds),
             headers={"User-Agent": "kalshi-weather-trader/0.2"},
@@ -173,18 +182,54 @@ class KalshiDemoClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        write_ctx: OrderSafetyContext | None = None,
     ) -> dict[str, Any]:
         # Re-verify allowed host lock on every authenticated call
-        assert_trading_url_allowed(self.base_url, self.safety_guard.limits)
-        url = f"{self.base_url}{endpoint_path}"
+        base = self.base_url
+        self.safety_guard.assert_venue(base)
+        url = f"{base}{endpoint_path}"
         m_up = method.upper()
-        # Safe retries: GET & DELETE are idempotent; POST /orders carries deterministic
-        # client_order_id so retrying strictly on 429 rate-limit is safe and never double-submits.
-        max_attempts = 4 if m_up in ("GET", "DELETE") else 2
+        # A write requires a fresh safety check and reconciled order state.
+        max_attempts = 4 if m_up in ("GET", "DELETE") else 1
         resp: httpx.Response | None = None
         for attempt in range(1, max_attempts + 1):
             self._pace()
+            self.safety_guard.assert_venue(base)
             headers = self._auth_headers(m_up, endpoint_path)
+            if m_up == "POST":
+                # Pacing, SQLite locks or signing may have used up the freshness
+                # budget. A stop may also have arrived since the first check.
+                if write_ctx is None:
+                    raise SafetyViolationError("Missing order dispatch context")
+                if not write_ctx.is_reduce_only:
+                    if self.base_url != base:
+                        raise SafetyViolationError("Trading endpoint changed during dispatch")
+                    checked_at = time.monotonic()
+                    if not self.is_trading_active(require_fresh=True):
+                        raise SafetyViolationError("Exchange status unavailable or paused. Reconcile before opening.")
+                    session = self.trading_session
+                # Pacing and signing happen after the trader's initial check.
+                # Recheck the actual ticker immediately before a create or amend.
+                if not write_ctx.is_reduce_only and self.before_opening_dispatch is not None:
+                    ticker = (json_body or {}).get("ticker")
+                    if not isinstance(ticker, str) or not ticker:
+                        raise SafetyViolationError("Missing guarded order ticker")
+                    self.before_opening_dispatch(ticker)
+                # The callback can itself wait for the stream lock.
+                self.safety_guard.check_order_allowed(write_ctx)
+                if not write_ctx.is_reduce_only and (
+                    session is not self.trading_session or not 0 <= time.monotonic()-checked_at < 2
+                ):
+                    self.trading_session = object()
+                    raise SafetyViolationError("Exchange status expired during dispatch. Reconcile again.")
+                expiry = (json_body or {}).get("expiration_time")
+                if expiry is not None and expiry <= time.time():
+                    raise SafetyViolationError("Order expired while waiting to dispatch")
+            # Pacing, backoff, signing and stream checks can all yield.
+            # Emergency cancellation still works under a kill switch.
+            if self.base_url != base:
+                raise SafetyViolationError("Trading endpoint changed during dispatch")
+            self.safety_guard.assert_venue(base)
             resp = self._client.request(
                 m_up,
                 url,
@@ -225,8 +270,54 @@ class KalshiDemoClient:
         return dict(resp.json())
 
     # ------------------------------------------------------------------
-    # Portfolio Reads
+    # Portfolio Reads (with full cursor pagination)
     # ------------------------------------------------------------------
+    def _paginate_cursor(
+        self,
+        endpoint_path: str,
+        *,
+        result_key: str,
+        base_params: dict[str, Any],
+        paginate: bool = True,
+        max_pages: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Walk Kalshi V2 cursor pagination completely so reconciliation never silently truncates."""
+        out: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        pages = 0
+        while True:
+            pages += 1
+            params = dict(base_params)
+            if cursor:
+                params["cursor"] = cursor
+            data = self._request_json("GET", endpoint_path, params=params)
+            if not isinstance(data, dict):
+                raise RuntimeError(
+                    f"Unexpected non-object payload from {endpoint_path}: {type(data).__name__}"
+                )
+            batch = data.get(result_key)
+            if not isinstance(batch, list) or any(not isinstance(row, dict) for row in batch):
+                raise RuntimeError(f"Missing or invalid {result_key} on {endpoint_path}")
+            out.extend(batch)
+            if not paginate:
+                break
+            next_cursor = data.get("cursor")
+            if not isinstance(next_cursor, str) or next_cursor.strip() != next_cursor:
+                raise RuntimeError(f"Missing or invalid pagination cursor on {endpoint_path}")
+            if not next_cursor:
+                break
+            if next_cursor in seen_cursors:
+                raise RuntimeError(f"Duplicate pagination cursor on {endpoint_path}")
+            seen_cursors.add(next_cursor)
+            if pages >= max_pages:
+                raise RuntimeError(
+                    f"Cursor pagination truncated on {endpoint_path} after {max_pages} pages "
+                    f"(collected {len(out)} rows, more pages remain)."
+                )
+            cursor = next_cursor
+        return out
+
     def get_balance(self, *, subaccount: int = 0) -> DemoBalance:
         data = self._request_json(
             "GET",
@@ -239,59 +330,141 @@ class KalshiDemoClient:
         pv = parse_float(data.get("portfolio_value_dollars"))
         if pv is None and data.get("portfolio_value") is not None:
             pv = float(data["portfolio_value"]) / 100.0
+        if bal is None:
+            raise RuntimeError(f"Malformed /portfolio/balance payload (missing balance): {data!r}")
         return DemoBalance(
-            balance_dollars=bal or 0.0,
+            balance_dollars=bal,
             portfolio_value_dollars=pv or 0.0,
             updated_ts=data.get("updated_ts"),
         )
 
-    def get_positions(self, *, count_filter: str = "position", limit: int = 200) -> list[dict[str, Any]]:
-        data = self._request_json(
-            "GET",
+    def get_positions(
+        self,
+        *,
+        count_filter: str = "position",
+        limit: int = 200,
+        paginate: bool = True,
+        max_pages: int = 50,
+    ) -> list[dict[str, Any]]:
+        return self._paginate_cursor(
             "/portfolio/positions",
-            params={"count_filter": count_filter, "limit": limit},
+            result_key="market_positions",
+            base_params={"count_filter": count_filter, "limit": limit},
+            paginate=paginate,
+            max_pages=max_pages,
         )
-        return list(data.get("market_positions") or [])
 
-    def list_orders(self, *, status: str | None = "resting", limit: int = 200) -> list[dict[str, Any]]:
+    def list_orders(
+        self,
+        *,
+        status: str | None = "resting",
+        limit: int = 200,
+        ticker: str | None = None,
+        paginate: bool = True,
+        max_pages: int = 50,
+    ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"limit": limit}
         if status:
             params["status"] = status
-        data = self._request_json("GET", "/portfolio/orders", params=params)
-        return list(data.get("orders") or [])
+        if ticker:
+            params["ticker"] = ticker
+        return self._paginate_cursor(
+            "/portfolio/orders",
+            result_key="orders",
+            base_params=params,
+            paginate=paginate,
+            max_pages=max_pages,
+        )
 
-    def get_fills(self, *, limit: int = 100) -> list[dict[str, Any]]:
-        data = self._request_json("GET", "/portfolio/fills", params={"limit": limit})
-        return list(data.get("fills") or [])
+    def get_fills(
+        self,
+        *,
+        limit: int = 100,
+        ticker: str | None = None,
+        order_id: str | None = None,
+        min_ts: int | None = None,
+        paginate: bool = True,
+        max_pages: int = 50,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"limit": limit}
+        if ticker:
+            params["ticker"] = ticker
+        if order_id:
+            params["order_id"] = order_id
+        if min_ts is not None:
+            params["min_ts"] = int(min_ts)
+        return self._paginate_cursor(
+            "/portfolio/fills",
+            result_key="fills",
+            base_params=params,
+            paginate=paginate,
+            max_pages=max_pages,
+        )
 
-    def is_trading_active(self) -> bool:
-        """Check Kalshi /exchange/status so maintenance windows skip order writes cleanly."""
+    def is_trading_active(self, *, require_fresh: bool = False) -> bool:
+        """Validate automatic routing. Opening orders also need a current server clock."""
+        verified = False
         try:
-            resp = self._client.get(f"{self.base_url}/exchange/status", timeout=8.0)
-            if resp.status_code >= 500:
-                logger.warning(
-                    "Kalshi /exchange/status returned HTTP %s; pausing order writes for this cycle",
-                    resp.status_code,
-                )
+            base = self.base_url
+            self.safety_guard.assert_venue(base)
+            started = time.monotonic()
+            resp = self._client.get(f"{base}/exchange/status", timeout=2.0 if require_fresh else 8.0)
+            self.safety_guard.assert_venue(base)
+            if self.base_url != base or resp.status_code != 200:
                 return False
             data = resp.json()
-            active = bool(data.get("exchange_active", True)) and bool(
-                data.get("trading_active", True)
-            )
-            if not active:
-                logger.warning(
-                    "Kalshi /exchange/status inactive: exchange_active=%s trading_active=%s",
-                    data.get("exchange_active"),
-                    data.get("trading_active"),
-                )
-            return active
-        except Exception as exc:
-            logger.debug("Kalshi /exchange/status check failed (%s); assuming active", exc)
+            if (not isinstance(data, dict) or data.get("exchange_active") is not True
+                    or data.get("trading_active") is not True):
+                return False
+            # Orders use exchange_index=-1. Without an authoritative route for
+            # this order, a partial outage blocks opening exposure.
+            if require_fresh or "exchange_index_statuses" in data:
+                routes = data.get("exchange_index_statuses")
+                if not isinstance(routes, list) or not routes:
+                    return False
+                seen = set()
+                for route in routes:
+                    if not isinstance(route, dict):
+                        return False
+                    idx = route.get("exchange_index")
+                    if (type(idx) is not int or idx < 0 or idx in seen
+                            or route.get("exchange_active") is not True
+                            or route.get("trading_active") is not True):
+                        return False
+                    seen.add(idx)
+                if 0 not in seen:
+                    return False
+            if require_fresh:
+                server = parsedate_to_datetime(resp.headers["date"])
+                if (server.tzinfo is None or not 0 <= time.monotonic()-started < 2
+                        or not -1 <= time.time()-server.timestamp() <= 5
+                        or resp.headers.get("age","0") != "0"):
+                    return False
+            verified = True
             return True
+        except Exception as exc:
+            logger.warning("Exchange status check failed (%s)", type(exc).__name__)
+            return False
+        finally:
+            if not verified:
+                # A later successful probe cannot revive an earlier account read.
+                self.trading_session = object()
+                logger.warning("Exchange status unavailable or paused. Opening orders blocked.")
 
-    def get_settlements(self, *, limit: int = 100) -> list[dict[str, Any]]:
-        data = self._request_json("GET", "/portfolio/settlements", params={"limit": limit})
-        return list(data.get("settlements") or [])
+    def get_settlements(
+        self,
+        *,
+        limit: int = 100,
+        paginate: bool = True,
+        max_pages: int = 50,
+    ) -> list[dict[str, Any]]:
+        return self._paginate_cursor(
+            "/portfolio/settlements",
+            result_key="settlements",
+            base_params={"limit": limit},
+            paginate=paginate,
+            max_pages=max_pages,
+        )
 
     # ------------------------------------------------------------------
     # Order V2 Writes (Gated by SafetyGuard)
@@ -312,8 +485,12 @@ class KalshiDemoClient:
         expiration_time: int | None = None,
     ) -> dict[str, Any]:
         """Submit a V2 limit order to Kalshi DEMO after passing ALL hard safety gates."""
+        assert_order_matches_context(safety_ctx, side=side, contracts=contracts, yes_price=yes_price,
+                                     post_only=post_only, reduce_only=reduce_only, time_in_force=time_in_force)
         self.safety_guard.check_order_allowed(safety_ctx)
 
+        if not reduce_only and is_celsius_contract(ticker):
+            raise SafetyViolationError("Unsupported Celsius market")
         if side not in ("bid", "ask"):
             raise ValueError(f"Invalid V2 BookSide: {side!r} (expected 'bid' or 'ask')")
 
@@ -341,17 +518,24 @@ class KalshiDemoClient:
                 raise ValueError("An expiring order requires GTC and a future Unix timestamp")
             body["expiration_time"] = expiration_time
 
-        resp = self._request_json("POST", "/portfolio/events/orders", json_body=body)
+        resp = self._request_json("POST", "/portfolio/events/orders", json_body=body, write_ctx=safety_ctx)
         self.safety_guard.record_order_timestamp()
         # Normalize Kalshi V2 response shape: unwrap {"order": {...}} cleanly while preserving
         # top-level metadata so every caller sees exact order_id, fill_count_fp, remaining_count_fp.
         if isinstance(resp.get("order"), dict):
             normalized = dict(resp["order"])
-            normalized.setdefault("client_order_id", coid)
+            if resp.get("error") or any(
+                key in resp and resp[key] != normalized.get(key)
+                for key in ("order_id", "client_order_id", "ticker")
+            ):
+                raise order_receipts.UncertainOrder("Conflicting order envelope. Intent left pending.")
             normalized["_raw_envelope"] = resp
-            return normalized
-        resp.setdefault("client_order_id", coid)
-        return resp
+            resp = normalized
+        order_receipts.require_engine_timestamp(resp)
+        return order_receipts.created(
+            resp, ticker=ticker, client_id=coid, contracts=contracts,
+            post_only=post_only, immediate=tif == "immediate_or_cancel",
+        )
 
     def cancel_order(
         self,
@@ -361,7 +545,7 @@ class KalshiDemoClient:
         subaccount: int = 0,
     ) -> dict[str, Any]:
         """Cancel a resting V2 order (includes `market_ticker` for shard auto-routing)."""
-        return self._request_json(
+        response = self._request_json(
             "DELETE",
             f"/portfolio/events/orders/{order_id}",
             params={
@@ -370,3 +554,88 @@ class KalshiDemoClient:
                 "subaccount": subaccount,
             },
         )
+
+        order_receipts.require_engine_timestamp(response)
+        order_receipts.canceled(response, order_id=order_id, ticker=market_ticker)
+        return response
+
+    def cancel_orders_batch(
+        self,
+        order_ids: list[str],
+        *,
+        market_tickers: dict[str, str] | None = None,
+        expected: dict | None = None,
+        chunk_size: int = 20,
+    ) -> list[str]:
+        """V2 auto-routing needs each order's market. Unconfirmed IDs require reconciliation."""
+        if not order_ids:
+            return []
+        if (not market_tickers or not 1 <= chunk_size <= 20 or len(set(order_ids)) != len(order_ids)
+                or any(not isinstance(oid,str) or not oid.strip() or not market_tickers.get(oid)
+                       for oid in order_ids)):
+            raise ValueError("Batch cancellation requires distinct order IDs and market tickers")
+        confirmed = []
+        for i in range(0,len(order_ids),chunk_size):
+            chunk = order_ids[i:i+chunk_size]
+            payload = [{"order_id":oid, "market_ticker":market_tickers[oid],
+                        "subaccount":0, "exchange_index":-1} for oid in chunk]
+            response = self._request_json("DELETE", "/portfolio/events/orders/batched",
+                                          json_body={"orders":payload})
+            rows = response.get("orders")
+            if not isinstance(rows,list):
+                raise order_receipts.UncertainOrder("Malformed cancellation batch")
+            seen = set()
+            for row in rows:
+                if not isinstance(row,dict) or row.get("error"):
+                    continue
+                oid = row.get("order_id")
+                if oid not in chunk or oid in seen:
+                    raise order_receipts.UncertainOrder("Unexpected batch cancellation ID")
+                seen.add(oid)
+                order_receipts.require_engine_timestamp(row)
+                order_receipts.canceled(row,order_id=oid,ticker=market_tickers[oid],
+                                        expected=(expected or {}).get(oid))
+                confirmed.append(oid)
+        return confirmed
+
+    def amend_order(
+        self,
+        *,
+        order_id: str,
+        ticker: str,
+        side: str,
+        contracts: int,
+        yes_price: float,
+        client_order_id: str | None = None,
+        updated_client_order_id: str | None = None,
+        safety_ctx: OrderSafetyContext | None = None,
+    ) -> dict[str, Any]:
+        """Amend an existing V2 order. Count is total fillable size including prior fills."""
+        assert_order_matches_context(safety_ctx, side=side, contracts=contracts, yes_price=yes_price,
+                                     post_only=False, reduce_only=False, time_in_force="good_till_canceled")
+        self.safety_guard.check_order_allowed(safety_ctx)
+        if is_celsius_contract(ticker):
+            raise SafetyViolationError("Unsupported Celsius market")
+        if abs(yes_price-round(yes_price, 2)) > 1e-10:
+            raise SafetyViolationError("Amendment price conflicts with the integer-cent field")
+        body: dict[str, Any] = {
+            "ticker": ticker,
+            "side": side,
+            "count": f"{contracts:.2f}",
+            "price": f"{yes_price:.4f}",
+            "exchange_index": -1,
+        }
+        if client_order_id:
+            body["client_order_id"] = client_order_id
+        if updated_client_order_id:
+            body["updated_client_order_id"] = updated_client_order_id
+        resp = self._request_json(
+            "POST",
+            f"/portfolio/events/orders/{order_id}/amend",
+            json_body=body, write_ctx=safety_ctx,
+        )
+        self.safety_guard.record_order_timestamp()
+        order_receipts.require_engine_timestamp(resp)
+        order_receipts.amended(resp, ticker=ticker, order_id=order_id, contracts=contracts,
+                               client_id=updated_client_order_id or client_order_id)
+        return resp

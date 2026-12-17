@@ -9,16 +9,23 @@ import sqlite3
 import statistics
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
-from kalshi_weather.backtest import log_loss
+from kalshi_weather.backtest import _AsOfDataIndex, _PointInTimeAudit, log_loss
+from kalshi_weather.weather_snapshot import WeatherSnapshot
 from kalshi_weather.collector import parse_event_target_date
+from kalshi_weather import order_receipts, order_transitions, post_submit_check
 from kalshi_weather.config import BotSettings
-from kalshi_weather import public_makers
+from kalshi_weather import mirror_evidence, public_makers
 from kalshi_weather.fees import compute_fee, net_ev_per_contract
+from kalshi_weather.http_client import RateLimitedHttpClient
 from kalshi_weather.kalshi_demo import KalshiDemoClient
 from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
 from kalshi_weather.model import (
@@ -27,18 +34,8 @@ from kalshi_weather.model import (
     build_temp_distribution,
     is_temp_physically_locked,
     load_empirical_calibrations,
-    load_intraday_dsm_confirmed_flags,
-    load_intraday_observed_extremes_detailed,
-    load_latest_ensemble_members,
-    load_latest_mos_guidance,
-    load_latest_nws_point_forecast,
-    load_remaining_day_nowcast_extreme,
-    load_remaining_day_rain_guidance,
-    load_rolling_model_station_biases,
-    load_station_bias_adjustments,
     price_rain_probability,
     price_temperature_brackets,
-    settled_before_date_lst,
     shrink_event_probs_with_traded_books,
     shrink_prob_with_traded_book,
 )
@@ -50,17 +47,31 @@ from kalshi_weather.weather_nws import (
 )
 from kalshi_weather.weather_open_meteo import OpenMeteoEnsembleClient
 from kalshi_weather.safety import (
+    EmergencyCancelResult,
     OrderSafetyContext,
     ProcessLock,
     SafetyGuard,
     SafetyViolationError,
+    assert_demo_execution,
+    assert_order_matches_context,
+    cancel_all_resting_orders,
+    is_kill_switch_engaged,
+    resting_principal,
+)
+from kalshi_weather.settlement_auditor import get_quarantined_stations
+from kalshi_weather.kalshi_ws import (
+    LiveExecutionSupervisor,
+    RestingOrderWatch,
 )
 from kalshi_weather.scaling import (
+    MarkoutMonitor,
     PortfolioScaleAllocator,
     ScalingProfile,
     build_passive_ladder,
+    classify_strategy_segment,
+    plan_queue_preserving_ladder_actions,
 )
-from kalshi_weather.stations import build_target_key, lst_day_utc_bounds
+from kalshi_weather.stations import build_target_key, is_celsius_contract, lst_day_utc_bounds
 from kalshi_weather.storage import WeatherStorage, utc_now_iso
 from kalshi_weather.strategy import (
     TradeProposal,
@@ -70,6 +81,25 @@ from kalshi_weather.strategy import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _pricing_snapshot(conn: sqlite3.Connection, cutoff: datetime):
+    """Keep lazy reads on the same SQLite vintage as the forecast receipt index.
+
+    SAVEPOINT also works inside an existing transaction without committing it.
+    Only weather queries and pure pricing may run inside this scope.
+    """
+    conn.execute("SAVEPOINT pricing_weather")
+    try:
+        reader = _AsOfDataIndex(conn, _PointInTimeAudit())
+        yield WeatherSnapshot(cutoff, reader=reader)
+    finally:
+        conn.execute("RELEASE pricing_weather")
+
+
+
+_mirror_check = ContextVar("demo_mirror_check", default=None)
 
 
 @dataclass
@@ -192,6 +222,12 @@ def _order_age_minutes(created_iso: str | None, now: datetime) -> float:
 class DemoTrader:
     """Orchestrates Stage 3 weather trading strictly against Kalshi's DEMO environment."""
 
+    settlement_only = False
+
+    def _assert_execution_environment(self) -> None:
+        """Validate execution venue lock (strictly demo on `DemoTrader`; overridden by `LiveTrader`)."""
+        assert_demo_execution(self.settings.trading_base_url, self.settings.safety)
+
     def __init__(
         self,
         settings: BotSettings,
@@ -200,9 +236,10 @@ class DemoTrader:
         calibration: CalibrationParams | None = None,
     ) -> None:
         self.settings = settings
+        self.dry_run = dry_run
+        self._assert_execution_environment()
         if settings.mirror_public_makers:
             public_makers.require_demo_profile(settings)
-        self.dry_run = dry_run
         self._explicit_calibration = calibration
         self.calibration = calibration or CalibrationParams()
         self.safety_guard = SafetyGuard(settings.trading_base_url, settings.safety)
@@ -235,9 +272,604 @@ class DemoTrader:
         self._stop_requested = False
         self._trading_env = (settings.safety.trading_env or "demo").strip().lower()
         self._last_mos_refresh_monotonic: float = 0.0
+        self._highres_retry_at = 0.0
+        self._highres_failures = 0
         self._prev_mids: dict[str, float] = {}
+        self._last_reconciliation_ok: bool = True
+        self._last_reconciliation_error: str | None = None
+        self._account_session: object | None = None
+        self._account_started: tuple[float, float] | None = None
+        self._consecutive_cycle_failures: int = 0
+        self.markout_monitor = MarkoutMonitor(profile=ScalingProfile())
+        self._hydrate_markout_monitor()
+        self.ws_supervisor: LiveExecutionSupervisor | None = None
+        self._stream_required = settings.strategy.enable_ws_toxic_guard
+        if self.demo_client is not None:
+            self.demo_client.before_opening_dispatch = self._check_opening_dispatch
+            if self._stream_required:
+                self._init_ws_supervisor()
+
+    def _hydrate_markout_monitor(self) -> None:
+        """Load persisted live fill markouts from SQLite so throttling survives restarts."""
+        forecasts = self.storage.fill_forecasts(trading_env=self._trading_env)
+        # A global tail can omit an entire segment's measured sample and
+        # older executions still waiting for settlement.
+        for row in self.storage.load_live_fill_markouts(trading_env=self._trading_env, limit=-1):
+            forecast = forecasts.get(row["fill_id"])
+            if forecast is not None and row["model_prob"] != forecast:
+                raise ValueError("Persisted forecast differs from the original order intent")
+            rec = self.markout_monitor.record_fill(
+                market_ticker=str(row["market_ticker"]),
+                segment=str(row["segment"]),
+                side=str(row["side"]),
+                fill_price=float(row["fill_price"]),
+                contracts=float(row["contracts"]),
+                model_prob=forecast,
+                fill_ts=str(row["fill_ts"]),
+                station_icao=str(row.get("station_icao") or ""),
+                fill_id=str(row["fill_id"]),
+                fee_dollars=row.get("fee_dollars"),
+            )
+            rec.markout_1m = row.get("markout_1m")
+            rec.markout_5m = row.get("markout_5m")
+            rec.markout_5m_started_at = row.get("markout_5m_started_at")
+            rec.markout_5m_observed_at = row.get("markout_5m_observed_at")
+            rec.markout_30m = row.get("markout_30m")
+            rec.settlement_pnl_pc = row.get("settlement_pnl_pc")
+
+    def _init_ws_supervisor(self) -> None:
+        assert self.demo_client is not None
+        api_key = self.settings.api_key_id.get_secret_value() if self.settings.api_key_id else None
+
+        def _cancel_immediate(order_id: str, market_ticker: str) -> dict[str, Any]:
+            if self.demo_client is None:
+                raise SafetyViolationError("Cancellation client unavailable")
+            return self.demo_client.cancel_order(order_id=order_id, market_ticker=market_ticker)
+
+        self.ws_supervisor = LiveExecutionSupervisor(
+            trading_base_url=self.settings.trading_base_url,
+            safety_limits=self.settings.safety,
+            api_key_id=api_key,
+            private_key_path=self.settings.private_key_path,
+            cancel_order_fn=_cancel_immediate,
+        )
+
+    @staticmethod
+    def _markout_side(fill: dict[str, Any]) -> str | None:
+        """Use exchange YES book direction, falling back to legacy outcome/action."""
+        book = fill.get("book_side")
+        if book is not None:
+            return book if book in ("bid", "ask") else None
+        side = str(fill.get("side") or "").lower()
+        if side in ("ask", "bid"):
+            return side
+        action = str(fill.get("action") or "").lower()
+        if side not in ("yes", "no") or action not in ("buy", "sell"):
+            return None
+        return "bid" if (side == "yes") == (action == "buy") else "ask"
+
+    def _check_opening_dispatch(self, ticker: str) -> None:
+        self._check_opening_stream(ticker)
+        if (not self._last_reconciliation_ok or self._account_session is None or self._account_started is None
+                or self.demo_client is None or self._account_session is not self.demo_client.trading_session):
+            raise SafetyViolationError("Reconcile account after exchange interruption before opening")
+        if order_transitions.awaiting_account(self.storage.conn, self._trading_env):
+            raise SafetyViolationError("Reconcile non-passive submissions before dispatch")
+        # Bound the age of a whole cycle. Wall time also advances during laptop sleep.
+        mono, wall = self._account_started
+        if not (0 <= time.monotonic()-mono < 60 and 0 <= time.time()-wall < 60):
+            self._account_session = None
+            raise SafetyViolationError("Account snapshot expired before order dispatch. Reconcile again.")
+        if (pair := _mirror_check.get()) is not None:
+            mirror_evidence.dispatch(self.storage.conn, pair, ticker, datetime.now(timezone.utc))
+
+    def _check_opening_stream(self, ticker: str) -> None:
+        if (getattr(self, "_stream_required", False)
+                or getattr(getattr(self.settings, "strategy", None), "enable_ws_toxic_guard", False)):
+            if self.ws_supervisor is None:
+                raise SafetyViolationError("Configured WebSocket protection is unavailable")
+            self.ws_supervisor.require_healthy(ticker)
+
+    def _sync_markouts_and_persist(
+        self,
+        *,
+        quote_batches: list[tuple[datetime, datetime, dict[str, float]]],
+    ) -> None:
+        """Update 1m/5m/30m & settlement markouts on live fills and persist to SQLite."""
+        # Use receipt order, never a later decision clock for an earlier book.
+        batches = list(quote_batches)
+        if self.ws_supervisor is not None:
+            for ticker, (observed, mid) in self.ws_supervisor.protection.quotes().items():
+                batches.append((observed, observed, {ticker: mid}))
+        for started, received, mids in sorted(batches, key=lambda batch: batch[1]):
+            self.markout_monitor.update_markouts_from_live_mids(mids, now=received, started_at=started)
+
+        # Ingest settled outcomes from demo_settlements
+        settle_rows = self.storage.conn.execute(
+            """
+            SELECT market_ticker, market_result
+            FROM demo_settlements
+            WHERE trading_env = ? AND market_result IN ('yes', 'no')
+            """,
+            (self._trading_env,),
+        ).fetchall()
+        for r in settle_rows:
+            self.markout_monitor.record_settlement(
+                market_ticker=str(r["market_ticker"]),
+                outcome_yes=(1 if str(r["market_result"]).lower() == "yes" else 0),
+            )
+
+        self.storage.sync_fill_markouts(self.markout_monitor.records, trading_env=self._trading_env)
+
+    def _reconcile_market_ladder(
+        self,
+        *,
+        proposal: TradeProposal,
+        desired_rungs: list[Any],
+        existing_resting: list[dict[str, Any]],
+        cycle_bucket: str,
+        now_iso: str,
+        total_exposure: float,
+        market_exposure: float,
+        hourly_orders_used: int,
+        realized_loss_today: float,
+        intraday_drawdown_today: float,
+        data_stale_reason: str | None,
+        balance: float,
+    ) -> dict[str, Any]:
+        """Queue-priority-preserving live ladder reconciliation using amend + batch cancel + idempotent submit.
+
+        Keeps existing resting orders that match desired rungs within 0.5c (preserving FIFO queue priority!),
+        attempts in-place `amend_order` for small shifts, batch-cancels stale leftovers, and submits missing rungs.
+        """
+        assert self.demo_client is not None
+        to_cancel, to_amend, to_submit = plan_queue_preserving_ladder_actions(
+            desired_rungs=desired_rungs,
+            resting_orders=existing_resting,
+        )
+        canceled = 0
+        amended = 0
+        submitted = 0
+        filled = 0
+        exposure_delta = 0.0
+        cash_delta = 0.0
+
+        # 1. Batch-cancel stale/mismatched rungs first (with per-order fallback)
+        if to_cancel:
+            cancel_ids = [str(o.get("order_id") or "") for o in to_cancel if o.get("order_id")]
+            batch_ok: set[str] = set()
+            if len(cancel_ids) > 1 and hasattr(self.demo_client, "cancel_orders_batch"):
+                try:
+                    batch_ok = order_receipts.cancel_batch(self.demo_client, to_cancel)
+                except order_receipts.UncertainOrder:
+                    raise
+                except Exception as exc:
+                    logger.debug("Batch cancel unavailable, falling back to single cancels: %s", exc)
+            for o in to_cancel:
+                oid = str(o.get("order_id") or "")
+                tk = str(o.get("ticker") or o.get("market_ticker") or proposal.market_ticker)
+                if not oid:
+                    continue
+                ok = oid in batch_ok
+                if not ok:
+                    try:
+                        order_receipts.cancel_observed(self.demo_client, o)
+                        ok = True
+                    except Exception as exc:
+                        raise order_receipts.UncertainOrder(f"Unverified ladder cancel {oid}") from exc
+                if ok:
+                    canceled += 1
+                    if self.ws_supervisor is not None:
+                        self.ws_supervisor.unregister_resting_order(oid)
+                    self.storage.upsert_demo_order(
+                        {
+                            "order_id": oid,
+                            "client_order_id": o.get("client_order_id"),
+                            "market_ticker": tk,
+                            "side": str(o.get("book_side") or o.get("side") or proposal.side or "bid"),
+                            "price": parse_float(o.get("yes_price_dollars") or o.get("price")) or 0.0,
+                            "count": parse_float(o.get("initial_count_fp") or o.get("count")) or 0.0,
+                            "fill_count": parse_float(o.get("fill_count_fp") or o.get("fill_count")) or 0.0,
+                            "remaining_count": 0.0,
+                            "status": "canceled",
+                            "canceled_reason": "Ladder queue-preserving reconciliation",
+                        },
+                        trading_env=self._trading_env,
+                    )
+
+        # Never convert an ambiguous amendment into a second exposure.
+        if (self.storage.get_pending_order_intents(trading_env=self._trading_env)
+                or order_transitions.awaiting_account(self.storage.conn, self._trading_env)):
+            raise order_receipts.UncertainOrder("Reconcile pending intents before quoting")
+        for am in to_amend:
+            rung = am.rung
+            original = next(o for o in existing_resting if o["order_id"] == am.order_id)
+            extra = max(0.0, rung.max_loss_dollars - resting_principal(original))
+            if balance - cash_delta - extra < self.settings.safety.min_cash_reserve_dollars:
+                continue
+            am_ctx = OrderSafetyContext(
+                contracts=rung.contracts,
+                order_max_loss_dollars=rung.max_loss_dollars,
+                current_open_exposure_dollars=total_exposure + exposure_delta,
+                orders_placed_last_hour=hourly_orders_used + submitted + amended,
+                realized_daily_loss_dollars=realized_loss_today,
+                current_market_exposure_dollars=market_exposure + exposure_delta,
+                is_reduce_only=False,
+                data_stale_reason=data_stale_reason,
+                intraday_drawdown_dollars=intraday_drawdown_today,
+                reconciliation_failed_reason=self._last_reconciliation_error,
+            )
+            try:
+                self.safety_guard.check_order_allowed(am_ctx)
+                self._check_opening_stream(rung.market_ticker)
+                ack = self.demo_client.amend_order(
+                    order_id=am.order_id,
+                    ticker=rung.market_ticker,
+                    side=rung.side,
+                    contracts=rung.contracts,
+                    yes_price=rung.limit_price,
+                    client_order_id=am.client_order_id,
+                    safety_ctx=am_ctx,
+                )
+                order_receipts.amended(ack, ticker=rung.market_ticker, order_id=am.order_id,
+                                       contracts=rung.contracts, client_id=am.client_order_id)
+                from kalshi_weather.order_changes import record
+                record(self.storage.conn, self._trading_env, original, rung, ack)
+                exposure_delta += extra
+                cash_delta += extra
+                amended += 1
+                if self.ws_supervisor is not None:
+                    self.ws_supervisor.register_resting_order(
+                        RestingOrderWatch(
+                            order_id=am.order_id,
+                            remaining_contracts=rung.contracts,
+                            market_ticker=rung.market_ticker,
+                            side=rung.side,
+                            limit_price=rung.limit_price,
+                            fair_prob_yes=proposal.model_prob,
+                            station_icao=proposal.station_icao,
+                        )
+                    )
+            except Exception as exc:
+                raise order_receipts.UncertainOrder("Stop ladder until amendment reconciles") from exc
+
+        for rung in to_submit:
+            if (balance - cash_delta) - rung.max_loss_dollars < self.settings.safety.min_cash_reserve_dollars:
+                continue
+            rung_ctx = OrderSafetyContext(
+                contracts=rung.contracts,
+                order_max_loss_dollars=rung.max_loss_dollars,
+                current_open_exposure_dollars=total_exposure + exposure_delta,
+                orders_placed_last_hour=hourly_orders_used + submitted + amended,
+                realized_daily_loss_dollars=realized_loss_today,
+                current_market_exposure_dollars=market_exposure + exposure_delta,
+                is_reduce_only=False,
+                data_stale_reason=data_stale_reason,
+                intraday_drawdown_dollars=intraday_drawdown_today,
+                reconciliation_failed_reason=self._last_reconciliation_error,
+            )
+            try:
+                r_resp = self._submit_order_idempotent(
+                    ticker=rung.market_ticker,
+                    series_ticker=rung.series_ticker,
+                    side=rung.side,
+                    contracts=rung.contracts,
+                    yes_price=rung.limit_price,
+                    post_only=True,
+                    safety_ctx=rung_ctx,
+                    cycle_bucket=cycle_bucket,
+                    reduce_only=False,
+                    level_index=rung.level_index,
+                    model_prob=proposal.model_prob,
+                )
+                r_oid = str(r_resp.get("order_id") or "")
+                r_fill = parse_float(r_resp.get("fill_count_fp") or r_resp.get("fill_count")) or 0.0
+                r_rem = parse_float(r_resp.get("remaining_count_fp") or r_resp.get("remaining_count")) or 0.0
+                submitted += 1
+                if r_fill > 0:
+                    filled += 1
+                r_eff = r_fill + r_rem
+                if r_eff > 0:
+                    r_cpc = rung.limit_price if rung.side == "bid" else (1.0 - rung.limit_price)
+                    r_exp = round(r_eff * r_cpc, 4)
+                    exposure_delta += r_exp
+                    cash_delta += r_exp
+                if r_rem > 0 and r_oid and self.ws_supervisor is not None:
+                    self.ws_supervisor.register_resting_order(
+                        RestingOrderWatch(
+                            order_id=r_oid,
+                            remaining_contracts=order_receipts.quantity(r_resp, "remaining_count"),
+                            market_ticker=rung.market_ticker,
+                            side=rung.side,
+                            limit_price=rung.limit_price,
+                            fair_prob_yes=proposal.model_prob,
+                            station_icao=proposal.station_icao,
+                        )
+                    )
+            except SafetyViolationError as exc:
+                logger.debug("Ladder rung L%d blocked by SafetyGuard on %s: %s", rung.level_index, rung.market_ticker, exc)
+                break
+            except Exception as exc:
+                raise order_receipts.UncertainOrder("Stop ladder until create reconciles") from exc
+
+        return {
+            "canceled": canceled,
+            "amended": amended,
+            "submitted": submitted,
+            "filled": filled,
+            "exposure_delta": exposure_delta,
+            "cash_delta": cash_delta,
+        }
+
+    def cancel_all_resting_orders(self, *, reason: str = "emergency") -> EmergencyCancelResult:
+        """Fail-safe cancel-all hook for all resting orders on Kalshi's book."""
+        if self.dry_run or self.demo_client is None:
+            return EmergencyCancelResult(reason=reason)
+        res = cancel_all_resting_orders(
+            self.demo_client,
+            storage=self.storage,
+            trading_env=self._trading_env,
+            reason=reason,
+        )
+        if res.attempted > 0 or res.failed > 0:
+            logger.warning(
+                "EMERGENCY CANCEL-ALL (%s): attempted=%d canceled=%d failed=%d",
+                reason,
+                res.attempted,
+                res.canceled,
+                res.failed,
+            )
+        return res
+
+    def _submit_order_idempotent(
+        self,
+        *,
+        ticker: str,
+        series_ticker: str | None,
+        side: str,
+        contracts: int,
+        yes_price: float,
+        post_only: bool,
+        safety_ctx: OrderSafetyContext,
+        cycle_bucket: str,
+        reduce_only: bool = False,
+        level_index: int = 1,
+        time_in_force: str | None = None,
+        expiration_time: int | None = None,
+        model_prob: float | None = None,
+        mirror_inputs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Crash-safe order submission: persist deterministic `client_order_id` BEFORE calling Kalshi API.
+
+        Prevents double-submission if the process crashes or a network timeout occurs mid-POST.
+        """
+        assert self.demo_client is not None
+        coid = self.storage.make_deterministic_client_order_id(
+            trading_env=self._trading_env,
+            market_ticker=ticker,
+            side=side,
+            price=yes_price,
+            contracts=contracts,
+            cycle_bucket=cycle_bucket,
+            reduce_only=reduce_only,
+            level_index=level_index,
+        )
+        intent_key = f"{ticker}:{side}:{yes_price:.4f}:{contracts}:L{level_index}:{'R' if reduce_only else 'O'}:{cycle_bucket}"
+        # Validate hard safety invariants BEFORE creating intent so blocked orders never pollute intent table
+        assert_order_matches_context(safety_ctx, side=side, contracts=contracts, yes_price=yes_price,
+                                     post_only=post_only, reduce_only=reduce_only, time_in_force=time_in_force)
+        self.safety_guard.check_order_allowed(safety_ctx)
+        if not reduce_only:
+            self._check_opening_stream(ticker)
+
+        mirrored = getattr(self.settings, "mirror_public_makers", False)
+        if mirrored and not reduce_only and not cycle_bucket.endswith("-passivetp") and mirror_inputs is None:
+            raise SafetyViolationError("Missing mirrored entry evidence")
+        if mirror_inputs is not None:
+            public_makers.require_demo_profile(self.settings)
+            if not mirrored or expiration_time != mirror_inputs["expires"]:
+                raise SafetyViolationError("Invalid mirrored entry profile or expiry")
+        intent, created = self.storage.create_order_intent(
+            client_order_id=coid,
+            trading_env=self._trading_env,
+            market_ticker=ticker,
+            series_ticker=series_ticker,
+            side=side,
+            price=yes_price,
+            count=contracts,
+            post_only=post_only,
+            reduce_only=reduce_only,
+            intent_key=intent_key,
+            model_prob=model_prob,
+            **({"mirror_inputs": mirror_inputs} if mirror_inputs is not None else {}),
+        )
+        if not created:
+            raise RuntimeError(
+                f"Duplicate order intent suppressed for {ticker} (client_order_id={coid}, state={intent.get('state')})"
+            )
+
+        pair = (coid, mirror_evidence.digest(mirror_inputs)) if mirror_inputs is not None else None
+        token = _mirror_check.set(pair)
+        try:
+            if not reduce_only:
+                self._check_opening_stream(ticker)
+            if pair is not None:
+                mirror_evidence.dispatch(self.storage.conn, pair, ticker, datetime.now(timezone.utc))
+            resp = self.demo_client.create_order(
+                ticker=ticker,
+                side=side,
+                contracts=contracts,
+                yes_price=yes_price,
+                post_only=post_only,
+                reduce_only=reduce_only,
+                time_in_force=time_in_force,
+                client_order_id=coid,
+                safety_ctx=safety_ctx,
+                **({"expiration_time": expiration_time} if expiration_time is not None else {}),
+            )
+            tif = time_in_force or ("good_till_canceled" if post_only else "immediate_or_cancel")
+            acknowledged = order_receipts.record_create(
+                self.storage, resp, trading_env=self._trading_env, ticker=ticker,
+                series_ticker=series_ticker, client_id=coid, side=side, price=yes_price,
+                contracts=contracts, post_only=post_only, immediate=tif == "immediate_or_cancel",
+                now=utc_now_iso(),
+            )
+        except Exception as exc:
+            # A malformed success response can raise ValueError after acceptance.
+            # A conflict can indicate an existing order. Neither proves rejection.
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if isinstance(exc, SafetyViolationError) or status_code in (400, 401, 403, 404, 422):
+                self.storage.mark_order_intent_failed(coid, str(exc))
+            else:
+                self._account_session = self._account_started = None
+                self._last_reconciliation_ok = False
+                self._last_reconciliation_error = "Order submission outcome unknown"
+            raise
+        finally:
+            _mirror_check.reset(token)
+
+        # Never classify a readback error after acceptance as a rejected POST.
+        if post_submit_check.should_reconcile_post_submit(
+            post_only=post_only, reduce_only=reduce_only, submit_ack=acknowledged,
+        ):
+            self._reconcile_submission(acknowledged)
+        return acknowledged
+
+    def _reconcile_submission(self, acknowledged):
+        # Even a successful readback cannot refresh the caller's pre-trade risk
+        # snapshot. Require the next full cycle for new opening exposure.
+        self._account_session = self._account_started = None
+        self._last_reconciliation_ok = False
+        self._last_reconciliation_error = "Unverified submission receipt"
+        result = post_submit_check.reconcile_post_submit(
+            self.storage, self.demo_client, trading_env=self._trading_env,
+            submit_ack=acknowledged, safety_guard=self.safety_guard,
+        )
+        if result.exposure_blocked or not result.reconciled or not result.audit_matched:
+            self._last_reconciliation_error = f"Post-submit reconciliation blocked: {result.status}"
+            logger.warning("%s", self._last_reconciliation_error)
+            return
+        self._register_receipt_fills(result.normalized_fills)
+        self._last_reconciliation_ok = True
+        self._last_reconciliation_error = None
+        self._post_submit_fills = getattr(self, "_post_submit_fills", 0) + result.fills_new
+
+    def _register_receipt_fills(self, norm_fills):
+        forecasts = self.storage.fill_forecasts(trading_env=self._trading_env)
+        for nf in norm_fills:
+            tk_f = str(nf.get("market_ticker") or "")
+            yp_f = nf.get("yes_price")
+            cnt_f = float(nf.get("count") or 0.0)
+            if not tk_f or yp_f is None or cnt_f <= 0.0:
+                continue
+            m_side = self._markout_side(nf["raw"])
+            if not m_side or not nf.get("created_time"):
+                continue
+            st_f = tk_f.split("-", 1)[0]
+            tkey_f = build_target_key(st_f, {"ticker": tk_f})
+            mp_f = self.storage.get_station_mapping_by_target(tkey_f)
+            icao_f = str(mp_f["icao_station"]) if mp_f else ""
+            seg_f = classify_strategy_segment(series_ticker=st_f, side=m_side, limit_price=float(yp_f))
+            self.markout_monitor.record_fill(
+                market_ticker=tk_f,
+                segment=seg_f,
+                side=m_side,
+                fill_price=float(yp_f),
+                contracts=cnt_f,
+                model_prob=forecasts.get(nf["fill_id"]),
+                fill_ts=str(nf.get("created_time") or utc_now_iso()),
+                station_icao=icao_f,
+                fill_id=str(nf["fill_id"]),
+                fee_dollars=nf["fee_dollars"],
+            )
+
+    def _reconcile_pending_order_intents(
+        self,
+        *,
+        resting_orders: list[dict[str, Any]],
+        all_recent_orders: list[dict[str, Any]],
+        norm_fills: list[dict[str, Any]],
+    ) -> int:
+        """Safely reconcile crash-interrupted PENDING order intents against live exchange state."""
+        pending = self.storage.get_pending_order_intents(trading_env=self._trading_env)
+        if not pending:
+            return 0
+
+        by_coid: dict[str, dict[str, Any]] = {}
+        owners: dict[str, str] = {}
+        for records in (all_recent_orders, resting_orders):
+            seen = set()
+            for o in records:
+                c, oid = o.get("client_order_id"), o.get("order_id")
+                if not isinstance(oid, str) or not oid.strip() or oid in seen:
+                    return 0
+                seen.add(oid)
+                if owners.setdefault(oid, c) != c:
+                    return 0
+                # One identical row can legitimately appear in both responses.
+                if c and (not isinstance(c, str) or by_coid.setdefault(c, o) != o):
+                    return 0
+
+        reconciled = 0
+        for intent in pending:
+            coid = str(intent["client_order_id"])
+            matched = by_coid.get(coid)
+            if matched is not None:
+                oid = matched.get("order_id")
+                if (not isinstance(oid, str) or not oid.strip()
+                        or matched.get("ticker") != intent["market_ticker"]
+                        or matched.get("book_side", matched.get("side")) != intent["side"]
+                        or parse_float(matched.get("yes_price_dollars")) != float(intent["price"])
+                        or parse_float(matched.get("initial_count_fp")) != float(intent["count"])):
+                    continue
+                if self.storage.conn.execute("""
+                        SELECT 1 FROM demo_orders WHERE order_id=? AND client_order_id IS NOT ?
+                        UNION ALL SELECT 1 FROM order_intents WHERE trading_env=?
+                        AND order_id=? AND client_order_id IS NOT ? LIMIT 1
+                        """, (oid, coid, self._trading_env, oid, coid)).fetchone():
+                    continue
+                status = matched.get("status")
+                try:
+                    filled = Decimal(str(matched.get("fill_count_fp", matched.get("fill_count"))))
+                    remaining = Decimal(str(matched.get("remaining_count_fp", matched.get("remaining_count"))))
+                    total = Decimal(str(intent["count"]))
+                    if not (filled.is_finite() and remaining.is_finite()
+                            and 0 <= filled <= total and 0 <= remaining <= total
+                            and ((status == "resting" and remaining > 0 and filled + remaining == total)
+                                 or (status == "executed" and filled == total and remaining == 0)
+                                 or (status == "canceled" and remaining == 0))):
+                        continue
+                except InvalidOperation:
+                    continue
+                fill_cnt, rem_cnt = float(filled), float(remaining)
+                if oid:
+                    self.storage.upsert_demo_order(
+                        {
+                            "order_id": oid,
+                            "client_order_id": coid,
+                            "market_ticker": str(matched.get("ticker") or intent["market_ticker"]),
+                            "series_ticker": intent.get("series_ticker"),
+                            "side": str(matched.get("book_side") or intent["side"]),
+                            "price": parse_float(matched.get("yes_price_dollars") or matched.get("price")) or float(intent["price"]),
+                            "count": parse_float(matched.get("initial_count_fp") or matched.get("count")) or float(intent["count"]),
+                            "fill_count": fill_cnt,
+                            "remaining_count": rem_cnt,
+                            "status": status,
+                            "post_only": bool(intent.get("post_only", 1)),
+                            "created_at": str(matched.get("created_time") or intent["created_at"]),
+                        },
+                        trading_env=self._trading_env,
+                    )
+                self.storage.mark_order_intent_reconciled(coid, oid or None, state="RECONCILED")
+                reconciled += 1
+                continue
+
+            # Missing from order history does not prove rejection, regardless of age.
+        return reconciled
 
     def close(self) -> None:
+        if self.ws_supervisor is not None:
+            self.ws_supervisor.stop()
         self.demo_public.close()
         self.prod_public.close()
         if self.demo_client is not None:
@@ -250,8 +882,69 @@ class DemoTrader:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _validate_account_rows(self, positions, resting, fills, settlements):
+        """Reject ambiguous pages before a database upsert can hide conflicts."""
+        for rows, field in ((positions, "ticker"), (resting, "order_id"),
+                            (fills, "fill_id"), (settlements, "ticker")):
+            seen = set()
+            for row in rows:
+                key = row.get(field)
+                if field == "fill_id" and not key:
+                    key = row.get("trade_id")
+                if not isinstance(key, str) or not key.strip() or key in seen:
+                    raise ValueError(f"Duplicate or missing {field} in account history")
+                seen.add(key)
+
+        def amount(row, field, legacy=None, scale=1):
+            value = (Decimal(str(row[field])) if field in row
+                     else Decimal(str(row[legacy])) / scale)
+            if not value.is_finite() or value < 0 or value > Decimal("1e15"):
+                raise ValueError(f"Invalid account amount {field}")
+            return value
+
+        def fill_terms(row):
+            count = amount(row, "count_fp", "count")
+            yes = amount(row, "yes_price_dollars", "yes_price", 100)
+            no = amount(row, "no_price_dollars", "no_price", 100)
+            if (not count or yes + no != 1 or not isinstance(row.get("is_taker"), bool)
+                    or not row.get("order_id") or not row.get("ticker")):
+                raise ValueError("Invalid fill terms")
+            return (row["order_id"], row["ticker"], row.get("book_side"), row["is_taker"],
+                    count, yes, no, amount(row, "fee_cost", "fee_dollars"))
+
+        def settlement_terms(row):
+            return (row["market_result"], row["settled_time"],
+                    amount(row, "yes_count_fp", "yes_count"), amount(row, "no_count_fp", "no_count"),
+                    amount(row, "yes_total_cost_dollars"), amount(row, "no_total_cost_dollars"),
+                    amount(row, "fee_cost"), amount(row, "revenue_dollars", "revenue", 100))
+
+        # A correction needs review before it can change daily loss or exposure.
+        for rows, terms, query in (
+            (fills, fill_terms, "SELECT raw_json FROM demo_fills WHERE fill_id=? AND trading_env=?"),
+            (settlements, settlement_terms,
+             "SELECT raw_json FROM demo_settlements WHERE market_ticker=? AND trading_env=?"),
+        ):
+            for row in rows:
+                key = (row.get("fill_id") or row.get("trade_id")) if rows is fills else row["ticker"]
+                current = terms(row)
+                previous = self.storage.conn.execute(query, (key, self._trading_env)).fetchone()
+                if previous and terms(json.loads(previous[0])) != current:
+                    raise ValueError("Changed fill or settlement history")
+
     def _reconcile_account(self) -> tuple[float, float, list[dict[str, Any]], list[dict[str, Any]], int, int]:
-        """Fetch live demo balance, positions, resting orders, fills, and settlements."""
+        """Fetch live demo/production balance, positions, resting orders, fills, and settlements.
+
+        Fail-closed health discipline:
+        - Marks `self._last_reconciliation_ok = False` whenever ANY account read fails or
+          returns partial/truncated pagination so new opening orders are strictly blocked.
+        - Reconciles exact `fill_count`, weighted `avg_fill_price`, and `fee_dollars` from
+          `demo_fills` onto `demo_orders` (fixing executed resting makers showing fill_count=0).
+        - Reconciles any crash-interrupted `PENDING` intents from `order_intents`.
+        """
+        self._last_reconciliation_ok = True
+        self._last_reconciliation_error = None
+        self._account_session = None
+        self._account_started = None
         if self.demo_client is None:
             # Dry-run paper bankroll matches configured max exposure * 4
             return (
@@ -263,11 +956,42 @@ class DemoTrader:
                 0,
             )
 
-        bal = self.demo_client.get_balance(subaccount=0)
-        positions = self.demo_client.get_positions(count_filter="position")
-        resting_orders = self.demo_client.list_orders(status="resting")
-        fills_raw = self.demo_client.get_fills(limit=100)
-        settlements_raw = self.demo_client.get_settlements(limit=100)
+        guard = getattr(self, "ws_supervisor", None)
+        # Continue read-only reconciliation while paused, without authorizing exposure.
+        session = (self.demo_client.trading_session
+                   if self.demo_client.is_trading_active(require_fresh=True) is True else None)
+        started = (time.monotonic(), time.time())
+        epoch = guard.protection.account_epoch() if guard else None
+        try:
+            waiting = order_transitions.awaiting_account(self.storage.conn, self._trading_env)
+            recovering = any(not i["post_only"] for i in
+                             self.storage.get_pending_order_intents(trading_env=self._trading_env))
+            bal = self.demo_client.get_balance(subaccount=0)
+            positions = self.demo_client.get_positions(count_filter="position")
+            resting_orders = self.demo_client.list_orders(status="resting")
+            fills_raw = self.demo_client.get_fills(limit=100)
+            settlements_raw = self.demo_client.get_settlements(limit=100)
+            if not isinstance(positions, list) or not isinstance(resting_orders, list) or not isinstance(fills_raw, list) or not isinstance(settlements_raw, list):
+                raise RuntimeError("Reconciliation returned non-list payload.")
+            fills_raw = order_transitions.fill_history(
+                self.demo_client, self.storage.conn, self._trading_env, fills_raw)
+            # The isolated pilot returns its own validated, stricter history.
+            all_recent_orders = self._validate_account_rows(positions, resting_orders, fills_raw, settlements_raw)
+            if all_recent_orders is None:
+                all_recent_orders = order_transitions.check_account(self.demo_client, self.storage.conn,
+                    self._trading_env, resting_orders, fills_raw, positions, settlements_raw)
+            if waiting or recovering:
+                after = self.demo_client.get_balance(subaccount=0)
+                order_transitions.confirm_cash(self.storage.conn, self._trading_env, waiting,
+                                               bal.balance_dollars, after.balance_dollars)
+                bal = after
+            from .cash_observations import observe
+            observe(self.storage.conn, self._trading_env, all_recent_orders, settlements_raw)
+        except Exception as exc:
+            self._last_reconciliation_ok = False
+            self._last_reconciliation_error = f"Account reconciliation failed: {exc}"
+            logger.error("FAIL-CLOSED RECONCILIATION ERROR (opening orders paused): %s", exc)
+            return (0.0, 0.0, [], [], 0, 0)
 
         # Normalize & store fills
         norm_fills: list[dict[str, Any]] = []
@@ -285,6 +1009,8 @@ class DemoTrader:
             if cnt is None and f.get("count") is not None:
                 cnt = float(f["count"])
             fee = parse_float(f.get("fee_cost"))
+            if fee is None:
+                fee = parse_float(f.get("fee_dollars"))
             norm_fills.append(
                 {
                     "fill_id": str(fid),
@@ -302,7 +1028,6 @@ class DemoTrader:
                 }
             )
         fills_new = self.storage.upsert_demo_fills(norm_fills, trading_env=self._trading_env)
-
         # Normalize & store settlements
         norm_settles: list[dict[str, Any]] = []
         for s in settlements_raw:
@@ -340,23 +1065,36 @@ class DemoTrader:
             )
         settles_new = self.storage.upsert_demo_settlements(norm_settles, trading_env=self._trading_env)
 
-        # Keep local demo_orders table in sync with live resting orders & fills
-        live_resting_ids = {str(o.get("order_id") or "") for o in resting_orders if o.get("order_id")}
-        filled_order_ids = {str(f.get("order_id") or "") for f in norm_fills if f.get("order_id")}
-        local_resting = self.storage.conn.execute(
-            "SELECT order_id FROM demo_orders WHERE status = 'resting' AND trading_env = ?",
-            (self._trading_env,),
-        ).fetchall()
-        now_sync = utc_now_iso()
-        for r in local_resting:
-            oid = str(r["order_id"])
-            if oid not in live_resting_ids:
-                new_status = "executed" if oid in filled_order_ids else "canceled"
-                self.storage.conn.execute(
-                    "UPDATE demo_orders SET status = ?, remaining_count = 0.0, updated_at = ? WHERE order_id = ?",
-                    (new_status, now_sync, oid),
-                )
-        self.storage.conn.commit()
+        # Reconcile crash-interrupted PENDING order intents against live exchange orders
+        if self.storage.get_pending_order_intents(trading_env=self._trading_env):
+            self._reconcile_pending_order_intents(
+                resting_orders=resting_orders,
+                all_recent_orders=all_recent_orders,
+                norm_fills=norm_fills,
+            )
+            if self.storage.get_pending_order_intents(trading_env=self._trading_env):
+                self._last_reconciliation_ok = False
+                self._last_reconciliation_error = "Unresolved order intent awaiting exchange evidence"
+
+        # Reconcile exact fill_count, weighted avg_fill_price, and fee_dollars onto local demo_orders
+        self.storage.reconcile_orders_from_fills(
+            trading_env=self._trading_env,
+            live_resting_orders=resting_orders,
+        )
+
+        # Crash recovery must link the order to its intent before attributing fills.
+        self._register_receipt_fills(norm_fills)
+
+        if guard and self._last_reconciliation_ok:
+            guard.protection.reconcile(epoch, fills_raw)
+        if self._last_reconciliation_ok:
+            order_transitions.finish_scan(self.storage.conn, self._trading_env, waiting)
+            if order_transitions.awaiting_account(self.storage.conn, self._trading_env):
+                self._last_reconciliation_ok = False
+                self._last_reconciliation_error = "New order arrived during account scan"
+        if self._last_reconciliation_ok and session is not None and session is self.demo_client.trading_session:
+            self._account_started = started
+            self._account_session = session
 
         return (
             bal.balance_dollars,
@@ -368,7 +1106,9 @@ class DemoTrader:
         )
 
     def _refresh_highres_conus_forecasts(self) -> int:
-        """Fetch latest hourly NOAA NBM 2.5km + HRRR 3km CONUS forecasts in 1 batched call (<0.5s)."""
+        """One best-effort batch per eligible cycle. Never sleep through a retry."""
+        if time.monotonic() < self._highres_retry_at:
+            return 0
         rows = self.storage.conn.execute(
             """
             SELECT DISTINCT icao_station, latitude, longitude, timezone
@@ -383,16 +1123,24 @@ class DemoTrader:
         stations = [dict(r) for r in rows]
         stored = 0
         try:
-            with OpenMeteoEnsembleClient() as om:
+            # The collector can retry in the background. A trader is holding
+            # an account snapshot and must return promptly to risk checks.
+            with (RateLimitedHttpClient(user_agent="kalshi-weather-demo/0.2",
+                                        timeout_seconds=3, max_retries=0) as http,
+                  OpenMeteoEnsembleClient(http_client=http) as om):
                 batch = om.fetch_highres_conus_batch(
                     stations=stations, forecast_days=3, include_hourly=True
                 )
+            if not any(batch.values()):
+                raise ValueError("Empty forecast batch")
             for mid, items in batch.items():
                 for st, summaries, init_iso, compact_hourly in items:
                     self.storage.insert_open_meteo_run(
                         station_icao=str(st["icao_station"]),
                         model_id=mid,
                         init_time_utc=init_iso,
+                        # Keep the same run key and availability convention as
+                        # the collector. Storage tracks actual receipt separately.
                         availability_time_utc=init_iso,
                         latitude=float(st["latitude"]),
                         longitude=float(st["longitude"]),
@@ -403,9 +1151,26 @@ class DemoTrader:
                         daily_summaries=summaries,
                     )
                     stored += len(summaries)
+            self._highres_failures = 0
+            self._highres_retry_at = 0.0
             logger.info("Refreshed high-res CONUS forecasts (NBM 2.5km + HRRR 3km): %d station-days stored", stored)
         except Exception as exc:
-            logger.warning("High-res CONUS forecast refresh failed (falling back to cached runs): %s", exc)
+            self._highres_failures = min(5, self._highres_failures + 1)
+            delay = min(3600, 300 * 2**(self._highres_failures-1))
+            response = getattr(exc, "response", None)
+            if response is not None and (retry := response.headers.get("Retry-After")):
+                try:
+                    if retry.isascii() and retry.isdigit():
+                        delay = max(delay, float(int(retry)))
+                    else:
+                        retry_at = parsedate_to_datetime(retry)
+                        if retry_at.tzinfo:
+                            delay = max(delay, retry_at.timestamp() - time.time())
+                except (ValueError, TypeError, OverflowError, OSError):
+                    pass
+            self._highres_retry_at = time.monotonic() + delay
+            logger.warning("High-res forecast unavailable (%s), deferring retries for %.0fs. "
+                           "Existing data freshness checks still apply.", type(exc).__name__, delay)
         return stored
 
     def _refresh_live_asos_metars(self) -> int:
@@ -643,15 +1408,15 @@ class DemoTrader:
 
             if cancel_reason and oid and tk:
                 try:
-                    self.demo_client.cancel_order(order_id=oid, market_ticker=tk)
+                    order_receipts.cancel_observed(self.demo_client, o)
                     canceled += 1
                     self.storage.upsert_demo_order(
                         {
                             "order_id": oid,
                             "client_order_id": o.get("client_order_id"),
                             "market_ticker": tk,
-                            "side": str(o.get("side") or "bid"),
-                            "price": parse_float(o.get("price")) or 0.0,
+                            "side": str(o.get("book_side") or o.get("side") or "bid"),
+                            "price": parse_float(o.get("yes_price_dollars") or o.get("price")) or 0.0,
                             "count": parse_float(o.get("initial_count_fp") or o.get("count")) or 0.0,
                             "fill_count": parse_float(o.get("fill_count_fp") or o.get("fill_count")) or 0.0,
                             "remaining_count": 0.0,
@@ -668,11 +1433,247 @@ class DemoTrader:
 
         return canceled, still_resting
 
+    def _accept_temperature_event(self, series, event, day, mapping, markets) -> bool:
+        """Require station-local time and keep Celsius contracts out of Fahrenheit pricing."""
+        return bool(mapping.get("icao_station") and mapping.get("timezone") and markets
+                    and not is_celsius_contract(series)
+                    and not any(is_celsius_contract(m.get("ticker") or series, m) for m in markets))
+
+    def _price_weather_events(self, weather: WeatherSnapshot, demo_markets_by_series, series_fee_map):
+        """Price every event from the same weather and station mapping snapshot."""
+        now = weather.cutoff
+        pure_model_prob_by_ticker: dict[str, float] = {}
+        phys_locked_by_ticker: dict[str, bool] = {}
+        has_highres_by_ticker: dict[str, bool] = {}
+        market_eval_records: list[dict[str, Any]] = []
+
+        for st, mkts in demo_markets_by_series.items():
+            fee_type, fee_mult = series_fee_map.get(st, ("quadratic", 1.0))
+            by_event: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for m in mkts:
+                by_event[str(m.get("event_ticker") or "")].append(m)
+
+            for evt, evt_mkts in by_event.items():
+                target_date = parse_event_target_date(evt)
+                if not target_date:
+                    continue
+
+                is_high = st.startswith("KXHIGH")
+                is_low = st.startswith("KXLOWT")
+                is_rain = st == "KXRAIN"
+
+                if is_high or is_low:
+                    mp = self.storage.get_station_mapping_by_target(st)
+                    if not mp or not self._accept_temperature_event(st, evt, target_date, mp, evt_mkts):
+                        continue
+                    icao = str(mp["icao_station"])
+                    tz_name = str(mp["timezone"])
+                    metric = "high" if is_high else "low"
+                    ens = weather.load_ensemble_members(
+                        station_icao=icao,
+                        target_date_lst=target_date,
+                        as_of_dt=now,
+                    )
+                    members = ens["max_temp_f"] if is_high else ens["min_temp_f"]
+                    if not members:
+                        continue
+                    nws_temp, _ = weather.load_nws_point_forecast(
+                        station_icao=icao,
+                        target_date_lst=target_date,
+                        metric=metric,
+                        as_of_dt=now,
+                        tz_name=tz_name,
+                    )
+                    (obs_max, obs_min, _, obs_exact, obs_covers_start,
+                     dsm_max_conf, dsm_min_conf) = weather.load_intraday_observed_extremes_detailed(
+                        station_icao=icao,
+                        target_date_lst=target_date,
+                        tz_name=tz_name,
+                        as_of_dt=now,
+                    )
+                    obs_dsm_conf = dsm_max_conf if is_high else dsm_min_conf
+                    rem_ext, hrs_to_end = weather.load_remaining_day_nowcast_extreme(
+                        station_icao=icao,
+                        target_date_lst=target_date,
+                        metric=metric,
+                        as_of_dt=now,
+                        tz_name=tz_name,
+                    )
+                    obs_constraint = obs_max if is_high else obs_min
+                    if self._explicit_calibration is None:
+                        cal_by_metric = weather.load_empirical_calibrations(now, target_date_lst=target_date)
+                    else:
+                        cal_by_metric = dict.fromkeys(("high", "low"), self._explicit_calibration)
+                    metric_cal = cal_by_metric[metric]
+                    station_biases = weather.load_station_bias_adjustments(
+                        cal_by_metric, now, target_date_lst=target_date,
+                    )
+                    hr_pts = ens.get("highres_max_f" if is_high else "highres_min_f") or {}
+                    mos_g = weather.load_mos_guidance(
+                        station_icao=icao,
+                        target_date_lst=target_date,
+                        metric=metric,
+                        as_of_dt=now,
+                        tz_name=tz_name,
+                    )
+                    model_st_biases = weather.load_rolling_model_station_biases(
+                        now, target_date_lst=target_date,
+                    ).get((icao, metric))
+                    has_hr = bool(hr_pts) or (mos_g.nbs_temp_f is not None)
+                    st_bias = station_biases.get((icao, metric), 0.0)
+                    dist = build_temp_distribution(
+                        station_icao=icao,
+                        target_date_lst=target_date,
+                        metric=metric,
+                        raw_members_f=members,
+                        calibration=metric_cal,
+                        nws_point_f=nws_temp,
+                        highres_points_f=hr_pts,
+                        mos_guidance=mos_g,
+                        model_station_biases=model_st_biases,
+                        station_bias_f=st_bias,
+                        observed_constraint_f=obs_constraint,
+                        obs_is_exact_asos=obs_exact,
+                        obs_is_dsm_confirmed=obs_dsm_conf,
+                        remaining_extreme_f=rem_ext,
+                        hours_to_day_end=hrs_to_end,
+                    )
+                    # Strict physical lock-in detection (prevents premature lock-in before evening fronts
+                    # or when morning observations are missing for daily lows!)
+                    is_phys_locked = is_temp_physically_locked(
+                        metric=metric,
+                        obs_constraint_f=obs_constraint,
+                        obs_is_exact=obs_exact,
+                        remaining_extreme_f=rem_ext,
+                        remaining_sigma_f=dist.remaining_sigma_f,
+                        hours_to_day_end=hrs_to_end,
+                        obs_covers_day_start=obs_covers_start if is_low else True,
+                    )
+                    specs = [
+                        BracketSpec(
+                            ticker=str(m["ticker"]),
+                            strike_type=str(m.get("strike_type") or ""),
+                            floor_strike=parse_float(m.get("floor_strike")),
+                            cap_strike=parse_float(m.get("cap_strike")),
+                        )
+                        for m in evt_mkts
+                        if m.get("strike_type")
+                    ]
+                    probs = price_temperature_brackets(dist, specs)
+                    is_post_cut = self._is_past_intraday_cutoff(st, target_date, tz_name, now)
+                    for m in evt_mkts:
+                        tk = str(m["ticker"])
+                        if tk not in probs:
+                            continue
+                        p_w = probs[tk]
+                        # A model tail probability alone cannot establish physical elimination.
+                        pure_model_prob_by_ticker[tk] = p_w
+                        phys_locked_by_ticker[tk] = is_phys_locked
+                        has_highres_by_ticker[tk] = has_hr
+                        market_eval_records.append(
+                            {
+                                "market": m,
+                                "series_ticker": st,
+                                "event_ticker": evt,
+                                "station_icao": icao,
+                                "target_date_lst": target_date,
+                                "tz_name": tz_name,
+                                "fee_type": fee_type,
+                                "fee_mult": fee_mult,
+                                "p_weather": p_w,
+                                "is_post_cut": is_post_cut,
+                                "is_phys_locked": is_phys_locked,
+                                "is_dsm_confirmed": obs_dsm_conf,
+                                "has_highres": has_hr,
+                                "sample_count": metric_cal.sample_count,
+                            }
+                        )
+
+                elif is_rain:
+                    for m in evt_mkts:
+                        tk = str(m["ticker"])
+                        tkey = build_target_key(st, m)
+                        mp = self.storage.get_station_mapping_by_target(tkey)
+                        if not mp or not mp.get("icao_station") or not mp.get("timezone"):
+                            continue
+                        icao = str(mp["icao_station"])
+                        tz_name = str(mp["timezone"])
+                        ens = weather.load_ensemble_members(
+                            station_icao=icao,
+                            target_date_lst=target_date,
+                            as_of_dt=now,
+                        )
+                        if not ens["precip_in"]:
+                            continue
+                        rain_g = weather.load_remaining_day_rain_guidance(
+                            station_icao=icao,
+                            target_date_lst=target_date,
+                            as_of_dt=now,
+                            tz_name=tz_name,
+                        )
+                        p_by_m = ens.get("precip_by_model") or {}
+                        ifs_p = p_by_m.get("ecmwf_ifs025")
+                        aifs_p = p_by_m.get("ecmwf_aifs025")
+                        rain_has_hr = (
+                            rain_g.nbs_rem_pop is not None
+                            or rain_g.nws_rem_pop_pct is not None
+                            or bool(ifs_p)
+                        )
+                        p_rain = price_rain_probability(
+                            member_precips_in=ens["precip_in"],
+                            calibration=self.calibration,
+                            nws_pop_pct=rain_g.nws_rem_pop_pct,
+                            nbs_pop=rain_g.nbs_rem_pop,
+                            gfs_pop=rain_g.gfs_rem_pop,
+                            already_rained=rain_g.already_rained,
+                            ecmwf_ifs_precips_in=ifs_p,
+                            ecmwf_aifs_precips_in=aifs_p,
+                            is_same_day=rain_g.is_same_day,
+                            hours_to_day_end=rain_g.hours_to_day_end,
+                            use_logit_blend=True,
+                        )
+                        is_post_cut = self._is_past_intraday_cutoff(st, target_date, tz_name, now)
+                        pure_model_prob_by_ticker[tk] = p_rain
+                        phys_locked_by_ticker[tk] = bool(rain_g.already_rained)
+                        has_highres_by_ticker[tk] = rain_has_hr
+                        market_eval_records.append(
+                            {
+                                "market": m,
+                                "series_ticker": st,
+                                "event_ticker": evt,
+                                "station_icao": icao,
+                                "target_date_lst": target_date,
+                                "tz_name": tz_name,
+                                "fee_type": fee_type,
+                                "fee_mult": fee_mult,
+                                "p_weather": p_rain,
+                                "is_post_cut": is_post_cut,
+                                "is_phys_locked": bool(rain_g.already_rained),
+                                "is_dsm_confirmed": bool(rain_g.already_rained),
+                                "has_highres": rain_has_hr,
+                                "sample_count": self.calibration.sample_count,
+                            }
+                        )
+
+        return pure_model_prob_by_ticker, phys_locked_by_ticker, has_highres_by_ticker, market_eval_records
+
     def run_cycle(self) -> DemoCycleSummary:
-        """Execute one full demo trading cycle with full audit logging."""
+        """Include verified executions from the same cycle in the returned counts."""
+        self._post_submit_fills = 0
+        summary = self._run_trading_cycle()
+        summary.fills_reconciled += self._post_submit_fills
+        return summary
+
+    def _run_trading_cycle(self) -> DemoCycleSummary:
+        self._assert_execution_environment()
+        self.safety_guard.assert_venue(self.settings.trading_base_url)
+        engaged, ks_reason = is_kill_switch_engaged(self.settings.safety)
+        if engaged:
+            self.cancel_all_resting_orders(reason=f"Kill switch engaged: {ks_reason}")
         self.safety_guard.assert_startup_safe()
         now = datetime.now(timezone.utc)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        cycle_bucket = now.strftime("%Y%m%dT%H%M")
 
         (
             balance,
@@ -690,6 +1691,14 @@ class DemoTrader:
             fills_reconciled=fills_new,
             settlements_reconciled=settles_new,
         )
+
+        # Fail-closed health check: if account reconciliation failed or was partial, never open new orders!
+        if not self._last_reconciliation_ok:
+            logger.error(
+                "Aborting order actions this cycle due to failed reconciliation: %s",
+                self._last_reconciliation_error,
+            )
+            return summary
 
         # Load station mappings & series fee metadata from Stage 1 SQLite DB
         series_tickers = self.storage.get_active_series_tickers()
@@ -709,28 +1718,40 @@ class DemoTrader:
         # Fetch open markets across our mapped weather series (paced cleanly by KalshiPublicClient)
         demo_markets_by_series: dict[str, list[dict[str, Any]]] = {}
         demo_market_by_ticker: dict[str, dict[str, Any]] = {}
+        quote_batches = []
         close_by_ticker: dict[str, str | None] = {}
         for st in series_tickers:
             if st == "KXRAIN" and not self.settings.strategy.trade_rain_markets:
                 continue
             try:
+                started = datetime.now(timezone.utc)
                 mkts = self.demo_public.list_markets(
                     series_ticker=st, status="open", limit=200, max_pages=1
                 )
+                received = datetime.now(timezone.utc)
             except Exception as exc:
                 logger.warning("Market fetch failed for %s: %s", st, exc)
                 continue
             if mkts:
                 demo_markets_by_series[st] = mkts
+                mids = {}
                 for m in mkts:
                     mtk = str(m["ticker"])
                     demo_market_by_ticker[mtk] = m
                     close_by_ticker[mtk] = m.get("close_time")
+                    bid = parse_float(m.get("yes_bid_dollars"))
+                    ask = parse_float(m.get("yes_ask_dollars"))
+                    if bid is not None and ask is not None and 0 < bid < ask < 1:
+                        mids[mtk] = (bid + ask) / 2
+                if mids:
+                    quote_batches.append((started, received, mids))
 
         trading_active = (
             True
             if (self.dry_run or self.demo_client is None)
-            else self.demo_client.is_trading_active()
+            else (self._account_session is not None
+                  and self.demo_client.is_trading_active(require_fresh=True)
+                  and self._account_session is self.demo_client.trading_session)
         )
 
         # Cancel stale orders before computing current exposure (skip during exchange maintenance)
@@ -767,7 +1788,7 @@ class DemoTrader:
                 continue
             qty = parse_float(p.get("position_fp") or p.get("position")) or 0.0
             pos_qty_by_ticker[tk] = qty
-            exp = _estimate_position_exposure(p)
+            exp = order_transitions.position_risk(p)
             total_exposure += exp
             exposure_by_ticker[tk] += exp
             exposure_by_region[_ticker_region(tk)] += exp
@@ -775,53 +1796,81 @@ class DemoTrader:
         for o in active_resting:
             tk = str(o.get("ticker") or "")
             if not tk:
-                continue
+                raise SafetyViolationError("Resting order missing ticker")
             resting_by_ticker[tk].append(o)
-            rem = parse_float(o.get("remaining_count_fp") or o.get("remaining_count")) or 0.0
-            px = parse_float(o.get("yes_price_dollars") or o.get("price")) or 0.50
-            action = str(o.get("action") or "").lower()
-            side = str(o.get("side") or "bid").lower()
-            is_sell_yes = (action == "sell") or (side == "ask")
-            # Position-reducing closing orders consume $0.00 collateral on Kalshi — do not double-count!
-            pos_qty = pos_qty_by_ticker.get(tk, 0.0)
-            is_closing_order = (pos_qty > 0 and is_sell_yes and rem <= pos_qty + 1e-6) or (
-                pos_qty < 0 and (not is_sell_yes) and rem <= abs(pos_qty) + 1e-6
-            )
-            if is_closing_order:
-                continue
             resting_tickers.add(tk)
-            cost_pc = (1.0 - px) if is_sell_yes else px
-            exp = rem * cost_pc
+            exp = resting_principal(o)
             total_exposure += exp
             exposure_by_ticker[tk] += exp
             exposure_by_region[_ticker_region(tk)] += exp
 
         # Dynamic equity-scaled exposure ceiling: compound up to 85% of live account equity
         # (never exceeding configured hard safety cap or available cash collateral).
-        account_equity = max(balance + portfolio_val, balance, 10.0)
+        live_equity = round(balance + portfolio_val, 4)
+        account_equity = max(live_equity, balance, 10.0)
         effective_max_exposure = min(
             self.settings.safety.max_open_exposure_dollars,
             round(0.85 * account_equity, 2),
         )
 
-        realized_loss_today = self.storage.realized_demo_loss_today_dollars(trading_env=self._trading_env)
-        self.storage.insert_demo_account_snapshot(
-            {
-                "snapshot_ts": now_iso,
-                "balance_dollars": balance,
-                "portfolio_value_dollars": portfolio_val,
-                "open_positions_count": len(positions),
-                "resting_orders_count": len(active_resting),
-                "estimated_open_exposure_dollars": round(total_exposure, 2),
-                "realized_daily_loss_dollars": round(realized_loss_today, 2),
-            },
+        loss_info = self.storage.effective_daily_loss_today_dollars(
+            current_equity_dollars=(None if self.dry_run else live_equity),
             trading_env=self._trading_env,
         )
+        realized_loss_today = float(loss_info["combined_realized_loss_dollars"])
+        intraday_drawdown_today = float(loss_info["intraday_mtm_drawdown_dollars"])
+        effective_loss_today = float(loss_info["effective_daily_loss_dollars"])
+
+        snap_payload = {
+            "snapshot_ts": now_iso,
+            "balance_dollars": balance,
+            "portfolio_value_dollars": portfolio_val,
+            "open_positions_count": len(positions),
+            "resting_orders_count": len(active_resting),
+            "estimated_open_exposure_dollars": round(total_exposure, 2),
+            "realized_daily_loss_dollars": round(effective_loss_today, 2),
+            "intraday_drawdown_dollars": round(intraday_drawdown_today, 2),
+            "high_water_equity_dollars": loss_info["high_water_equity_dollars"],
+        }
+        if self.dry_run:
+            # Strict table isolation: paper/dry-run equity NEVER contaminates live account snapshots
+            self.storage.insert_shadow_account_snapshot(
+                snap_payload,
+                mode="dry_run",
+                trading_env=self._trading_env,
+            )
+        else:
+            self.storage.insert_demo_account_snapshot(
+                snap_payload,
+                trading_env=self._trading_env,
+            )
+
+        # Hard daily-loss / intraday MTM drawdown circuit breaker:
+        # immediately cancel all resting orders on breach so exposure cannot keep growing!
+        if (
+            not self.dry_run
+            and effective_loss_today >= self.settings.safety.max_daily_loss_dollars - 1e-9
+        ):
+            reason = (
+                f"Daily loss breach (realized=${realized_loss_today:.2f}, "
+                f"intraday_mtm_drawdown=${intraday_drawdown_today:.2f}, "
+                f"effective=${effective_loss_today:.2f} >= cap=${self.settings.safety.max_daily_loss_dollars:.2f})"
+            )
+            cancel_res = self.cancel_all_resting_orders(reason=reason)
+            summary.orders_canceled += cancel_res.canceled
+            raise SafetyViolationError(
+                f"{reason}; max_daily_loss_dollars tripped and resting orders canceled."
+            )
 
         # Refresh live 0.1°C ASOS METARs (<0.4s) + hourly elite Open-Meteo models (<0.6s) + NOAA MOS (every 30m)
         self._refresh_live_asos_metars()
         self._refresh_highres_conus_forecasts()
         self._refresh_live_mos_bulletins()
+
+        # Account snapshots and idempotency keys refer to cycle start. Decisions
+        # must not predate weather reads made during the refresh above.
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         # Hard production stale-weather-data guard (blocks NEW opening orders if obs or ensembles go stale;
         # reduce-only exits & risk reductions remain allowed!)
@@ -840,29 +1889,6 @@ class DemoTrader:
         data_stale_reason: str | None = "; ".join(stale_reasons) if stale_reasons else None
         if data_stale_reason:
             logger.warning("STALE DATA GUARD ACTIVE (opening orders paused): %s", data_stale_reason)
-
-        # Auto-fit empirical high/low calibration + per-station microclimate biases
-        if self._explicit_calibration is not None:
-            cal_by_metric = {
-                "high": self._explicit_calibration,
-                "low": self._explicit_calibration,
-            }
-        else:
-            cal_by_metric = load_empirical_calibrations(self.storage.conn)
-            logger.info(
-                "Active calibration: high(n=%d, bias=%+.2f, scale=%.2f) low(n=%d, bias=%+.2f, scale=%.2f)",
-                cal_by_metric["high"].sample_count,
-                cal_by_metric["high"].bias_f,
-                cal_by_metric["high"].spread_scale,
-                cal_by_metric["low"].sample_count,
-                cal_by_metric["low"].bias_f,
-                cal_by_metric["low"].spread_scale,
-            )
-        station_biases = load_station_bias_adjustments(
-            self.storage.conn,
-            calibrations=cal_by_metric,
-        )
-        rolling_model_biases_cache: dict[str, dict[tuple[str, str], dict[str, float]]] = {}
 
         # Real-World Mode (default: use_prod_reference_oracle=False):
         # Strictly ZERO peeking at external Production quotes! Trade purely off real-world physical
@@ -923,260 +1949,39 @@ class DemoTrader:
             logger.info("Kalshi Demo exchange maintenance (trading_active=False); skipping order actions this cycle.")
             return summary
 
-        # --- Step A: Compute Pure Physical Meteorology Probabilities Across All Active Markets ---
-        # Computed BEFORE exits so Real-World Mode manages exits strictly from physical meteorology
-        # and live 0.1°C ASOS observations without touching any external exchange quotes!
-        pure_model_prob_by_ticker: dict[str, float] = {}
-        phys_locked_by_ticker: dict[str, bool] = {}
-        has_highres_by_ticker: dict[str, bool] = {}
-        market_eval_records: list[dict[str, Any]] = []
+        # Release the read snapshot before any websocket or order action.
+        with _pricing_snapshot(self.storage.conn, now) as weather:
+            (pure_model_prob_by_ticker, phys_locked_by_ticker, has_highres_by_ticker,
+             market_eval_records) = self._price_weather_events(
+                weather, demo_markets_by_series, series_fee_map,
+            )
+            if self.settings.mirror_public_makers:
+                station_deadlines = {
+                    key: public_makers.station_valid_until(self.storage.conn, *key, self.settings.safety, now)
+                    for key in {(r["station_icao"], r["target_date_lst"]) for r in market_eval_records}
+                }
 
-        for st, mkts in demo_markets_by_series.items():
-            fee_type, fee_mult = series_fee_map.get(st, ("quadratic", 1.0))
-            by_event: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for m in mkts:
-                by_event[str(m.get("event_ticker") or "")].append(m)
+        # Immediately push newly computed physical weather fair values (from fresh ASOS METAR/SPECI/DSM)
+        # to the live WebSocket supervisor so stale resting orders are canceled in milliseconds!
+        if self.ws_supervisor is not None:
+            if not self.ws_supervisor.stats()["running"] and demo_market_by_ticker:
+                self.ws_supervisor.start(market_tickers=list(demo_market_by_ticker.keys()))
+            if pure_model_prob_by_ticker:
+                ws_weather_cancels = self.ws_supervisor.on_weather_event(
+                    fair_probs_by_ticker=pure_model_prob_by_ticker,
+                    source="ASOS_METAR_DSM",
+                )
+                summary.orders_canceled += len(ws_weather_cancels)
 
-            for evt, evt_mkts in by_event.items():
-                target_date = parse_event_target_date(evt)
-                if not target_date:
-                    continue
-
-                is_high = st.startswith("KXHIGH")
-                is_low = st.startswith("KXLOWT")
-                is_rain = st == "KXRAIN"
-
-                if is_high or is_low:
-                    mp = self.storage.get_station_mapping_by_target(st)
-                    if not mp:
-                        continue
-                    icao = str(mp["icao_station"])
-                    tz_name = str(mp.get("timezone") or "America/New_York")
-                    metric = "high" if is_high else "low"
-                    ens = load_latest_ensemble_members(
-                        self.storage.conn,
-                        station_icao=icao,
-                        target_date_lst=target_date,
-                        as_of_utc=now_iso,
-                    )
-                    members = ens["max_temp_f"] if is_high else ens["min_temp_f"]
-                    if not members:
-                        continue
-                    nws_temp, _ = load_latest_nws_point_forecast(
-                        self.storage.conn,
-                        station_icao=icao,
-                        target_date_lst=target_date,
-                        metric=metric,
-                        as_of_utc=now_iso,
-                        tz_name=tz_name,
-                    )
-                    obs_max, obs_min, _, obs_exact = load_intraday_observed_extremes_detailed(
-                        self.storage.conn,
-                        station_icao=icao,
-                        target_date_lst=target_date,
-                        tz_name=tz_name,
-                        as_of_utc=now_iso,
-                    )
-                    dsm_max_conf, dsm_min_conf = load_intraday_dsm_confirmed_flags(
-                        self.storage.conn,
-                        station_icao=icao,
-                        target_date_lst=target_date,
-                        tz_name=tz_name,
-                        as_of_utc=now_iso,
-                        obs_max_f=obs_max,
-                        obs_min_f=obs_min,
-                    )
-                    obs_dsm_conf = dsm_max_conf if is_high else dsm_min_conf
-                    rem_ext, hrs_to_end = load_remaining_day_nowcast_extreme(
-                        self.storage.conn,
-                        station_icao=icao,
-                        target_date_lst=target_date,
-                        metric=metric,
-                        as_of_utc=now_iso,
-                        tz_name=tz_name,
-                    )
-                    obs_constraint = obs_max if is_high else obs_min
-                    metric_cal = cal_by_metric[metric]
-                    hr_pts = ens.get("highres_max_f" if is_high else "highres_min_f") or {}
-                    mos_g = load_latest_mos_guidance(
-                        self.storage.conn,
-                        station_icao=icao,
-                        target_date_lst=target_date,
-                        metric=metric,
-                        as_of_utc=now_iso,
-                        tz_name=tz_name,
-                    )
-                    bias_cutoff = settled_before_date_lst(now_iso, target_date)
-                    if bias_cutoff not in rolling_model_biases_cache:
-                        rolling_model_biases_cache[bias_cutoff] = load_rolling_model_station_biases(
-                            self.storage.conn,
-                            before_date_lst=bias_cutoff,
-                        )
-                    model_st_biases = rolling_model_biases_cache[bias_cutoff].get((icao, metric))
-                    has_hr = bool(hr_pts) or (mos_g.nbs_temp_f is not None)
-                    st_bias = station_biases.get((icao, metric), 0.0)
-                    dist = build_temp_distribution(
-                        station_icao=icao,
-                        target_date_lst=target_date,
-                        metric=metric,
-                        raw_members_f=members,
-                        calibration=metric_cal,
-                        nws_point_f=nws_temp,
-                        highres_points_f=hr_pts,
-                        mos_guidance=mos_g,
-                        model_station_biases=model_st_biases,
-                        station_bias_f=st_bias,
-                        observed_constraint_f=obs_constraint,
-                        obs_is_exact_asos=obs_exact,
-                        obs_is_dsm_confirmed=obs_dsm_conf,
-                        remaining_extreme_f=rem_ext,
-                        hours_to_day_end=hrs_to_end,
-                    )
-                    # Strict physical lock-in detection (prevents premature lock-in before evening fronts
-                    # or when morning observations are missing for daily lows!)
-                    obs_covers_start = True
-                    if is_low and obs_constraint is not None:
-                        try:
-                            d_start, _ = lst_day_utc_bounds(date.fromisoformat(target_date), tz_name)
-                            fo_row = self.storage.conn.execute(
-                                """
-                                SELECT MIN(obs_time_utc) FROM nws_observations
-                                WHERE station_icao = ? AND obs_time_utc >= ? AND obs_time_utc <= ?
-                                """,
-                                (icao, d_start.strftime("%Y-%m-%dT%H:%M:%SZ"), now_iso),
-                            ).fetchone()
-                            if fo_row and fo_row[0]:
-                                fo_dt = datetime.fromisoformat(str(fo_row[0]).replace("Z", "+00:00")).astimezone(timezone.utc)
-                                obs_covers_start = (fo_dt - d_start).total_seconds() <= 7500
-                            else:
-                                obs_covers_start = False
-                        except Exception:
-                            obs_covers_start = False
-                    is_phys_locked = is_temp_physically_locked(
-                        metric=metric,
-                        obs_constraint_f=obs_constraint,
-                        obs_is_exact=obs_exact,
-                        remaining_extreme_f=rem_ext,
-                        remaining_sigma_f=dist.remaining_sigma_f,
-                        hours_to_day_end=hrs_to_end,
-                        obs_covers_day_start=obs_covers_start,
-                    )
-                    specs = [
-                        BracketSpec(
-                            ticker=str(m["ticker"]),
-                            strike_type=str(m.get("strike_type") or ""),
-                            floor_strike=parse_float(m.get("floor_strike")),
-                            cap_strike=parse_float(m.get("cap_strike")),
-                        )
-                        for m in evt_mkts
-                        if m.get("strike_type")
-                    ]
-                    probs = price_temperature_brackets(dist, specs)
-                    is_post_cut = self._is_past_intraday_cutoff(st, target_date, tz_name, now)
-                    for m in evt_mkts:
-                        tk = str(m["ticker"])
-                        if tk not in probs:
-                            continue
-                        p_w = probs[tk]
-                        # Also treat individual brackets already physically eliminated by exact 0.1°C ASOS as locked
-                        tk_locked = is_phys_locked or (
-                            obs_exact and obs_constraint is not None and (p_w <= 0.015 or p_w >= 0.96)
-                        )
-                        pure_model_prob_by_ticker[tk] = p_w
-                        phys_locked_by_ticker[tk] = tk_locked
-                        has_highres_by_ticker[tk] = has_hr
-                        market_eval_records.append(
-                            {
-                                "market": m,
-                                "series_ticker": st,
-                                "event_ticker": evt,
-                                "station_icao": icao,
-                                "target_date_lst": target_date,
-                                "tz_name": tz_name,
-                                "fee_type": fee_type,
-                                "fee_mult": fee_mult,
-                                "p_weather": p_w,
-                                "is_post_cut": is_post_cut,
-                                "is_phys_locked": tk_locked,
-                                "is_dsm_confirmed": obs_dsm_conf,
-                                "has_highres": has_hr,
-                                "sample_count": metric_cal.sample_count,
-                            }
-                        )
-
-                elif is_rain:
-                    for m in evt_mkts:
-                        tk = str(m["ticker"])
-                        tkey = build_target_key(st, m)
-                        mp = self.storage.get_station_mapping_by_target(tkey)
-                        if not mp:
-                            continue
-                        icao = str(mp["icao_station"])
-                        tz_name = str(mp.get("timezone") or "America/New_York")
-                        ens = load_latest_ensemble_members(
-                            self.storage.conn,
-                            station_icao=icao,
-                            target_date_lst=target_date,
-                            as_of_utc=now_iso,
-                        )
-                        if not ens["precip_in"]:
-                            continue
-                        rain_g = load_remaining_day_rain_guidance(
-                            self.storage.conn,
-                            station_icao=icao,
-                            target_date_lst=target_date,
-                            as_of_utc=now_iso,
-                            tz_name=tz_name,
-                        )
-                        p_by_m = ens.get("precip_by_model") or {}
-                        ifs_p = p_by_m.get("ecmwf_ifs025")
-                        aifs_p = p_by_m.get("ecmwf_aifs025")
-                        rain_has_hr = (
-                            rain_g.nbs_rem_pop is not None
-                            or rain_g.nws_rem_pop_pct is not None
-                            or bool(ifs_p)
-                        )
-                        p_rain = price_rain_probability(
-                            member_precips_in=ens["precip_in"],
-                            calibration=self.calibration,
-                            nws_pop_pct=rain_g.nws_rem_pop_pct,
-                            nbs_pop=rain_g.nbs_rem_pop,
-                            gfs_pop=rain_g.gfs_rem_pop,
-                            already_rained=rain_g.already_rained,
-                            ecmwf_ifs_precips_in=ifs_p,
-                            ecmwf_aifs_precips_in=aifs_p,
-                            is_same_day=rain_g.is_same_day,
-                            hours_to_day_end=rain_g.hours_to_day_end,
-                            use_logit_blend=True,
-                        )
-                        is_post_cut = self._is_past_intraday_cutoff(st, target_date, tz_name, now)
-                        pure_model_prob_by_ticker[tk] = p_rain
-                        phys_locked_by_ticker[tk] = bool(rain_g.already_rained)
-                        has_highres_by_ticker[tk] = rain_has_hr
-                        market_eval_records.append(
-                            {
-                                "market": m,
-                                "series_ticker": st,
-                                "event_ticker": evt,
-                                "station_icao": icao,
-                                "target_date_lst": target_date,
-                                "tz_name": tz_name,
-                                "fee_type": fee_type,
-                                "fee_mult": fee_mult,
-                                "p_weather": p_rain,
-                                "is_post_cut": is_post_cut,
-                                "is_phys_locked": bool(rain_g.already_rained),
-                                "is_dsm_confirmed": bool(rain_g.already_rained),
-                                "has_highres": rain_has_hr,
-                                "sample_count": self.calibration.sample_count,
-                            }
-                        )
+        # Update 1m/5m/30m & settlement markouts across all live fills and persist
+        self._sync_markouts_and_persist(quote_batches=quote_batches)
 
         # --- Step B: Automated Position Exits & $0-Fee Passive Closing Ladder (runs BEFORE new entries) ---
         # In Real-World Mode (use_prod_oracle=False), all exits and passive TP/salvage prices are computed
         # strictly from our pure physical weather model + live 0.1°C ASOS observations!
+        exit_sent = False
         recycle_pool: list[dict[str, Any]] = []
-        if not self.dry_run and self.demo_client is not None and positions:
+        if not self.settlement_only and not self.dry_run and self.demo_client is not None and positions:
             sorted_positions = sorted(
                 positions,
                 key=lambda p: abs(parse_float(p.get("position_fp") or p.get("position")) or 0.0),
@@ -1291,10 +2096,11 @@ class DemoTrader:
                         roid = str(ro.get("order_id") or "")
                         if roid:
                             try:
-                                self.demo_client.cancel_order(order_id=roid, market_ticker=tk)
+                                order_receipts.cancel_observed(self.demo_client, ro)
                                 summary.orders_canceled += 1
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.warning("Exit cancellation uncertain: %s", exc)
+                                return summary
                     resting_by_ticker[tk] = []
 
                     close_qty = min(int(abs(qty)), self.settings.safety.max_contracts_per_order)
@@ -1309,29 +2115,24 @@ class DemoTrader:
                         is_reduce_only=True,
                     )
                     try:
-                        resp = self.demo_client.create_order(
+                        resp = self._submit_order_idempotent(
                             ticker=tk,
+                            series_ticker=st_part,
                             side=exit_side,
                             contracts=close_qty,
                             yes_price=limit_yes,
                             post_only=False,
                             reduce_only=True,
                             safety_ctx=exit_ctx,
+                            cycle_bucket=f"{cycle_bucket}-autoexit",
                         )
                         hourly_orders_used += 1
                         summary.orders_submitted += 1
                         fill_cnt = parse_float(resp.get("fill_count_fp") or resp.get("fill_count")) or 0.0
                         if fill_cnt > 0:
                             summary.orders_filled_immediately += 1
-                            freed_exp = _estimate_position_exposure(pos) * (fill_cnt / abs(qty))
-                            total_exposure = max(0.0, total_exposure - freed_exp)
-                            exposure_by_ticker[tk] = max(0.0, exposure_by_ticker[tk] - freed_exp)
-                            exposure_by_region[_ticker_region(tk)] = max(
-                                0.0, exposure_by_region[_ticker_region(tk)] - freed_exp
-                            )
-                            balance += fill_cnt * net_exit_val
                             logger.info(
-                                "AUTO-EXIT (%s) %s %dx @ yes=$%.2f (net_exit=$%.2f vs model_hold=$%.2f, cost=$%.2f, edge=%+.2f, filled=%.0f)",
+                                "AUTO-EXIT (%s) %s %dx @ yes=$%.2f (estimated_net_exit=$%.2f vs model_hold=$%.2f, cost=$%.2f, edge=%+.2f, filled=%.0f)",
                                 exit_tag,
                                 tk,
                                 close_qty,
@@ -1344,6 +2145,13 @@ class DemoTrader:
                             )
                     except Exception as exc:
                         logger.warning("Auto-exit failed for %s: %s", tk, exc)
+                        return summary
+                    # Other exchange-enforced reductions can still protect the account.
+                    # No passive orders or entries until actual cash and fees are known.
+                    exit_sent = True
+                    continue
+
+                if exit_sent:
                     continue
 
                 if has_live_exit and net_exit_val >= 0.20:
@@ -1369,7 +2177,7 @@ class DemoTrader:
                             }
                         )
 
-                # --- $0-Fee, $0-Collateral Passive Closing Ladder (3 Modes, 100% Pure-Model Priced) ---
+                # Passive exits can outlive the position. Reserve their standalone risk.
                 existing_closes = resting_by_ticker.get(tk, [])
                 tp_expiry = _passive_exit_expiry(
                     close_by_ticker.get(tk), self.settings.strategy.min_minutes_to_close
@@ -1407,7 +2215,7 @@ class DemoTrader:
                                 and ((1.0 - target_tp_yes) - avg_cost) >= 0.04
                             )
                     elif hold_val >= avg_cost + 0.05:
-                        # Real-World Mode strictly +EV $0-fee/$0-collateral passive exit:
+                        # Model-priced passive exit
                         # Require >= +6c above BOTH physical model AND market-shrunk posterior,
                         # and >= +8c above average cost basis so any fill strictly beats holding.
                         p_shrunk_tp = shrink_prob_with_traded_book(
@@ -1467,14 +2275,15 @@ class DemoTrader:
                             stale_or_bad = (ro_px > target_tp_yes + 0.06) or (ro_px < target_tp_yes - 0.08)
                     if stale_or_bad and roid:
                         try:
-                            self.demo_client.cancel_order(order_id=roid, market_ticker=tk)
+                            order_receipts.cancel_observed(self.demo_client, ro)
                             summary.orders_canceled += 1
                             existing_closes.remove(ro)
                         except Exception as exc:
                             logger.warning("Unconfirmed passive exit cancel on %s: %s", tk, exc)
+                            return summary
 
                 # Reserve >=45% of max_orders_per_hour strictly for urgent AUTO-EXITs & Step C entries
-                # so resting $0-collateral passive TP orders can NEVER starve high-EV entries or salvage.
+                # so passive exit orders leave capacity for entries or salvage.
                 passive_slot_cap = max(int(self.settings.safety.max_orders_per_hour * 0.55), 5)
                 tp_qty = min(int(abs(qty)), self.settings.safety.max_contracts_per_order)
                 expected_exit_val = target_tp_yes if qty > 0 else (1.0 - target_tp_yes)
@@ -1486,17 +2295,29 @@ class DemoTrader:
                     and passive_submitted_this_cycle < 3
                     and hourly_orders_used < passive_slot_cap
                 ):
+                    tp_risk = tp_qty * (target_tp_yes if tp_side == "bid" else 1-target_tp_yes)
+                    tp_region = _ticker_region(tk)
+                    if (tp_risk + total_exposure > effective_max_exposure + 1e-9
+                            or tp_risk + exposure_by_region[tp_region] > self.settings.strategy.max_region_exposure_dollars + 1e-9
+                            or tp_risk > self.settings.strategy.max_dollars_per_trade + 1e-9
+                            or balance - tp_risk < self.settings.safety.min_cash_reserve_dollars):
+                        continue
                     tp_ctx = OrderSafetyContext(
                         contracts=tp_qty,
-                        order_max_loss_dollars=0.0,
-                        current_open_exposure_dollars=0.0,
+                        order_max_loss_dollars=tp_risk,
+                        current_open_exposure_dollars=total_exposure,
+                        current_market_exposure_dollars=exposure_by_ticker[tk],
                         orders_placed_last_hour=hourly_orders_used,
                         realized_daily_loss_dollars=realized_loss_today,
-                        is_reduce_only=True,
+                        intraday_drawdown_dollars=intraday_drawdown_today,
+                        data_stale_reason=data_stale_reason,
+                        reconciliation_failed_reason=self._last_reconciliation_error,
+                        is_reduce_only=False,
                     )
                     try:
-                        resp = self.demo_client.create_order(
+                        resp = self._submit_order_idempotent(
                             ticker=tk,
+                            series_ticker=st_part,
                             side=tp_side,
                             contracts=tp_qty,
                             yes_price=target_tp_yes,
@@ -1504,32 +2325,22 @@ class DemoTrader:
                             reduce_only=False,
                             safety_ctx=tp_ctx,
                             expiration_time=tp_expiry,
+                            cycle_bucket=f"{cycle_bucket}-passivetp",
                         )
+                        total_exposure += tp_risk
+                        exposure_by_ticker[tk] += tp_risk
+                        exposure_by_region[tp_region] += tp_risk
+                        balance -= tp_risk
+                        resting_tickers.add(tk)
                         hourly_orders_used += 1
                         passive_submitted_this_cycle += 1
                         summary.orders_submitted += 1
-                        tp_oid = str(resp.get("order_id") or "")
-                        if tp_oid:
-                            resting_by_ticker.setdefault(tk, []).append(resp)
-                            self.storage.upsert_demo_order(
-                                {
-                                    "order_id": tp_oid,
-                                    "client_order_id": resp.get("client_order_id"),
-                                    "market_ticker": tk,
-                                    "series_ticker": st_part,
-                                    "side": tp_side,
-                                    "price": target_tp_yes,
-                                    "count": tp_qty,
-                                    "fill_count": 0.0,
-                                    "remaining_count": float(tp_qty),
-                                    "status": "resting",
-                                    "post_only": True,
-                                    "created_at": now_iso,
-                                },
-                                trading_env=self._trading_env,
-                            )
+                        resting_by_ticker.setdefault(tk, []).append(dict(
+                            resp, ticker=tk, book_side=tp_side, yes_price_dollars=target_tp_yes,
+                            initial_count_fp=str(tp_qty),
+                        ))
                         logger.info(
-                            "%s %s %s %dx @ yes=$%.2f (cost=$%.2f, model_hold=$%.2f, $0 fee/$0 collateral)",
+                            "%s %s %s %dx @ yes=$%.2f (cost=$%.2f, model_hold=$%.2f)",
                             tp_mode,
                             tp_side.upper(),
                             tk,
@@ -1538,12 +2349,15 @@ class DemoTrader:
                             avg_cost,
                             hold_val,
                         )
+                    except SafetyViolationError as exc:
+                        logger.warning("Passive exit blocked on %s: %s", tk, exc)
                     except Exception as exc:
-                        if "503" in str(exc) or "service_unavailable" in str(exc):
-                            logger.warning("Kalshi Demo order engine returned 503; pausing passive closes for this cycle.")
-                            exchange_unavailable = True
-                        else:
-                            logger.debug("Passive TP skipped on %s: %s", tk, exc)
+                        # Reconcile uncertain submissions before allocating any more cash.
+                        logger.warning("Unconfirmed passive exit on %s. Ending cycle: %s", tk, exc)
+                        return summary
+
+        if exit_sent:
+            return summary
 
         # --- Step C: Build Entry Proposals (Real-World Event-Normalized Shrunk Posterior vs Traded Book) ---
         mirror = self.settings.mirror_public_makers
@@ -1551,6 +2365,7 @@ class DemoTrader:
             # Replace only the entry book. No comparisons against a reference midpoint
             # or taker trades across venues. Exits still manage actual demo inventory.
             market_eval_records = public_makers.entry_records(market_eval_records)
+            now_iso = datetime.now(timezone.utc).isoformat()
         rw_shrunk_by_ticker: dict[str, float] = {}
         event_mid_sum_by_evt: dict[str, float] = {}
         if not use_prod_oracle:
@@ -1590,12 +2405,7 @@ class DemoTrader:
             rtk = str(ro.get("ticker") or ro.get("market_ticker") or "")
             if not rtk or rtk in held_pos_tickers:
                 continue
-            r_rem = parse_float(ro.get("remaining_count_fp") or ro.get("remaining_count")) or 0.0
-            r_px = parse_float(ro.get("yes_price_dollars") or ro.get("price")) or 0.50
-            r_act = str(ro.get("action") or "").lower()
-            r_side = str(ro.get("side") or "bid").lower()
-            r_is_sell_yes = (r_act == "sell") or (r_side == "ask")
-            r_exp = r_rem * ((1.0 - r_px) if r_is_sell_yes else r_px)
+            r_exp = resting_principal(ro)
             r_reg = _ticker_region(rtk)
             unfilled_opening_orders.append((ro, r_exp, rtk, r_reg))
             reclaimable_maker_exposure += r_exp
@@ -1603,12 +2413,20 @@ class DemoTrader:
         eval_total_exposure = max(0.0, total_exposure - reclaimable_maker_exposure)
 
         all_proposals: list[TradeProposal] = []
+        quarantined_stations = get_quarantined_stations(self.storage.conn)
         for rec in market_eval_records:
             m = rec["market"]
             tk = str(m["ticker"])
             st = rec["series_ticker"]
             evt = rec["event_ticker"]
             icao = rec["station_icao"]
+            if icao.upper() in quarantined_stations:
+                logger.warning(
+                    "QUARANTINED STATION BLOCK skipped %s (%s): station flagged by settlement discrepancy auditor",
+                    tk,
+                    icao,
+                )
+                continue
             reg = get_station_region(icao)
             y_bid = parse_float(m.get("yes_bid_dollars"))
             y_ask = parse_float(m.get("yes_ask_dollars"))
@@ -1755,18 +2573,18 @@ class DemoTrader:
             rem_reg_budget: float,
             rem_tot_budget: float,
             rem_cash_budget: float,
-        ) -> tuple[int, float, float] | None:
+        ) -> tuple[int, float, float, float] | None:
             """Check live L2 orderbook before firing a TAKER IOC order.
 
-            Returns `(contracts, sweep_limit_price, max_loss_dollars)` or `None` if liquidity vanished.
+            Returns `(contracts, sweep_limit_price, max_loss_dollars, model_probability)` or `None` if liquidity vanished.
             Walks up to 5 book levels to capture all +EV depth in 1 single IOC order with price improvement.
             """
             if self.dry_run:
-                return (prop.contracts, float(prop.limit_price or 0.5), prop.max_loss_dollars)
+                return (prop.contracts, float(prop.limit_price or 0.5), prop.max_loss_dollars, prop.model_prob)
             try:
                 ob = self.demo_public.get_orderbook(prop.market_ticker, depth=5)
             except Exception:
-                return (prop.contracts, float(prop.limit_price or 0.5), prop.max_loss_dollars)
+                return (prop.contracts, float(prop.limit_price or 0.5), prop.max_loss_dollars, prop.model_prob)
 
             fee_type, fee_mult = series_fee_map.get(prop.series_ticker, ("quadratic", 1.0))
             is_phys_locked = bool(phys_locked_by_ticker.get(prop.market_ticker, False))
@@ -1875,7 +2693,7 @@ class DemoTrader:
                 if total_qty <= 0 or worst_px is None:
                     return None
                 fee = float(compute_fee(total_qty, worst_px, is_maker=False, fee_type=fee_type, fee_multiplier=fee_mult))
-                return (total_qty, worst_px, round(total_qty * worst_px + fee, 4))
+                return (total_qty, worst_px, round(total_qty * worst_px + fee, 4), eff_model_prob)
             else:
                 if not is_phys_locked and pmid is not None and pmid > 0.88:
                     return None
@@ -1929,15 +2747,13 @@ class DemoTrader:
                     return None
                 cost_pc = round(1.0 - worst_px, 4)
                 fee = float(compute_fee(total_qty, worst_px, is_maker=False, fee_type=fee_type, fee_multiplier=fee_mult))
-                return (total_qty, worst_px, round(total_qty * cost_pc + fee, 4))
+                return (total_qty, worst_px, round(total_qty * cost_pc + fee, 4), eff_model_prob)
 
         for item in recycle_pool:
             rtk = str(item["ticker"])
             p_shrunk_yes = rw_shrunk_by_ticker.get(rtk)
             if p_shrunk_yes is not None:
                 item["shrunk_hold_val"] = p_shrunk_yes if item["is_yes"] else (1.0 - p_shrunk_yes)
-        recycled_positions_this_cycle = 0
-        recycled_dollars_this_cycle = 0.0
 
         for p in actionable:
             if p.is_maker and (maker_submitted_this_cycle >= max_makers_per_cycle or current_resting_count >= max_total_resting):
@@ -1978,13 +2794,13 @@ class DemoTrader:
                     if not roid:
                         continue
                     try:
-                        self.demo_client.cancel_order(order_id=roid, market_ticker=rtk)
+                        order_receipts.cancel_observed(self.demo_client, ro)
                         self.storage.upsert_demo_order(
                             {
                                 "order_id": roid,
                                 "client_order_id": ro.get("client_order_id"),
                                 "market_ticker": rtk,
-                                "side": str(ro.get("side") or "bid"),
+                                "side": str(ro.get("book_side") or ro.get("side") or "bid"),
                                 "price": parse_float(ro.get("yes_price_dollars") or ro.get("price")) or 0.0,
                                 "count": parse_float(ro.get("initial_count_fp") or ro.get("count")) or 0.0,
                                 "fill_count": parse_float(ro.get("fill_count_fp") or ro.get("fill_count")) or 0.0,
@@ -1995,24 +2811,14 @@ class DemoTrader:
                             trading_env=self._trading_env,
                         )
                         summary.orders_canceled += 1
-                        unfilled_opening_orders.remove((ro, r_exp, rtk, r_reg))
-                        total_exposure = max(0.0, total_exposure - r_exp)
-                        exposure_by_ticker[rtk] = max(0.0, exposure_by_ticker[rtk] - r_exp)
-                        exposure_by_region[r_reg] = max(0.0, exposure_by_region[r_reg] - r_exp)
-                        balance += r_exp
-                        current_resting_count = max(0, current_resting_count - 1)
                         freed += r_exp
-                        logger.info(
-                            "PREEMPTED unfilled maker %s ($%.2f freed) for high-EV TAKER %s (ev=+$%.2f/ct)",
-                            rtk,
-                            r_exp,
-                            p.market_ticker,
-                            p.net_ev_per_contract,
-                        )
-                    except Exception:
-                        pass
-                rem_reg = eff_reg_cap - exposure_by_region[p.region]
-                rem_tot = effective_max_exposure - total_exposure
+                    except Exception as exc:
+                        logger.warning("Preemption cancellation uncertain: %s", exc)
+                        return summary
+                if freed:
+                    # Wait for a fresh balance and positions after any cancellation.
+                    # Released exposure is not a credit to available cash.
+                    return summary
 
             # Opportunistic Capital Recycling: if a verified high-ROI immediate TAKER (>= +45% ROI,
             # >= +15c/ct, >= 3 live L2 contracts) is still starved by cash/total exposure, liquidate
@@ -2025,8 +2831,6 @@ class DemoTrader:
                 and rem_mkt >= 2.0
                 and rem_reg >= 2.0
                 and recycle_pool
-                and recycled_positions_this_cycle < 2
-                and recycled_dollars_this_cycle < 15.0
                 and hourly_orders_used + 2 <= self.settings.safety.max_orders_per_hour
                 and (rem_tot < min(p.max_loss_dollars, 4.0) or balance < min(p.max_loss_dollars + 0.50, 4.50))
             ):
@@ -2038,7 +2842,7 @@ class DemoTrader:
                     rem_cash_budget=max(balance, 15.0),
                 )
                 if probe is not None:
-                    probe_cts, probe_px, probe_cost = probe
+                    probe_cts, probe_px, probe_cost, _ = probe
                     p_ft, p_fm = series_fee_map.get(p.series_ticker, ("quadratic", 1.0))
                     probe_cost_pc = probe_px if p.side == "bid" else max(1.0 - probe_px, 0.05)
                     probe_ev = net_ev_per_contract(
@@ -2061,14 +2865,10 @@ class DemoTrader:
                             target_roi=probe_roi,
                             max_contracts_per_order=self.settings.safety.max_contracts_per_order,
                         )
-                        freed_cash = 0.0
-                        for cand in cands:
-                            if (
-                                freed_cash >= target_free
-                                or recycled_positions_this_cycle >= 2
-                                or recycled_dollars_this_cycle >= 15.0
-                                or hourly_orders_used + 2 > self.settings.safety.max_orders_per_hour
-                            ):
+                        # At most one liquidation before reassessing the original
+                        # opportunity on fresh quotes, cash and positions.
+                        for cand in cands[:1]:
+                            if target_free <= 0:
                                 break
                             ctk = str(cand["ticker"])
                             c_qty = int(cand["sell_qty"])
@@ -2094,13 +2894,13 @@ class DemoTrader:
                                 if not roid:
                                     continue
                                 try:
-                                    self.demo_client.cancel_order(order_id=roid, market_ticker=ctk)
+                                    order_receipts.cancel_observed(self.demo_client, ro)
                                     self.storage.upsert_demo_order(
                                         {
                                             "order_id": roid,
                                             "client_order_id": ro.get("client_order_id"),
                                             "market_ticker": ctk,
-                                            "side": str(ro.get("side") or c_side),
+                                            "side": str(ro.get("book_side") or ro.get("side") or c_side),
                                             "price": parse_float(ro.get("yes_price_dollars") or ro.get("price")) or 0.0,
                                             "count": parse_float(ro.get("initial_count_fp") or ro.get("count")) or 0.0,
                                             "fill_count": parse_float(ro.get("fill_count_fp") or ro.get("fill_count")) or 0.0,
@@ -2111,8 +2911,9 @@ class DemoTrader:
                                         trading_env=self._trading_env,
                                     )
                                     summary.orders_canceled += 1
-                                except Exception:
-                                    pass
+                                except Exception as exc:
+                                    logger.warning("Exit cancellation uncertain: %s", exc)
+                                    return summary
                             resting_by_ticker[ctk] = []
 
                             exit_ctx = OrderSafetyContext(
@@ -2124,14 +2925,16 @@ class DemoTrader:
                                 is_reduce_only=True,
                             )
                             try:
-                                resp = self.demo_client.create_order(
+                                resp = self._submit_order_idempotent(
                                     ticker=ctk,
+                                    series_ticker=ctk.split("-", 1)[0],
                                     side=c_side,
                                     contracts=c_qty,
                                     yes_price=c_exec_lim,
                                     post_only=False,
                                     reduce_only=True,
                                     safety_ctx=exit_ctx,
+                                    cycle_bucket=f"{cycle_bucket}-recycle",
                                 )
                                 hourly_orders_used += 1
                                 summary.orders_submitted += 1
@@ -2139,46 +2942,44 @@ class DemoTrader:
                                 fill_cnt = parse_float(order_obj.get("fill_count_fp") or order_obj.get("fill_count")) or 0.0
                                 if fill_cnt > 0:
                                     summary.orders_filled_immediately += 1
-                                    orig_qty = max(float(cand["qty"]), 1.0)
-                                    freed_exp = float(cand["pos_exp"]) * min(fill_cnt / orig_qty, 1.0)
-                                    reclaimed = fill_cnt * max(c_net - 0.01 if c_exec_lim != c_lim else c_net, 0.0)
-                                    total_exposure = max(0.0, total_exposure - freed_exp)
-                                    exposure_by_ticker[ctk] = max(0.0, exposure_by_ticker[ctk] - freed_exp)
-                                    c_reg = str(cand["region"])
-                                    exposure_by_region[c_reg] = max(0.0, exposure_by_region[c_reg] - freed_exp)
-                                    balance += reclaimed
-                                    realized_loss_today += max(0.0, freed_exp - reclaimed)
-                                    freed_cash += reclaimed
-                                    recycled_positions_this_cycle += 1
-                                    recycled_dollars_this_cycle += reclaimed
-                                    recycle_pool[:] = [x for x in recycle_pool if str(x.get("ticker")) != ctk]
-                                    logger.info(
-                                        "CAPITAL-RECYCLE %s %dx @ yes=$%.2f (lim=$%.2f, hold_roi=%+.1f%% -> %s target_roi=%+.1f%%, cash_freed=$%.2f)",
-                                        ctk,
-                                        int(fill_cnt),
-                                        c_lim,
-                                        c_exec_lim,
-                                        cand["roi_hold"] * 100.0,
-                                        p.market_ticker,
-                                        probe_roi * 100.0,
-                                        reclaimed,
-                                    )
-                                else:
-                                    logger.info(
-                                        "CAPITAL-RECYCLE %s %dx @ lim=$%.2f returned 0 fills (status=%s)",
-                                        ctk,
-                                        c_qty,
-                                        c_exec_lim,
-                                        order_obj.get("status"),
-                                    )
+                                logger.info(
+                                    "CAPITAL-RECYCLE %s limit=%.2f filled=%.2f. Awaiting reconciliation.",
+                                    ctk, c_exec_lim, fill_cnt,
+                                )
                             except Exception as exc:
                                 logger.warning("Capital recycle exit failed for %s: %s", ctk, exc)
-                        rem_reg = eff_reg_cap - exposure_by_region[p.region]
-                        rem_tot = effective_max_exposure - total_exposure
+                            return summary
 
             eff_contracts = p.contracts
             eff_limit = float(p.limit_price or 0.5)
             eff_max_loss = p.max_loss_dollars
+            dispatch_probability = p.model_prob
+
+            # Live post-fill markout feedback loop: automatically shrink or disable negative-markout segments
+            seg_name = classify_strategy_segment(
+                series_ticker=p.series_ticker,
+                side=str(p.side or "bid"),
+                limit_price=eff_limit,
+                obs_physically_locked=bool(phys_locked_by_ticker.get(p.market_ticker, False)),
+            )
+            seg_throttle = self.markout_monitor.get_segment_throttle(seg_name)
+            if seg_throttle.status == "DISABLED" or seg_throttle.size_multiplier <= 0.0:
+                logger.warning(
+                    "MARKOUT AUTO-DISABLE skipped %s (%s): rolling markout=$%.4f/ct across %d fills",
+                    p.market_ticker,
+                    seg_name,
+                    seg_throttle.mean_markout_dollars,
+                    seg_throttle.sample_count,
+                )
+                continue
+            if seg_throttle.size_multiplier < 1.0:
+                if p.net_ev_per_contract < seg_throttle.extra_margin_dollars:
+                    continue
+                scaled_cts = max(1, int(eff_contracts * seg_throttle.size_multiplier))
+                if scaled_cts < eff_contracts:
+                    ratio = scaled_cts / max(eff_contracts, 1)
+                    eff_contracts = scaled_cts
+                    eff_max_loss = round(eff_max_loss * ratio, 4)
 
             if not p.is_maker and not self.dry_run:
                 # Only query L2 orderbook if we have hourly order slots AND enough cash/exposure for >=1 contract
@@ -2197,7 +2998,7 @@ class DemoTrader:
                     if refined is None:
                         logger.info("Skipping TAKER on %s: live L2 depth vanished or repriced.", p.market_ticker)
                         continue
-                    eff_contracts, eff_limit, eff_max_loss = refined
+                    eff_contracts, eff_limit, eff_max_loss, dispatch_probability = refined
                     # Preserve hourly order slots (40/hr safety cap) for meaningful dollar-EV trades:
                     # avoid burning slots on 1-2 contract scraps or tiny top-ups to already-held tickers.
                     est_total_ev = eff_contracts * max(p.net_ev_per_contract, 0.0)
@@ -2264,23 +3065,40 @@ class DemoTrader:
                 current_market_exposure_dollars=exposure_by_ticker[p.market_ticker],
                 is_reduce_only=False,
                 data_stale_reason=data_stale_reason,
+                intraday_drawdown_dollars=intraday_drawdown_today,
+                reconciliation_failed_reason=self._last_reconciliation_error,
             )
 
             order_id: str | None = None
             final_action = p.action
             final_reason = p.reason
             expiry = None
+            mirror_inputs = None
             if mirror:
-                if not public_makers.fresh_station(self.storage.conn, p, self.settings.safety):
+                valid_until = station_deadlines.get((p.station_icao, p.target_date_lst))
+                if valid_until is None or not public_makers.fresh_station(self.storage.conn, p, self.settings.safety):
                     logger.warning("Skipping %s due to stale station data", p.market_ticker)
                     continue
+                event = by_evt_recs[p.event_ticker]
+                check = {}
                 expiry = public_makers.confirm_ask(
                     p, demo_market_by_ticker[p.market_ticker],
                     self.settings.strategy.min_minutes_to_close,
                     self.settings.strategy.stale_order_minutes,
+                    event=event, capture=check,
                 )
                 if expiry is None:
                     logger.info("Skipping %s after public maker recheck", p.market_ticker)
+                    continue
+                try:
+                    expiry = min(expiry, int(valid_until.timestamp()))
+                    mirror_inputs = mirror_evidence.build(
+                        event, p, now, valid_until, check, expiry, eff_contracts,
+                        self.settings.strategy.min_minutes_to_close,
+                    )
+                    safety_ctx = replace(safety_ctx, quote_deadline_monotonic=check["anchor"] + 5)
+                except (SafetyViolationError, KeyError, TypeError, ValueError, OverflowError) as exc:
+                    logger.warning("Skipping %s after mirror evidence check (%s)", p.market_ticker, exc)
                     continue
                 final_reason = f"PUBLIC_MAKER expires={expiry} {p.reason}"
 
@@ -2292,39 +3110,25 @@ class DemoTrader:
 
                 if not self.dry_run and self.demo_client is not None:
                     assert p.side is not None
-                    resp = self.demo_client.create_order(
+                    resp = self._submit_order_idempotent(
                         ticker=p.market_ticker,
+                        series_ticker=p.series_ticker,
                         side=p.side,
                         contracts=eff_contracts,
                         yes_price=eff_limit,
+                        model_prob=dispatch_probability,
                         post_only=p.is_maker,
                         safety_ctx=safety_ctx,
-                        **({"expiration_time": expiry} if expiry is not None else {}),
+                        cycle_bucket=cycle_bucket,
+                        reduce_only=False,
+                        level_index=1,
+                        **({"expiration_time": expiry, "mirror_inputs": mirror_inputs} if mirror_inputs else {}),
                     )
+                    if mirror_inputs:
+                        final_reason = f"PUBLIC_MAKER expires={mirror_inputs['expires']} {p.reason}"
                     order_id = str(resp.get("order_id") or "")
                     fill_cnt = parse_float(resp.get("fill_count_fp") or resp.get("fill_count")) or 0.0
                     rem_cnt = parse_float(resp.get("remaining_count_fp") or resp.get("remaining_count")) or 0.0
-                    status = str(resp.get("status") or "").lower()
-                    if status not in ("executed", "resting", "canceled"):
-                        status = "executed" if rem_cnt == 0 and fill_cnt > 0 else ("resting" if rem_cnt > 0 else "canceled")
-
-                    self.storage.upsert_demo_order(
-                        {
-                            "order_id": order_id,
-                            "client_order_id": resp.get("client_order_id"),
-                            "market_ticker": p.market_ticker,
-                            "series_ticker": p.series_ticker,
-                            "side": p.side,
-                            "price": eff_limit,
-                            "count": eff_contracts,
-                            "fill_count": fill_cnt,
-                            "remaining_count": rem_cnt,
-                            "status": status,
-                            "post_only": p.is_maker,
-                            "created_at": now_iso,
-                        },
-                        trading_env=self._trading_env,
-                    )
                     summary.orders_submitted += 1
                     if fill_cnt > 0:
                         summary.orders_filled_immediately += 1
@@ -2352,8 +3156,22 @@ class DemoTrader:
                         if rem_cnt > 0:
                             resting_tickers.add(p.market_ticker)
 
+                    if rem_cnt > 0 and order_id and self.ws_supervisor is not None:
+                        self.ws_supervisor.register_resting_order(
+                            RestingOrderWatch(
+                                order_id=order_id,
+                                remaining_contracts=order_receipts.quantity(resp, "remaining_count"),
+                                market_ticker=p.market_ticker,
+                                side=p.side,
+                                limit_price=eff_limit,
+                                fair_prob_yes=p.model_prob,
+                                station_icao=p.station_icao,
+                            )
+                        )
+
                     # Optional L2/L3 passive ladder rungs when KALSHI_LADDER_LEVELS > 1.
-                    # Every deeper rung still goes through `self.safety_guard.check_order_allowed`.
+                    # Uses queue-priority-preserving reconciliation (keep matching rungs, amend small
+                    # shifts, batch-cancel stale rungs) with every rung guarded by SafetyGuard.
                     if p.is_maker and self.settings.strategy.ladder_levels > 1 and p.side in ("bid", "ask"):
                         scale_prof = ScalingProfile.for_bankroll(
                             account_equity,
@@ -2379,74 +3197,41 @@ class DemoTrader:
                             min_net_ev=min(self.settings.strategy.maker_safety_margin, 0.02),
                             allocator=scale_alloc,
                             profile=scale_prof,
+                            markout_monitor=self.markout_monitor,
                             max_price_cap=(0.65 if p.series_ticker == "KXRAIN" else None),
                         )
-                        for rung in rungs:
-                            if rung.level_index <= 1 or abs(rung.limit_price - eff_limit) < 0.005:
-                                continue
-                            if balance - rung.max_loss_dollars < self.settings.safety.min_cash_reserve_dollars:
-                                continue
-                            rung_ctx = OrderSafetyContext(
-                                contracts=rung.contracts,
-                                order_max_loss_dollars=rung.max_loss_dollars,
-                                current_open_exposure_dollars=total_exposure,
-                                orders_placed_last_hour=hourly_orders_used,
-                                realized_daily_loss_dollars=realized_loss_today,
-                                current_market_exposure_dollars=exposure_by_ticker[p.market_ticker],
-                                is_reduce_only=False,
+                        deeper_rungs = [
+                            r for r in rungs if r.level_index > 1 and abs(r.limit_price - eff_limit) >= 0.005
+                        ]
+                        if deeper_rungs:
+                            existing_deeper = [
+                                ro
+                                for ro in resting_by_ticker.get(p.market_ticker, [])
+                                if str(ro.get("order_id") or "") != order_id
+                            ]
+                            l_res = self._reconcile_market_ladder(
+                                proposal=p,
+                                desired_rungs=deeper_rungs,
+                                existing_resting=existing_deeper,
+                                cycle_bucket=cycle_bucket,
+                                now_iso=now_iso,
+                                total_exposure=total_exposure,
+                                market_exposure=exposure_by_ticker[p.market_ticker],
+                                hourly_orders_used=hourly_orders_used,
+                                realized_loss_today=realized_loss_today,
+                                intraday_drawdown_today=intraday_drawdown_today,
                                 data_stale_reason=data_stale_reason,
+                                balance=balance,
                             )
-                            try:
-                                self.safety_guard.check_order_allowed(rung_ctx)
-                                r_resp = self.demo_client.create_order(
-                                    ticker=p.market_ticker,
-                                    side=p.side,
-                                    contracts=rung.contracts,
-                                    yes_price=rung.limit_price,
-                                    post_only=True,
-                                    safety_ctx=rung_ctx,
-                                )
-                                r_oid = str(r_resp.get("order_id") or "")
-                                r_fill = parse_float(r_resp.get("fill_count_fp") or r_resp.get("fill_count")) or 0.0
-                                r_rem = parse_float(r_resp.get("remaining_count_fp") or r_resp.get("remaining_count")) or 0.0
-                                r_stat = str(r_resp.get("status") or "").lower()
-                                if r_stat not in ("executed", "resting", "canceled"):
-                                    r_stat = "executed" if r_rem == 0 and r_fill > 0 else ("resting" if r_rem > 0 else "canceled")
-                                self.storage.upsert_demo_order(
-                                    {
-                                        "order_id": r_oid,
-                                        "client_order_id": r_resp.get("client_order_id"),
-                                        "market_ticker": p.market_ticker,
-                                        "series_ticker": p.series_ticker,
-                                        "side": p.side,
-                                        "price": rung.limit_price,
-                                        "count": rung.contracts,
-                                        "fill_count": r_fill,
-                                        "remaining_count": r_rem,
-                                        "status": r_stat,
-                                        "post_only": True,
-                                        "created_at": now_iso,
-                                    },
-                                    trading_env=self._trading_env,
-                                )
-                                summary.orders_submitted += 1
-                                hourly_orders_used += 1
-                                r_eff = r_fill + r_rem
-                                if r_eff > 0:
-                                    r_cpc = rung.limit_price if p.side == "bid" else (1.0 - rung.limit_price)
-                                    r_exp = round(r_eff * r_cpc, 4)
-                                    total_exposure += r_exp
-                                    exposure_by_ticker[p.market_ticker] += r_exp
-                                    exposure_by_region[p.region] += r_exp
-                                    balance = max(0.0, balance - r_exp)
-                                    if r_rem > 0:
-                                        current_resting_count += 1
-                            except SafetyViolationError as r_exc:
-                                logger.debug("Ladder rung L%d blocked by SafetyGuard on %s: %s", rung.level_index, p.market_ticker, r_exc)
-                                break
-                            except Exception as r_exc:
-                                logger.warning("Ladder rung L%d submission failed on %s: %s", rung.level_index, p.market_ticker, r_exc)
-                                break
+                            summary.orders_canceled += int(l_res["canceled"])
+                            summary.orders_submitted += int(l_res["submitted"])
+                            summary.orders_filled_immediately += int(l_res["filled"])
+                            hourly_orders_used += int(l_res["submitted"]) + int(l_res["amended"])
+                            total_exposure += float(l_res["exposure_delta"])
+                            exposure_by_ticker[p.market_ticker] += float(l_res["exposure_delta"])
+                            exposure_by_region[p.region] += float(l_res["exposure_delta"])
+                            balance = max(0.0, balance - float(l_res["cash_delta"]))
+                            current_resting_count += max(0, int(l_res["submitted"]) - int(l_res["filled"]))
                 else:
                     # Dry-run still tracks simulated budget consumption cleanly
                     total_exposure += eff_max_loss
@@ -2498,7 +3283,7 @@ class DemoTrader:
 
             self.storage.insert_trade_decision(
                 {
-                    "decision_ts": now_iso,
+                    "decision_ts": mirror_inputs["decision"] if mirror_inputs else now_iso,
                     "market_ticker": p.market_ticker,
                     "series_ticker": p.series_ticker,
                     "event_ticker": p.event_ticker,
@@ -2515,19 +3300,31 @@ class DemoTrader:
                     "side": p.side,
                     "is_maker": 1 if p.is_maker else 0,
                     "limit_price": p.limit_price,
-                    "contracts": p.contracts,
-                    "max_loss_dollars": p.max_loss_dollars,
+                    "contracts": eff_contracts if mirror_inputs else p.contracts,
+                    "max_loss_dollars": eff_max_loss if mirror_inputs else p.max_loss_dollars,
                     "reason": final_reason,
                     "order_id": order_id,
                     "dry_run": 1 if self.dry_run else 0,
-                    "inputs_json": None,
+                    "inputs_json": mirror_evidence.encode(
+                        mirror_inputs if self.dry_run else {"digest": mirror_evidence.digest(mirror_inputs),
+                                                           "version": mirror_inputs["version"]}
+                    ) if mirror_inputs else None,
                 }
             )
 
+            if final_action == "ERROR" or (order_id and not p.is_maker):
+                return summary
+
         return summary
 
-    def run_loop(self, *, interval_minutes: int = 10, max_cycles: int | None = None) -> None:
-        """Continuously run demo trading cycles with graceful SIGINT/SIGTERM handling."""
+    def run_loop(
+        self,
+        *,
+        interval_minutes: int = 10,
+        max_cycles: int | None = None,
+        max_consecutive_failures: int = 3,
+    ) -> None:
+        """Continuously run demo trading cycles with graceful SIGINT/SIGTERM handling and fail-safe cancel-all."""
         def _stop(signum: int, _frame: Any) -> None:
             logger.info("Received signal %d; stopping demo trader after current cycle.", signum)
             self._stop_requested = True
@@ -2538,16 +3335,34 @@ class DemoTrader:
         lock_path = self.settings.db_path.parent / f".trader_{self._trading_env}.lock"
         with ProcessLock(lock_path):
             cycle = 0
+            self._consecutive_cycle_failures = 0
             while not self._stop_requested:
                 start = time.monotonic()
                 try:
                     res = self.run_cycle()
+                    self._consecutive_cycle_failures = 0
                     logger.info("Demo cycle %d finished: %s", cycle + 1, res)
                 except SafetyViolationError as exc:
-                    logger.error("HARD SAFETY STOP: %s", exc)
+                    logger.error("HARD SAFETY STOP: %s — canceling all resting orders before exit.", exc)
+                    self.cancel_all_resting_orders(reason=f"SafetyViolationError: {exc}")
                     break
-                except Exception:
-                    logger.exception("Demo cycle %d encountered an error", cycle + 1)
+                except Exception as exc:
+                    self._consecutive_cycle_failures += 1
+                    logger.exception(
+                        "Demo cycle %d encountered an error (%d/%d consecutive failures)",
+                        cycle + 1,
+                        self._consecutive_cycle_failures,
+                        max_consecutive_failures,
+                    )
+                    if self._consecutive_cycle_failures >= max(1, int(max_consecutive_failures)):
+                        logger.error(
+                            "Reached %d consecutive cycle failures; triggering emergency cancel-all and halting loop.",
+                            self._consecutive_cycle_failures,
+                        )
+                        self.cancel_all_resting_orders(
+                            reason=f"{self._consecutive_cycle_failures} consecutive cycle failures (last: {exc})"
+                        )
+                        break
 
                 cycle += 1
                 if max_cycles is not None and cycle >= max_cycles:
@@ -2561,19 +3376,29 @@ class DemoTrader:
 # ----------------------------------------------------------------------
 # Stage 3 Daily Report (Orders, Fills, PnL, Calibration)
 # ----------------------------------------------------------------------
-def generate_demo_daily_report(db_path: Path | str) -> dict[str, Any]:
-    """Summarize Stage 3 demo account balance, orders, fills, PnL, and calibration."""
-    conn = sqlite3.connect(str(db_path))
+def generate_demo_daily_report(
+    db_path: Path | str,
+    *,
+    trading_env: str = "demo",
+) -> dict[str, Any]:
+    """Summarize account balance, orders, fills, PnL, and calibration for `trading_env`."""
+    env = (trading_env or "demo").strip().lower()
+    if env not in ("demo", "production"):
+        raise ValueError(f"Unsupported trading_env: {trading_env!r}")
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri()+"?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("BEGIN")
         latest_acct = conn.execute(
-            "SELECT * FROM demo_account_snapshots ORDER BY snapshot_ts DESC LIMIT 1"
+            "SELECT * FROM demo_account_snapshots WHERE trading_env=? ORDER BY snapshot_ts DESC LIMIT 1",
+            (env,),
         ).fetchone()
 
         orders_by_status = {
             r["status"]: int(r["cnt"])
             for r in conn.execute(
-                "SELECT status, COUNT(*) AS cnt FROM demo_orders GROUP BY status"
+                "SELECT status, COUNT(*) AS cnt FROM demo_orders WHERE trading_env=? GROUP BY status",
+                (env,),
             ).fetchall()
         }
         fills_agg = conn.execute(
@@ -2581,18 +3406,21 @@ def generate_demo_daily_report(db_path: Path | str) -> dict[str, Any]:
             SELECT COUNT(*) AS cnt,
                    COALESCE(SUM(count), 0) AS total_contracts,
                    COALESCE(SUM(fee_dollars), 0) AS total_fees
-            FROM demo_fills
-            """
+            FROM demo_fills WHERE trading_env=?
+            """,
+            (env,),
         ).fetchone()
         settle_agg = conn.execute(
             """
             SELECT COUNT(*) AS cnt,
                    COALESCE(SUM(revenue_dollars), 0) AS revenue,
+                   COALESCE(SUM(MIN(yes_count, no_count)), 0) AS paired_payout,
                    COALESCE(SUM(yes_total_cost_dollars + no_total_cost_dollars), 0) AS cost,
                    COALESCE(SUM(fee_cost_dollars), 0) AS fees,
                    COALESCE(SUM(net_pnl_dollars), 0) AS net_pnl
-            FROM demo_settlements
-            """
+            FROM demo_settlements WHERE trading_env=?
+            """,
+            (env,),
         ).fetchone()
 
         decisions_by_action = {
@@ -2641,6 +3469,7 @@ def generate_demo_daily_report(db_path: Path | str) -> dict[str, Any]:
         ]
 
         return {
+            "trading_env": env,
             "latest_account": dict(latest_acct) if latest_acct else None,
             "orders_by_status": orders_by_status,
             "fills": dict(fills_agg) if fills_agg else {},
@@ -2654,27 +3483,42 @@ def generate_demo_daily_report(db_path: Path | str) -> dict[str, Any]:
 
 
 def format_demo_report_markdown(report: dict[str, Any]) -> str:
-    lines = ["# Stage 3 Demo Trading Report", ""]
+    env_label = str(report.get("trading_env") or "demo").strip().upper()
+    title = (
+        "# Live Production Trading Report"
+        if env_label == "PRODUCTION"
+        else "# Stage 3 Demo Trading Report"
+    )
+    lines = [title, ""]
     acct = report.get("latest_account")
     if acct:
         lines.extend(
             [
-                "## Account Snapshot (DEMO)",
+                f"## Account Snapshot ({env_label})",
                 f"- Timestamp: `{acct['snapshot_ts']}`",
                 f"- Cash Balance: **${acct['balance_dollars']:.2f}** | Portfolio Value: **${acct['portfolio_value_dollars']:.2f}**",
                 f"- Open Positions: **{acct['open_positions_count']}** | Resting Orders: **{acct['resting_orders_count']}** | Est. Exposure: **${acct['estimated_open_exposure_dollars']:.2f}**",
-                f"- Realized Daily Loss: **${acct['realized_daily_loss_dollars']:.2f}**",
+                f"- Daily loss used by the risk limit is **${acct['realized_daily_loss_dollars']:.2f}**. "
+                "This can include a decline in the marked value of open positions.",
                 "",
             ]
         )
+    if acct and acct.get("intraday_drawdown_dollars") is not None:
+        lines.insert(-1, f"- Drawdown from the UTC-day equity peak is **${acct['intraday_drawdown_dollars']:.2f}**.")
     s = report.get("settlements") or {}
     f = report.get("fills") or {}
     lines.extend(
         [
-            "## Execution & PnL Summary",
+            "## Demo executions and settlements across all dates",
             f"- Orders by status: `{report.get('orders_by_status')}`",
             f"- Fills: **{f.get('cnt', 0)}** ({f.get('total_contracts', 0)} contracts, fees **${float(f.get('total_fees') or 0):.2f}**)",
-            f"- Settled Markets: **{s.get('cnt', 0)}** | Revenue: **${float(s.get('revenue') or 0):.2f}** | Cost: **${float(s.get('cost') or 0):.2f}** | Fees: **${float(s.get('fees') or 0):.2f}** | **Net Realized PnL: ${float(s.get('net_pnl') or 0):+.2f}**",
+            f"- The {s.get('cnt', 0)} settled markets returned **${float(s.get('revenue') or 0):.2f}** at settlement "
+            f"and **${float(s.get('paired_payout') or 0):.2f}** from offsetting contracts. "
+            f"After **${float(s.get('cost') or 0):.2f}** in contract costs and **${float(s.get('fees') or 0):.2f}** in fees, "
+            f"net P&L was **${float(s.get('net_pnl') or 0):+.2f}**.",
+            "",
+            "## Strategy decisions across all runs",
+            "The decision history can include dry runs and has no account environment field.",
             f"- Audit Decisions by action: `{report.get('decisions_by_action')}`",
         ]
     )
@@ -2704,8 +3548,17 @@ def format_demo_report_markdown(report: dict[str, Any]) -> str:
 
 
 def run_production_readiness_audit(settings: BotSettings) -> dict[str, Any]:
-    """Run an end-to-end Go/No-Go production-readiness audit against live config, DB, and API."""
+    """Read-only engineering checks. No promotion, profitability or order authorization."""
+    from math import isfinite
+    from kalshi_weather.account_audit import compare, number
+    from kalshi_weather.account_review import stable_history
+
     checks: list[dict[str, Any]] = []
+    env = settings.safety.trading_env.strip().lower()
+    evidence = None
+    reconciliation = None
+    current_equity = None
+    safe = False
 
     def _add(name: str, passed: bool, detail: str, *, blocker: bool = True) -> None:
         checks.append(
@@ -2721,6 +3574,7 @@ def run_production_readiness_audit(settings: BotSettings) -> dict[str, Any]:
     try:
         guard = SafetyGuard(settings.trading_base_url, settings.safety)
         guard.assert_startup_safe()
+        safe = True
         _add(
             "safety_guard_and_host_lock",
             True,
@@ -2750,21 +3604,24 @@ def run_production_readiness_audit(settings: BotSettings) -> dict[str, Any]:
 
     # 4. Authenticated API connectivity + live equity reconciliation
     equity_info: dict[str, Any] = {}
-    if key_ok:
+    if key_ok and safe:
         try:
-            guard = SafetyGuard(settings.trading_base_url, settings.safety)
             with KalshiDemoClient(
                 trading_base_url=settings.trading_base_url,
                 api_key_id=api_key,
                 private_key_path=settings.private_key_path,  # type: ignore[arg-type]
                 safety_guard=guard,
             ) as client:
+                active = client.is_trading_active(require_fresh=True)
+                evidence, history_tiers = stable_history(client)
+                guard.assert_startup_safe()
+                guard.assert_venue(settings.trading_base_url)
                 bal = client.get_balance(subaccount=0)
-                pos = client.get_positions(count_filter="position")
-                ords = client.list_orders(status="resting")
-                active = client.is_trading_active()
-            tot_eq = round(bal.balance_dollars + bal.portfolio_value_dollars, 2)
+            pos, ords = evidence.positions, evidence.resting
+            current_equity = float(number(bal.balance_dollars) + number(bal.portfolio_value_dollars))
+            tot_eq = round(current_equity, 2)
             equity_info = {
+                "history_tiers": history_tiers,
                 "cash_dollars": round(bal.balance_dollars, 4),
                 "portfolio_value_dollars": round(bal.portfolio_value_dollars, 2),
                 "total_equity_dollars": tot_eq,
@@ -2773,20 +3630,30 @@ def run_production_readiness_audit(settings: BotSettings) -> dict[str, Any]:
                 "exchange_trading_active": active,
             }
             _add(
-                "authenticated_api_reconciliation",
-                True,
+                "authenticated_exchange_active",
+                active is True,
                 f"cash=${bal.balance_dollars:.2f}, pv=${bal.portfolio_value_dollars:.2f}, total=${tot_eq:.2f}, pos={len(pos)}, resting={len(ords)}, active={active}",
             )
         except Exception as exc:
-            _add("authenticated_api_reconciliation", False, f"API check failed: {exc}")
+            _add("authenticated_exchange_active", False, f"Account read failed ({type(exc).__name__}).")
     else:
-        _add("authenticated_api_reconciliation", False, "Skipped because credentials are missing.")
+        _add("authenticated_exchange_active", False, "Credentials or startup safety checks failed.")
 
     # 5. Live meteorological data freshness (ASOS obs, Open-Meteo ensembles, NOAA MOS)
     try:
-        st = WeatherStorage(settings.db_path)
+        st = WeatherStorage(settings.db_path, read_only=True)
         try:
-            env = settings.safety.trading_env.strip().lower()
+            if evidence is not None:
+                try:
+                    reconciliation, _ = compare(st.conn, env, evidence)
+                    _add("authenticated_api_reconciliation", reconciliation["matched"],
+                         f"Ledger discrepancies by type {reconciliation['errors']}")
+                    _add("empty_cancel_history", not reconciliation["warnings"],
+                         f"Unmatched cancellations with zero fills {reconciliation['warnings']}")
+                except Exception as exc:
+                    _add("authenticated_api_reconciliation", False, f"Invalid account evidence ({type(exc).__name__}).")
+            else:
+                _add("authenticated_api_reconciliation", False, "Exchange records unavailable.")
             fresh = st.get_latest_data_freshness()
             n_series = len(st.get_active_series_tickers())
             cals = load_empirical_calibrations(st.conn)
@@ -2794,7 +3661,7 @@ def run_production_readiness_audit(settings: BotSettings) -> dict[str, Any]:
                 "SELECT COUNT(DISTINCT target_date) FROM settlements WHERE result IN ('yes','no')"
             ).fetchone()
             settled_days = int(settled_days_row[0] or 0) if settled_days_row else 0
-            loss_today = st.realized_demo_loss_today_dollars(trading_env=env)
+            loss_today = st.realized_demo_loss_today_dollars(trading_env=env, current_equity_dollars=current_equity)
             orders_hr = st.count_demo_orders_last_hour(trading_env=env)
         finally:
             st.close()
@@ -2822,7 +3689,7 @@ def run_production_readiness_audit(settings: BotSettings) -> dict[str, Any]:
         _add(
             "statistical_sample_maturity",
             settled_days >= 20,
-            f"{settled_days} settled calendar days collected (recommended >=20 days for full seasonal confidence; start real money with small initial cap and scale up)",
+            f"{settled_days} historical settlement days. Forward performance requires separate validation.",
             blocker=False,
         )
         headroom_ok = (
@@ -2832,19 +3699,23 @@ def run_production_readiness_audit(settings: BotSettings) -> dict[str, Any]:
         _add(
             "daily_loss_and_hourly_headroom",
             headroom_ok,
-            f"env={env}, realized_loss_today=${loss_today:.2f}/${settings.safety.max_daily_loss_dollars:.2f}, orders_last_hr={orders_hr}/{settings.safety.max_orders_per_hour}",
+            f"env={env}, effective_loss_today=${loss_today:.2f}/${settings.safety.max_daily_loss_dollars:.2f}, orders_last_hr={orders_hr}/{settings.safety.max_orders_per_hour}",
         )
     except Exception as exc:
         _add("meteorological_data_freshness", False, f"DB check failed: {exc}")
 
     # 6. Risk limits sanity
     risk_ok = (
-        settings.safety.max_daily_loss_dollars > 0
+        all(isfinite(v) for v in (settings.safety.max_daily_loss_dollars,
+            settings.safety.max_open_exposure_dollars, settings.safety.max_single_market_exposure_dollars,
+            settings.safety.min_cash_reserve_dollars, settings.strategy.max_dollars_per_trade,
+            settings.strategy.max_region_exposure_dollars))
+        and settings.safety.max_daily_loss_dollars > 0
         and settings.safety.max_open_exposure_dollars > 0
         and settings.safety.max_single_market_exposure_dollars > 0
         and settings.safety.max_contracts_per_order > 0
         and settings.safety.max_orders_per_hour > 0
-        and settings.strategy.max_dollars_per_trade <= settings.safety.max_open_exposure_dollars
+        and 0 < settings.strategy.max_dollars_per_trade <= settings.safety.max_open_exposure_dollars
     )
     _add(
         "risk_limits_configured",
@@ -2855,6 +3726,10 @@ def run_production_readiness_audit(settings: BotSettings) -> dict[str, Any]:
     blockers_failed = [c for c in checks if c["status"] == "FAIL" and c["blocker"]]
     warnings = [c for c in checks if c["status"] == "WARN"]
     return {
+        "environment": env,
+        "scope": "engineering_only",
+        "live_authorized": False,
+        "reconciliation": reconciliation,
         "production_ready_engineering": len(blockers_failed) == 0,
         "blockers_failed": len(blockers_failed),
         "warnings": len(warnings),

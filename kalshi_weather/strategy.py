@@ -9,7 +9,7 @@ from typing import Any
 
 from kalshi_weather.config import StrategyConfig
 from kalshi_weather.fees import compute_fee, fee_per_contract, net_ev_per_contract
-from kalshi_weather.stations import lst_day_utc_bounds
+from kalshi_weather.stations import is_celsius_contract, lst_day_utc_bounds
 
 # Meteorological air-mass / synoptic regions for all verified US Kalshi weather stations.
 # Prevents betting full size simultaneously across highly correlated neighboring cities
@@ -212,6 +212,9 @@ def evaluate_market_opportunity(
             reason=reason,
         )
 
+    if is_celsius_contract(series_ticker) or is_celsius_contract(market_ticker):
+        return _skip("Unsupported Celsius contract for Fahrenheit model.")
+
     if has_existing_position_or_order:
         return _skip("Already hold a resting order or full position on this market.")
 
@@ -320,6 +323,24 @@ def evaluate_market_opportunity(
     book_spread = max(0.0, ask - bid)
     two_sided_book = (bid > 0.0) and (ask < 1.0)
     traded_mid = (0.5 * (bid + ask)) if (two_sided_book and book_spread <= 0.12) else None
+
+    # A station summary can be corrected or differ from the contract payout.
+    # Do not let the physical-lock flag bypass the existing 35c tolerance.
+    # Prefer the independent public book when pricing a demo dislocation.
+    if obs_is_dsm_confirmed and series_ticker.startswith(("KXHIGH", "KXLOWT")):
+        ref_bid, ref_ask = (prod_bid, prod_ask) if has_tight_prod else (bid, ask)
+        if ref_bid is not None and ref_ask is not None and 0 <= ref_bid < ref_ask <= 1:
+            mid = (ref_bid + ref_ask) / 2
+            for probability in (raw_model_prob_yes, model_prob_yes):
+                if probability is None:
+                    continue
+                outside = max(ref_bid - probability, probability - ref_ask)
+                if outside > 0.35 or (ref_ask - ref_bid <= 0.15 and abs(probability - mid) > 0.35):
+                    return _skip(
+                        f"DSM conflict with reference book {ref_bid:.2f}/{ref_ask:.2f} "
+                        f"(YES probability {probability:.3f}).",
+                        edge=probability - mid,
+                    )
 
     # Sanity guard: refuse extreme (>35c) disagreements against a tight two-sided market
     # unless backed by live physical ASOS observation lock-in (or explicit reference book).
@@ -509,7 +530,7 @@ def evaluate_market_opportunity(
             if ev_m_bid >= cfg.maker_safety_margin:
                 candidates.append((ev_m_bid + 0.005, "bid", True, desired_bid))
 
-    # --- Scaled Real-World Expansion Channels (verified zero-lookahead +EV for $50k+ scaling) ---
+    # Optional research channels. Historical signals do not establish executable capacity.
     # 1. High-certainty Temperature Favorite BUY YES (>= 70c, sp >= 3c, p_raw >= 80%, 1.8x tail margin)
     # 2. Official 1-minute ASOS DSM-confirmed Physical Lock-In Bond BUY YES (win_prob >= 96%)
     # 3. Remaining-hours KXRAIN BUY YES (>= 60c, p_raw >= 72%, raw edge >= 6c, or ASOS already_rained)

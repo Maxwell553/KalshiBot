@@ -6,7 +6,7 @@ fill the same quote. Even an accepted demo fill cannot establish public P&L.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import logging
 import math
@@ -14,6 +14,7 @@ import time
 
 import httpx
 
+from .observation_index import _parse_utc_dt, _receipt_bound, latest_usable_temperature
 from .config import DEFAULT_DEMO_TRADING_BASE_URL, DEFAULT_PUBLIC_MARKET_DATA_BASE_URL
 
 log = logging.getLogger(__name__)
@@ -34,27 +35,43 @@ def require_demo_profile(settings):
                          "single-level passive profile without the reference oracle")
 
 
-def fresh_station(db, proposal, limits):
-    """Require recent observations and a received ensemble for this station and day."""
-    station = proposal.station_icao
-    now = datetime.now(timezone.utc).timestamp()
-    obs = db.execute("""
-        SELECT max(unixepoch(obs_time_utc)) FROM nws_observations
-        WHERE station_icao=? AND temp_f IS NOT NULL AND unixepoch(fetched_at)<=?
-    """, (station, now)).fetchone()[0]
-    if obs is None or not 0 <= now - obs <= 60 * limits.max_obs_age_minutes:
-        return False
-    return db.execute("""
-        SELECT 1 FROM open_meteo_runs r
+def station_valid_until(db, station, day, limits, cutoff):
+    """Earliest expiry of actual station data and a usable ensemble for this weather date."""
+    if not station or not day or cutoff.tzinfo is None:
+        return None
+    obs = latest_usable_temperature(db, cutoff, station)
+    if obs is None:
+        return None
+    obs_until = obs + timedelta(minutes=limits.max_obs_age_minutes)
+    if cutoff >= obs_until:
+        return None
+    latest = None
+    for init, receipt, published in db.execute("""
+        SELECT DISTINCT r.init_time_utc, r.fetched_at, r.availability_time_utc
+        FROM open_meteo_runs r
         JOIN open_meteo_daily_members d USING(station_icao,model_id,init_time_utc)
         WHERE r.station_icao=? AND d.target_date_lst=? AND r.member_count>1
         AND r.model_id IN ('ecmwf_aifs025_ensemble','ecmwf_ifs025_ensemble',
                            'ncep_gefs025','cmc_gem_geps')
-        AND unixepoch(r.init_time_utc) BETWEEN ? AND ?
-        AND unixepoch(r.fetched_at)<=? AND unixepoch(r.availability_time_utc)<=?
-        AND d.min_temp_f IS NOT NULL AND d.max_temp_f IS NOT NULL LIMIT 1
-    """, (station, proposal.target_date_lst, now-3600*limits.max_forecast_age_hours,
-          now, now, now)).fetchone() is not None
+        AND COALESCE(d.hours_count,24)>=22
+        AND d.min_temp_f BETWEEN -55 AND 135 AND d.max_temp_f BETWEEN d.min_temp_f AND 135
+    """, (station, day)):
+        run, seen, issued = _parse_utc_dt(init), _receipt_bound(receipt), _parse_utc_dt(published)
+        if (run is None or seen is None or issued is None or max(run, seen, issued) > cutoff
+                or not run <= issued or run > seen):
+            continue
+        if latest is None or run > latest:
+            latest = run
+    if latest is None:
+        return None
+    expires = min(obs_until, latest + timedelta(hours=limits.max_forecast_age_hours))
+    return expires if cutoff < expires else None
+
+
+def fresh_station(db, proposal, limits):
+    """Require recent observations and a received ensemble for this station and day."""
+    return station_valid_until(db, proposal.station_icao, proposal.target_date_lst,
+                               limits, datetime.now(timezone.utc)) is not None
 
 
 def _get(client, tickers, base=DEFAULT_PUBLIC_MARKET_DATA_BASE_URL):
@@ -109,10 +126,13 @@ def entry_records(records):
                 time.sleep(1.1)
             batch = events[start:start+15]
             try:
+                started = datetime.now(timezone.utc)
                 books = _get(client, [r["market"]["ticker"] for g in batch for r in g])
+                received = datetime.now(timezone.utc)
                 for group in batch:
                     if all(matches(r["market"], books.get(r["market"]["ticker"])) for r in group):
-                        selected.extend(dict(r, market=books[r["market"]["ticker"]]) for r in group)
+                        selected.extend(dict(r, market=books[r["market"]["ticker"]],
+                                             public_started=started, public_received=received) for r in group)
             except httpx.HTTPStatusError as exc:
                 log.warning("Omitting public market batch (HTTP %d)", exc.response.status_code)
                 if exc.response.status_code == 429:
@@ -123,15 +143,29 @@ def entry_records(records):
     return selected
 
 
-def confirm_ask(proposal, demo, min_minutes, ttl_minutes):
+def confirm_ask(proposal, demo, min_minutes, ttl_minutes, *, event=None, capture=None):
     """Recheck the actual public price and size before a single passive demo ask."""
     tk, px = proposal.market_ticker, proposal.limit_price
     if not (proposal.is_maker and proposal.side == "ask" and px and demo.get("ticker") == tk):
         return None
     try:
+        names = [tk] if event is None else [r["market"]["ticker"] for r in event]
+        if event is not None and (len(names) != 6 or len(set(names)) != 6 or tk not in names):
+            return None
         with httpx.Client(timeout=4, follow_redirects=False) as client:
+            anchor = time.monotonic()
+            started = datetime.now(timezone.utc)
             fresh_demo = _get(client, [tk], DEFAULT_DEMO_TRADING_BASE_URL).get(tk)
-            live = _get(client, [tk]).get(tk)
+            demo_received = datetime.now(timezone.utc)
+            books = _get(client, names)
+            received = datetime.now(timezone.utc)
+            live = books.get(tk)
+        if event is not None:
+            for r in event:
+                original = r["market"]
+                new = books.get(original["ticker"])
+                if not matches(original, new) or _quote(original)[:2] != _quote(new)[:2]:
+                    return None
         if not matches(demo, live) or not matches(fresh_demo, live):
             return None
         b, a, bs, az = _quote(live)
@@ -144,6 +178,11 @@ def confirm_ask(proposal, demo, min_minutes, ttl_minutes):
             return None
         now = time.time()
         expiry = int(min(close.timestamp() - 60*min_minutes, now + 60*min(15, ttl_minutes)))
-        return expiry if expiry > now + 5 else None
+        if expiry <= now + 5:
+            return None
+        if capture is not None:
+            capture.update(anchor=anchor, started=started, demo_received=demo_received, received=received,
+                           books=books, demo=fresh_demo)
+        return expiry
     except (httpx.HTTPError, KeyError, ValueError, TypeError, AttributeError):
         return None

@@ -19,6 +19,23 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+# KXHIGHCHI is a US Fahrenheit market. Only the C + four-letter
+# international station family denotes the observed Celsius series.
+_CELSIUS_SERIES = re.compile(r"KX(?:HIGH|LOW)C[A-Z]{4}")
+_CELSIUS_UNIT = re.compile(r"(?:°\s*C\b|\bcelsius\b|\bdegrees?\s+C\b)", re.I)
+
+
+def is_celsius_contract(ticker: str, terms: dict[str, Any] | None = None) -> bool:
+    """Exclude Celsius rules from Fahrenheit forecasts and integer-degree brackets."""
+    series = ticker.split("-", 1)[0].upper()
+    if _CELSIUS_SERIES.fullmatch(series):
+        return True
+    return bool(terms and any(
+        _CELSIUS_UNIT.search(str(terms.get(k) or ""))
+        for k in ("title", "yes_sub_title", "rules_primary", "rules_secondary")
+    ))
+
+
 CLI_CODE_RE = re.compile(r"\bCLI([A-Z0-9]{3,4})\b")
 ICAO_PAREN_RE = re.compile(r"\(([A-Z]{4})\)")
 AT_LOCATION_RE = re.compile(

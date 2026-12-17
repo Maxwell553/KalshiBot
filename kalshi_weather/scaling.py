@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
+from kalshi_weather import order_receipts
 from kalshi_weather.fees import compute_fee, net_ev_per_contract
 from kalshi_weather.strategy import TradeProposal, get_station_region
 
@@ -89,6 +90,7 @@ class ScalingProfile:
     markout_min_samples: int = 12
     markout_warn_cents: float = -0.010  # -1.0c/ct rolling markout -> 0.5x size + 1c wider margin
     markout_severe_cents: float = -0.025  # -2.5c/ct rolling markout -> 0.25x size + 2c wider margin
+    markout_disable_cents: float = -0.050  # -5.0c/ct rolling markout -> 0.0x (segment auto-disabled)
 
 
 @dataclass(frozen=True)
@@ -124,7 +126,7 @@ class SegmentThrottle:
 
 @dataclass
 class FillMarkoutRecord:
-    """Recorded fill used to measure post-fill markout & settlement edge realization."""
+    """Recorded fill used to measure post-fill 1m/5m/30m markout & settlement edge realization."""
 
     market_ticker: str
     segment: str
@@ -132,11 +134,24 @@ class FillMarkoutRecord:
     fill_price: float
     contracts: float
     fill_ts: str
-    model_prob: float
+    model_prob: float | None
+    station_icao: str = ""
+    fill_id: str = ""
     markout_1m: float | None = None
     markout_5m: float | None = None
     markout_30m: float | None = None
     settlement_pnl_pc: float | None = None
+    fee_dollars: float | None = None  # Total for this fill. Stored marks remain gross.
+    fill_book_markout: float | None = None  # Immediate replay risk signal only.
+    markout_5m_started_at: str | None = None
+    markout_5m_observed_at: str | None = None
+
+    def execution_time(self) -> datetime:
+        ts = datetime.fromisoformat(self.fill_ts.replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            raise ValueError("Fill time lacks a timezone")
+        return ts.astimezone(timezone.utc)
+
 
 
 def classify_strategy_segment(
@@ -164,6 +179,8 @@ class MarkoutMonitor:
     def __init__(self, profile: ScalingProfile | None = None) -> None:
         self.profile = profile or ScalingProfile()
         self._records: list[FillMarkoutRecord] = []
+        self._by_fill: dict[str, FillMarkoutRecord] = {}
+        self._by_market: dict[str, list[FillMarkoutRecord]] = defaultdict(list)
 
     @property
     def records(self) -> list[FillMarkoutRecord]:
@@ -177,9 +194,30 @@ class MarkoutMonitor:
         side: str,
         fill_price: float,
         contracts: float,
-        model_prob: float,
+        model_prob: float | None,
         fill_ts: str | None = None,
+        station_icao: str = "",
+        fill_id: str = "",
+        fee_dollars: float | None = None,
     ) -> FillMarkoutRecord:
+        if (not math.isfinite(contracts) or contracts <= 0 or not 0 <= fill_price <= 1
+                or (model_prob is not None and not 0 <= model_prob <= 1)
+                or side not in ("ask", "bid") or not market_ticker
+                or (fee_dollars is not None and (not math.isfinite(fee_dollars) or fee_dollars < 0))):
+            raise ValueError("Invalid fill economics")
+        if fill_id and (existing := self._by_fill.get(fill_id)) is not None:
+            if (existing.market_ticker, existing.side, existing.contracts, existing.fill_price,
+                    existing.segment) != (market_ticker, side, contracts, fill_price, segment):
+                raise ValueError("Conflicting execution for the same fill ID")
+            if fill_ts is not None:
+                observed = datetime.fromisoformat(fill_ts.replace("Z", "+00:00"))
+                if observed.tzinfo is None or observed != existing.execution_time():
+                    raise ValueError("Conflicting execution time for the same fill ID")
+            if fee_dollars is not None:
+                if existing.fee_dollars not in (None, fee_dollars):
+                    raise ValueError("Conflicting fee for the same fill ID")
+                existing.fee_dollars = fee_dollars
+            return existing
         ts = fill_ts or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rec = FillMarkoutRecord(
             market_ticker=market_ticker,
@@ -188,10 +226,51 @@ class MarkoutMonitor:
             fill_price=float(fill_price),
             contracts=float(contracts),
             fill_ts=ts,
-            model_prob=float(model_prob),
+            model_prob=None if model_prob is None else float(model_prob),
+            station_icao=str(station_icao or "").upper(),
+            fill_id=str(fill_id or ""),
+            fee_dollars=fee_dollars,
         )
+        rec.execution_time()
         self._records.append(rec)
+        self._by_market[market_ticker].append(rec)
+        if rec.fill_id:
+            self._by_fill[rec.fill_id] = rec
         return rec
+
+    def update_markouts_from_live_mids(
+        self,
+        mids_by_ticker: dict[str, float],
+        *,
+        now: datetime | None = None,
+        started_at: datetime | None = None,
+    ) -> int:
+        """Take the first available mid at 1–3, 5–10 or 30–45 minutes, leaving missed windows empty."""
+        ref = now or datetime.now(timezone.utc)
+        start = started_at or ref
+        if start.tzinfo is None or ref.tzinfo is None or start > ref:
+            return 0
+        updated = 0
+        for rec in self._records:
+            mid = mids_by_ticker.get(rec.market_ticker)
+            if mid is None or not 0 < mid < 1 or rec.settlement_pnl_pc is not None:
+                continue
+            executed = rec.execution_time()
+            first = (start - executed).total_seconds()
+            age_s = (ref - executed).total_seconds()
+            signed = (mid - rec.fill_price) if rec.side == "bid" else (rec.fill_price - mid)
+            if 60 <= first <= age_s <= 180 and rec.markout_1m is None:
+                rec.markout_1m = round(signed, 5)
+                updated += 1
+            if 300 <= first <= age_s <= 600 and rec.markout_5m is None:
+                rec.markout_5m = round(signed, 5)
+                rec.markout_5m_started_at = start.isoformat()
+                rec.markout_5m_observed_at = ref.isoformat()
+                updated += 1
+            if 1800 <= first <= age_s <= 2700 and rec.markout_30m is None:
+                rec.markout_30m = round(signed, 5)
+                updated += 1
+        return updated
 
     def update_mid_markout(
         self,
@@ -202,9 +281,7 @@ class MarkoutMonitor:
     ) -> int:
         """Update signed markout (`+` = market moved in our favor, `-` = toxic adverse move)."""
         updated = 0
-        for rec in self._records:
-            if rec.market_ticker != market_ticker:
-                continue
+        for rec in self._by_market.get(market_ticker, ()):
             signed = (new_mid - rec.fill_price) if rec.side == "bid" else (rec.fill_price - new_mid)
             if horizon == "1m" and rec.markout_1m is None:
                 rec.markout_1m = round(signed, 5)
@@ -219,37 +296,44 @@ class MarkoutMonitor:
 
     def record_settlement(self, *, market_ticker: str, outcome_yes: int) -> int:
         """Record realized settlement PnL/contract (`outcome_yes` in {0, 1}) for all fills on ticker."""
-        y = 1.0 if int(outcome_yes) == 1 else 0.0
-        updated = 0
-        for rec in self._records:
-            if rec.market_ticker != market_ticker:
-                continue
+        if type(outcome_yes) is not int or outcome_yes not in (0, 1):
+            raise ValueError("Expected a binary settlement outcome")
+        y = float(outcome_yes)
+        pending = []
+        for rec in self._by_market.get(market_ticker, ()):
             pnl_pc = (y - rec.fill_price) if rec.side == "bid" else (rec.fill_price - y)
-            rec.settlement_pnl_pc = round(pnl_pc, 5)
-            updated += 1
-        return updated
+            mark = round(pnl_pc, 5)
+            if rec.settlement_pnl_pc is not None and rec.settlement_pnl_pc != mark:
+                raise ValueError("Conflicting settlement requires reconciliation")
+            pending.append((rec, mark))
+        for rec, mark in pending:
+            rec.settlement_pnl_pc = mark
+        return len(pending)
 
     def get_segment_throttle(self, segment: str, *, window: int = 50) -> SegmentThrottle:
         """Return size multiplier & extra margin based on rolling markout / realized PnL."""
-        seg_recs = [r for r in self._records if r.segment == segment][-window:]
-        vals: list[float] = []
-        for r in seg_recs:
-            # Prefer realized settlement PnL when known; else 30m/5m/1m mid markout
-            v = (
-                r.settlement_pnl_pc
-                if r.settlement_pnl_pc is not None
-                else (
-                    r.markout_30m
-                    if r.markout_30m is not None
-                    else (r.markout_5m if r.markout_5m is not None else r.markout_1m)
-                )
-            )
+        if type(window) is not int or window <= 0:
+            raise ValueError("Invalid feedback window")
+        observed = []
+        for r in self._records:
+            if r.segment != segment:
+                continue
+            v = next((x for x in (r.settlement_pnl_pc, r.markout_30m, r.markout_5m,
+                                   r.markout_1m, r.fill_book_markout) if x is not None), None)
             if v is not None:
-                vals.append(float(v))
-
-        n = len(vals)
+                if not math.isfinite(v):
+                    raise ValueError("Non-finite fill mark")
+                observed.append((r, v - (r.fee_dollars or 0) / r.contracts))
+        # Reconciliation can deliver old fills after new ones. Blank observations
+        # cannot displace an existing loss from the rolling sample.
+        observed.sort(key=lambda pair: (pair[0].execution_time(), pair[0].fill_id))
+        recent = observed[-window:]
+        n = len(recent)
+        # Preserve the equal-fill downside check and also stop on size-weighted losses.
+        mean_v = min(statistics.fmean(v for _, v in recent),
+                     math.fsum(r.contracts*v for r, v in recent) /
+                     math.fsum(r.contracts for r, _ in recent)) if recent else 0.0
         if n < self.profile.markout_min_samples:
-            mean_v = statistics.fmean(vals) if vals else 0.0
             return SegmentThrottle(
                 segment=segment,
                 sample_count=n,
@@ -259,7 +343,15 @@ class MarkoutMonitor:
                 status="HEALTHY",
             )
 
-        mean_v = statistics.fmean(vals)
+        if mean_v <= self.profile.markout_disable_cents:
+            return SegmentThrottle(
+                segment=segment,
+                sample_count=n,
+                mean_markout_dollars=round(mean_v, 5),
+                size_multiplier=0.0,
+                extra_margin_dollars=0.05,
+                status="DISABLED",
+            )
         if mean_v <= self.profile.markout_severe_cents:
             return SegmentThrottle(
                 segment=segment,
@@ -287,6 +379,34 @@ class MarkoutMonitor:
             status="HEALTHY",
         )
 
+    def _summarize_group(self, recs: list[FillMarkoutRecord]) -> dict[str, Any]:
+        m1 = [r.markout_1m for r in recs if r.markout_1m is not None]
+        m5 = [r.markout_5m for r in recs if r.markout_5m is not None]
+        m30 = [r.markout_30m for r in recs if r.markout_30m is not None]
+        settled = [r.settlement_pnl_pc for r in recs if r.settlement_pnl_pc is not None]
+        final = [r for r in recs if r.settlement_pnl_pc is not None]
+        qty = math.fsum(r.contracts for r in final)
+        gross = math.fsum(r.settlement_pnl_pc * r.contracts for r in final)
+        missing = sum(r.fee_dollars is None for r in final)
+        fees = math.fsum(r.fee_dollars or 0 for r in final)
+        net = gross - fees if qty and not missing else None
+        return {
+            "fills": len(recs),
+            "marks_1m": len(m1), "marks_5m": len(m5), "marks_30m": len(m30),
+            "settled_fills": len(final),
+            "settled_markets": len({r.market_ticker for r in final}),
+            "settled_contracts": round(qty, 6),
+            "settled_missing_fees": missing,
+            "settled_net_dollars": round(net, 6) if net is not None else None,
+            "contract_weighted_settled_gross_pc": round(gross / qty, 6) if qty else None,
+            "contract_weighted_settled_net_pc": round(net / qty, 6) if net is not None else None,
+            "total_contracts": round(sum(r.contracts for r in recs), 2),
+            "mean_markout_1m": round(statistics.fmean(m1), 5) if m1 else None,
+            "mean_markout_5m": round(statistics.fmean(m5), 5) if m5 else None,
+            "mean_markout_30m": round(statistics.fmean(m30), 5) if m30 else None,
+            "mean_settled_pnl_pc": round(statistics.fmean(settled), 5) if settled else None,
+        }
+
     def summary_by_segment(self) -> dict[str, dict[str, Any]]:
         """Return compact markout & realized PnL diagnostics grouped by strategy segment."""
         segs = sorted({r.segment for r in self._records})
@@ -294,18 +414,24 @@ class MarkoutMonitor:
         for seg in segs:
             recs = [r for r in self._records if r.segment == seg]
             th = self.get_segment_throttle(seg)
-            m5 = [r.markout_5m for r in recs if r.markout_5m is not None]
-            settled = [r.settlement_pnl_pc for r in recs if r.settlement_pnl_pc is not None]
-            tot_cts = sum(r.contracts for r in recs)
-            out[seg] = {
-                "fills": len(recs),
-                "total_contracts": round(tot_cts, 2),
-                "mean_markout_5m": round(statistics.fmean(m5), 5) if m5 else None,
-                "mean_settled_pnl_pc": round(statistics.fmean(settled), 5) if settled else None,
-                "throttle_status": th.status,
-                "size_multiplier": th.size_multiplier,
-            }
+            stats = self._summarize_group(recs)
+            stats["throttle_status"] = th.status
+            stats["size_multiplier"] = th.size_multiplier
+            out[seg] = stats
         return out
+
+    def summary_breakdown(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """Return live 1m/5m/30m/settlement markout breakdown by segment, side, and station."""
+        by_side: dict[str, list[FillMarkoutRecord]] = defaultdict(list)
+        by_station: dict[str, list[FillMarkoutRecord]] = defaultdict(list)
+        for r in self._records:
+            by_side[r.side].append(r)
+            by_station[r.station_icao or "UNKNOWN"].append(r)
+        return {
+            "by_segment": self.summary_by_segment(),
+            "by_side": {k: self._summarize_group(v) for k, v in sorted(by_side.items())},
+            "by_station": {k: self._summarize_group(v) for k, v in sorted(by_station.items())},
+        }
 
 
 @dataclass
@@ -585,6 +711,43 @@ def build_passive_ladder(
     return out
 
 
+def _ladder_side(order: dict[str, Any]) -> str:
+    side = order.get("book_side") or order.get("side")
+    action = order.get("action")
+    if side in ("yes", "no") and action in ("buy", "sell"):
+        side = "bid" if (side == "yes") == (action == "buy") else "ask"
+    if side not in ("bid", "ask"):
+        raise order_receipts.UncertainOrder("Ambiguous order direction")
+    return side
+
+
+def _partial_order(order: dict[str, Any]) -> bool:
+    if "fill_count_fp" in order or "fill_count" in order:
+        if order_receipts.quantity(order, "fill_count"):
+            return True
+    if "initial_count_fp" in order or "initial_count" in order:
+        return (order_receipts.quantity(order, "initial_count")
+                != order_receipts.quantity(order, "remaining_count"))
+    # A remaining amount alone does not rule out an earlier partial fill.
+    return "fill_count_fp" not in order and "fill_count" not in order
+
+
+def _validate_ladder(desired_rungs, resting_orders):
+    tickers = {r.market_ticker for r in desired_rungs}
+    seen = set()
+    for order in resting_orders:
+        ticker = order.get("ticker") or order.get("market_ticker")
+        oid = order_receipts.identity(order, ticker=ticker)
+        tickers.add(ticker)
+        if (oid in seen or not ticker or order.get("status", "resting") != "resting"
+                or not order_receipts.quantity(order, "remaining_count")):
+            raise order_receipts.UncertainOrder("Invalid or duplicate resting order")
+        _ladder_side(order)
+        seen.add(oid)
+    if len(tickers) > 1 or (tickers and not all(tickers)):
+        raise order_receipts.UncertainOrder("Cannot reconcile different markets in one ladder")
+
+
 def reconcile_ladder_orders(
     *,
     desired_rungs: Sequence[LadderOrderSpec],
@@ -596,6 +759,7 @@ def reconcile_ladder_orders(
     Preserves queue priority on existing resting orders whose `(side, price)` already match a
     desired rung within `price_tolerance`, returning `(orders_to_cancel, rungs_to_submit)`.
     """
+    _validate_ladder(desired_rungs, resting_orders)
     matched_resting_ids: set[str] = set()
     rungs_to_submit: list[LadderOrderSpec] = []
 
@@ -605,8 +769,8 @@ def reconcile_ladder_orders(
             oid = str(ro.get("order_id") or "")
             if not oid or oid in matched_resting_ids:
                 continue
-            r_side = str(ro.get("side") or "").lower()
-            if r_side != rung.side:
+            r_side = _ladder_side(ro)
+            if r_side != rung.side or order_receipts.quantity(ro, "remaining_count") > rung.contracts:
                 continue
             r_px = ro.get("yes_price_dollars")
             if r_px is None:
@@ -629,3 +793,78 @@ def reconcile_ladder_orders(
         if str(ro.get("order_id") or "") not in matched_resting_ids
     ]
     return orders_to_cancel, rungs_to_submit
+
+
+@dataclass(frozen=True)
+class LadderAmendment:
+    """In-place amend instruction pairing a mismatched resting order with a desired rung."""
+
+    order_id: str
+    client_order_id: str | None
+    rung: LadderOrderSpec
+
+
+def plan_queue_preserving_ladder_actions(
+    *,
+    desired_rungs: Sequence[LadderOrderSpec],
+    resting_orders: Sequence[dict[str, Any]],
+    price_tolerance: float = 0.005,
+    max_amend_price_diff: float = 0.05,
+) -> tuple[list[dict[str, Any]], list[LadderAmendment], list[LadderOrderSpec]]:
+    """Plan FIFO-queue-preserving actions: keep matching orders, amend small price shifts, batch-cancel rest.
+
+    Returns `(orders_to_cancel, orders_to_amend, rungs_to_submit)`.
+    """
+    to_cancel, to_submit = reconcile_ladder_orders(
+        desired_rungs=desired_rungs,
+        resting_orders=resting_orders,
+        price_tolerance=price_tolerance,
+    )
+    # V2 count includes prior fills. Never replenish a partially filled quote
+    # from the old snapshot. Cancel obsolete remainders and wait for refreshed risk.
+    if any(_partial_order(ro) for ro in resting_orders):
+        return to_cancel, [], []
+    amends: list[LadderAmendment] = []
+    remaining_cancel = list(to_cancel)
+    remaining_submit: list[LadderOrderSpec] = []
+
+    for rung in to_submit:
+        paired_idx: int | None = None
+        best_diff = max_amend_price_diff + 1e-9
+        for idx, ro in enumerate(remaining_cancel):
+            oid = str(ro.get("order_id") or "")
+            if not oid:
+                continue
+            r_side = _ladder_side(ro)
+            if r_side != rung.side or order_receipts.quantity(ro, "remaining_count") > rung.contracts:
+                continue
+            r_px = ro.get("yes_price_dollars")
+            if r_px is None:
+                r_px = ro.get("price")
+            if r_px is None and ro.get("yes_price") is not None:
+                r_px = float(ro["yes_price"]) / 100.0
+            if r_px is None:
+                continue
+            # An amendment has no post-only guarantee. Never move toward
+            # the spread or resize. New quotes use a separate post-only create.
+            if (order_receipts.quantity(ro, "remaining_count") != rung.contracts
+                    or (r_side == "ask" and rung.limit_price <= float(r_px))
+                    or (r_side == "bid" and rung.limit_price >= float(r_px))):
+                continue
+            diff = abs(float(r_px) - rung.limit_price)
+            if diff <= best_diff:
+                best_diff = diff
+                paired_idx = idx
+        if paired_idx is not None:
+            ro = remaining_cancel.pop(paired_idx)
+            amends.append(
+                LadderAmendment(
+                    order_id=str(ro["order_id"]),
+                    client_order_id=ro.get("client_order_id"),
+                    rung=rung,
+                )
+            )
+        else:
+            remaining_submit.append(rung)
+
+    return remaining_cancel, amends, remaining_submit

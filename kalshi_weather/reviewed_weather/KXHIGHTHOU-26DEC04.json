@@ -1,0 +1,86 @@
+{
+  "bulletin": "https://mesonet.agron.iastate.edu/api/1/nwstext/202612081750-KHGX-SXUS74-RERHOU",
+  "bulletin_sha256": "e6c5107279b568c82189113cc73d0f33ee56722ca73312f69a7ae27855b549c0",
+  "cli": "HOU",
+  "contracts": [
+    {
+      "cap_strike": 80,
+      "close_time": "2026-12-05T07:00:00Z",
+      "floor_strike": 79,
+      "market_ticker": "KXHIGHTHOU-26DEC04-B79.5",
+      "result": "no",
+      "settlement_ts": "2026-12-12T17:57:10.384546Z",
+      "settlement_value_dollars": 0.0,
+      "strike_type": "between"
+    },
+    {
+      "cap_strike": 82,
+      "close_time": "2026-12-05T07:00:00Z",
+      "floor_strike": 81,
+      "market_ticker": "KXHIGHTHOU-26DEC04-B81.5",
+      "result": "no",
+      "settlement_ts": "2026-12-12T17:57:10.384546Z",
+      "settlement_value_dollars": 0.0,
+      "strike_type": "between"
+    },
+    {
+      "cap_strike": 84,
+      "close_time": "2026-12-05T07:00:00Z",
+      "floor_strike": 83,
+      "market_ticker": "KXHIGHTHOU-26DEC04-B83.5",
+      "result": "no",
+      "settlement_ts": "2026-12-12T17:57:10.384546Z",
+      "settlement_value_dollars": 0.0,
+      "strike_type": "between"
+    },
+    {
+      "cap_strike": 86,
+      "close_time": "2026-12-05T07:00:00Z",
+      "floor_strike": 85,
+      "market_ticker": "KXHIGHTHOU-26DEC04-B85.5",
+      "result": "yes",
+      "settlement_ts": "2026-12-12T17:57:10.384546Z",
+      "settlement_value_dollars": 1.0,
+      "strike_type": "between"
+    },
+    {
+      "cap_strike": 79,
+      "close_time": "2026-12-05T07:00:00Z",
+      "floor_strike": null,
+      "market_ticker": "KXHIGHTHOU-26DEC04-T79",
+      "result": "no",
+      "settlement_ts": "2026-12-12T17:57:10.384546Z",
+      "settlement_value_dollars": 0.0,
+      "strike_type": "less"
+    },
+    {
+      "cap_strike": null,
+      "close_time": "2026-12-05T07:00:00Z",
+      "floor_strike": 86,
+      "market_ticker": "KXHIGHTHOU-26DEC04-T86",
+      "result": "no",
+      "settlement_ts": "2026-12-12T17:57:10.384546Z",
+      "settlement_value_dollars": 0.0,
+      "strike_type": "greater"
+    }
+  ],
+  "corrected": 86,
+  "correction_issued": "2026-12-08T17:50:00.000Z",
+  "day": "2026-12-04",
+  "event": "KXHIGHTHOU-26DEC04",
+  "exchange": "https://external-api.kalshi.com/trade-api/v2/events/KXHIGHTHOU-26DEC04?with_nested_markets=true",
+  "metric": "high",
+  "original": 88,
+  "original_finalized": "2026-12-05T13:00:05.112Z",
+  "primary_revised": "2026-12-15T17:15:49.877Z",
+  "series": "KXHIGHTHOU",
+  "source": [
+    {
+      "name": "The Weather Company",
+      "url": "https://weather.com/kalshi"
+    }
+  ],
+  "station": "KHOU",
+  "versions_sha256": "81d9d37103b510a3959ba088f1381e1549ab3d7710ccd68b31b66c5cd8790ce0",
+  "weather_history": "https://weather.com/kalshi/api/climate/primary/history?icao=KHOU&date=2026-12-04"
+}

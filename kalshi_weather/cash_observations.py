@@ -1,0 +1,148 @@
+"""Local availability of exchange-confirmed settlement and cancellation cash.
+
+Capture only after account validation. A local repair, inferred disappearance
+or historic ledger row cannot provide evidence of an earlier observation.
+"""
+
+from datetime import datetime, timezone
+from hashlib import sha256
+
+from .account_audit import keyed, number
+from .shadow_orders import encode, instant, require
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def terms(kind, row):
+    if kind == "settlement":
+        fields = ("ticker", "market_result")
+        amounts = (
+            "yes_count_fp",
+            "no_count_fp",
+            "yes_total_cost_dollars",
+            "no_total_cost_dollars",
+            "revenue_dollars",
+            "fee_cost",
+        )
+        times = ("settled_time",)
+    else:
+        fields = ("order_id", "client_order_id", "ticker", "book_side", "status")
+        amounts = (
+            "initial_count_fp",
+            "fill_count_fp",
+            "remaining_count_fp",
+            "yes_price_dollars",
+            "maker_fees_dollars",
+            "taker_fees_dollars",
+            "maker_fill_cost_dollars",
+            "taker_fill_cost_dollars",
+        )
+        times = ("created_time", "last_update_time", "expiration_time")
+    values = [row.get(k) for k in fields]
+    values.extend(str(number(row[k]).normalize()) if row.get(k) is not None else None for k in amounts)
+    values.extend(instant(row[k]).isoformat() if row.get(k) else None for k in times)
+    return encode(values)
+
+
+def seal(env, kind, key, stamp, body):
+    return sha256(encode([env, kind, key, stamp, body]).encode()).hexdigest()
+
+
+def observe(db, env, orders, settlements):
+    """Persist the first observation of the current terms. Never commit an outer transaction."""
+    require(env in ("demo", "production"), "Invalid cash observation environment")
+    rows = [("settlement", k, terms("settlement", r)) for k, r in keyed(settlements, "ticker").items()]
+    rows.extend(
+        ("cancellation", k, terms("cancellation", r))
+        for k, r in keyed(orders, "order_id").items()
+        if r["status"] == "canceled"
+    )
+    if not rows:
+        return 0
+    db.execute("SAVEPOINT observe_cash")
+    try:
+        db.execute("""CREATE TABLE IF NOT EXISTS account_cash_observations(
+            trading_env TEXT NOT NULL, kind TEXT NOT NULL, identity TEXT NOT NULL,
+            received_at TEXT NOT NULL, terms TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY(trading_env,kind,identity))""")
+        now = _now()
+        stamp = now.isoformat()
+        seen = {}
+        for kind, key, at, body, digest in db.execute(
+            """SELECT kind,identity,received_at,terms,digest
+                FROM account_cash_observations WHERE trading_env=?""",
+            (env,),
+        ):
+            require(
+                digest == seal(env, kind, key, at, body) and instant(at) <= now,
+                "Changed or future local cash observation",
+            )
+            seen[kind, key] = body
+        fresh = [
+            (env, kind, key, stamp, body, seal(env, kind, key, stamp, body))
+            for kind, key, body in rows
+            if seen.get((kind, key)) != body
+        ]
+        if fresh:
+            db.executemany(
+                """INSERT INTO account_cash_observations
+                    (trading_env,kind,identity,received_at,terms,digest) VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(trading_env,kind,identity) DO UPDATE SET
+                    received_at=excluded.received_at,terms=excluded.terms,digest=excluded.digest""",
+                fresh,
+            )
+    except BaseException:
+        db.execute("ROLLBACK TO observe_cash")
+        raise
+    finally:
+        db.execute("RELEASE observe_cash")
+    return len(fresh)
+
+
+def clocks(db, env, kind, expected, observed):
+    if not expected:
+        return {}
+    require(
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_cash_observations'"
+        ).fetchone(),
+        "Missing local cash observations",
+    )
+    result = {}
+    for key, stamp, body, digest in db.execute(
+        """SELECT identity,received_at,terms,digest
+            FROM account_cash_observations WHERE trading_env=? AND kind=?""",
+        (env, kind),
+    ):
+        require(
+            key in expected
+            and key not in result
+            and digest == seal(env, kind, key, stamp, body)
+            and body == terms(kind, expected[key]),
+            "Changed or unrelated local cash observation",
+        )
+        row = expected[key]
+        lower = (
+            row["settled_time"]
+            if kind == "settlement"
+            else row.get("last_update_time") or row["created_time"]
+        )
+        at = instant(stamp)
+        require(instant(lower) <= at <= observed, "Premature or future local cash observation")
+        result[key] = at
+    require(result.keys() == expected.keys(), "Incomplete local cash observations")
+    return result
+
+
+def available(db, receipts, orders, settled, observed):
+    stamps = clocks(db, "production", "settlement", settled, observed)
+    canceled = clocks(
+        db,
+        "production",
+        "cancellation",
+        {key: o for key, o in orders.items() if o["status"] == "canceled"},
+        observed,
+    )
+    return tuple(sorted((stamps[tk].isoformat(), tk, net, fee) for _, tk, net, fee in receipts)), canceled

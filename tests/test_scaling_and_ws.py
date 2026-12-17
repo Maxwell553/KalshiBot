@@ -397,7 +397,7 @@ def test_scaled_strategy_channels_and_backward_compatibility() -> None:
 def test_ws_url_enforces_safety_host_lock() -> None:
     demo_limits = SafetyLimits(_env_file=None, trading_env="demo")
     ws_demo = trading_rest_to_ws_url("https://external-api.demo.kalshi.co/trade-api/v2", demo_limits)
-    assert ws_demo == "wss://external-api.demo.kalshi.co/trade-api/v2".replace("/trade-api/v2", "/trade-api/ws/v2")
+    assert ws_demo == "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
 
     # Unauthorized production URL MUST be blocked by SafetyGuard!
     with pytest.raises(SafetyViolationError):

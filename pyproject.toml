@@ -24,6 +24,9 @@ dev = [
 [tool.setuptools.packages.find]
 include = ["kalshi_weather*"]
 
+[tool.setuptools.package-data]
+kalshi_weather = ["reviewed_weather/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

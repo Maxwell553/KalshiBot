@@ -33,9 +33,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Sequence
 
-from kalshi_weather.stations import lst_day_utc_bounds
-from kalshi_weather.weather_mos import MosGuidance, extract_mos_daily_summary
-from kalshi_weather.weather_nws import parse_metar_exact_temps_f, parse_metar_precip_observed
+from kalshi_weather.weather_mos import MosGuidance
+from kalshi_weather.observation_index import ObservationIndex, decision_time
 
 
 @dataclass(frozen=True)
@@ -734,6 +733,27 @@ def fit_calibration_from_errors(
 # ----------------------------------------------------------------------
 # SQLite Data Helpers for Live / Historical Forecasting (Zero Lookahead)
 # ----------------------------------------------------------------------
+def _training_clock(before_date_lst: str | None, as_of_utc: str | None) -> datetime:
+    """A prior weather date alone does not prove when a settlement was known."""
+    if before_date_lst is not None:
+        date.fromisoformat(before_date_lst)
+    if as_of_utc is not None:
+        return decision_time(as_of_utc)
+    if before_date_lst is not None:
+        return decision_time(before_date_lst + "T00:00:00Z")
+    return datetime.now(timezone.utc)
+
+
+def _forecast_reader(conn: sqlite3.Connection, station_icao: str | None = None):
+    # Import lazily because the index also uses the pricing types in this module.
+    # A private cursor supports tuple-based callers without mutating their connection.
+    from kalshi_weather.backtest import _AsOfDataIndex, _PointInTimeAudit
+
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    return _AsOfDataIndex(cursor, _PointInTimeAudit(), forecast_station=station_icao)
+
+
 def load_latest_ensemble_members(
     conn: sqlite3.Connection,
     *,
@@ -741,133 +761,12 @@ def load_latest_ensemble_members(
     target_date_lst: str,
     as_of_utc: str,
 ) -> dict[str, Any]:
-    """Load the latest ensemble run per model issued strictly before `as_of_utc`.
-
-    Returns dict with keys `"max_temp_f"`, `"min_temp_f"`, `"precip_in"`, plus
-    high-resolution CONUS point models `"highres_max_f"` and `"highres_min_f"`.
-    """
-    rows = conn.execute(
-        """
-        WITH latest_runs AS (
-            SELECT m.model_id, MAX(m.init_time_utc) AS latest_init
-            FROM open_meteo_daily_members m
-            LEFT JOIN open_meteo_runs r
-              ON r.station_icao = m.station_icao
-             AND r.model_id = m.model_id
-             AND r.init_time_utc = m.init_time_utc
-            WHERE m.station_icao = ?
-              AND m.target_date_lst = ?
-              AND m.init_time_utc <= ?
-              AND COALESCE(r.availability_time_utc, r.fetched_at, m.init_time_utc) <= ?
-              AND COALESCE(m.hours_count, 24) >= 22
-            GROUP BY m.model_id
-        )
-        SELECT m.model_id, m.max_temp_f, m.min_temp_f, m.precip_in
-        FROM open_meteo_daily_members m
-        JOIN latest_runs lr
-          ON m.model_id = lr.model_id AND m.init_time_utc = lr.latest_init
-        WHERE m.station_icao = ?
-          AND m.target_date_lst = ?
-          AND COALESCE(m.hours_count, 24) >= 22
-        """,
-        (station_icao, target_date_lst, as_of_utc, as_of_utc, station_icao, target_date_lst),
-    ).fetchall()
-
-    # Separate deterministic elite / high-res models from multi-member global ensembles
-    HIGHRES_IDS = {
-        "ncep_nbm_conus",
-        "gfs_hrrr",
-        "ecmwf_aifs025_single",
-        "icon_seamless",
-        "ecmwf_ifs025",
-    }
-    by_model_max: dict[str, list[float]] = {}
-    by_model_min: dict[str, list[float]] = {}
-    by_model_precip: dict[str, list[float]] = {}
-    highres_max: dict[str, float] = {}
-    highres_min: dict[str, float] = {}
-    highres_precip: dict[str, float] = {}
-    precips: list[float] = []
-    for r in rows:
-        mid = str(r[0])
-        if mid in HIGHRES_IDS:
-            if r[1] is not None:
-                highres_max[mid] = float(r[1])
-            if r[2] is not None:
-                highres_min[mid] = float(r[2])
-            if r[3] is not None:
-                highres_precip[mid] = float(r[3])
-            continue
-        if r[1] is not None:
-            by_model_max.setdefault(mid, []).append(float(r[1]))
-        if r[2] is not None:
-            by_model_min.setdefault(mid, []).append(float(r[2]))
-        if r[3] is not None:
-            val_p = float(r[3])
-            precips.append(val_p)
-            by_model_precip.setdefault(mid, []).append(val_p)
-
-    # Strictly zero-lookahead: never fall back to `historical_model_daily` (`previous_day1`)
-    # inside forecast loading because Open-Meteo's rolling 24h `previous_day1` series can reflect
-    # later D-1 model cycles than `as_of_utc`. Only true timestamped `open_meteo_runs` gated by
-    # `COALESCE(r.availability_time_utc, r.fetched_at, m.init_time_utc) <= as_of_utc` are used.
-
-    # Skill-weighted model alignment:
-    # Empirical 5-day audit vs official Kalshi settlements (N=120 highs, N=119 lows):
-    # - ecmwf_aifs025_ensemble: debiased RMSE 2.06°F (best!)
-    # - ecmwf_ifs025_ensemble:  debiased RMSE 2.26°F
-    # - ncep_gefs025:           debiased RMSE 2.49°F (highs only; -4.5°F bias on lows)
-    # - cmc_gem_geps:           debiased RMSE 2.95°F highs / 6.80°F lows (dropped when better models exist)
-    HIGH_MODEL_WEIGHTS = {
-        "ecmwf_aifs025_ensemble": 0.45,
-        "ecmwf_ifs025_ensemble": 0.35,
-        "ncep_gefs025": 0.20,
-    }
-    LOW_MODEL_WEIGHTS = {
-        "ecmwf_aifs025_ensemble": 0.65,
-        "ecmwf_ifs025_ensemble": 0.35,
-    }
-
-    def _align_model_members(
-        by_model: dict[str, list[float]],
-        *,
-        weights_map: dict[str, float],
-    ) -> list[float]:
-        preferred = {k: v for k, v in by_model.items() if k in weights_map and v}
-        if sum(len(v) for v in preferred.values()) >= 10:
-            valid = preferred
-        else:
-            valid = {k: v for k, v in by_model.items() if v}
-        if not valid:
-            return []
-        model_means = {k: statistics.fmean(v) for k, v in valid.items()}
-        total_w = sum(weights_map.get(k, 0.15) for k in valid)
-        grand_mean = (
-            sum(model_means[k] * weights_map.get(k, 0.15) for k in valid) / total_w
-            if total_w > 0
-            else statistics.fmean(model_means.values())
-        )
-        # Keep 100% of within-model spread + 35% of inter-model mean disagreement
-        # (preserves genuine synoptic uncertainty without 9°F coastal grid-bias ghost tails)
-        aligned: list[float] = []
-        for k, vals in valid.items():
-            mm = model_means[k]
-            model_shift = (mm - grand_mean) * 0.35
-            for v in vals:
-                aligned.append(grand_mean + model_shift + (v - mm))
-        return aligned
-
-    max_temps = _align_model_members(by_model_max, weights_map=HIGH_MODEL_WEIGHTS)
-    min_temps = _align_model_members(by_model_min, weights_map=LOW_MODEL_WEIGHTS)
-    return {
-        "max_temp_f": max_temps,
-        "min_temp_f": min_temps,
-        "precip_in": precips,
-        "precip_by_model": by_model_precip,
-        "highres_max_f": highres_max,
-        "highres_min_f": highres_min,
-        "highres_precip_in": highres_precip,
-    }
+    """Use the same publication, receipt and decision clocks as the indexed replay."""
+    return _forecast_reader(conn, station_icao).load_ensemble_members(
+        station_icao=station_icao,
+        target_date_lst=target_date_lst,
+        as_of_dt=decision_time(as_of_utc),
+    )
 
 
 def load_latest_nws_point_forecast(
@@ -879,96 +778,14 @@ def load_latest_nws_point_forecast(
     as_of_utc: str,
     tz_name: str = "America/New_York",
 ) -> tuple[float | None, float | None]:
-    """Return `(nws_temp_f, nws_max_pop_pct)` strictly aligned to `target_date_lst`.
-
-    Uses NWS daily forecast for high/low temperature, and prefers NWS *hourly* forecast
-    strictly inside `[lst_day_start_utc, lst_day_end_utc)` for precipitation probability
-    so an evening period ("Wednesday Night" 18:00-06:00) never leaks next-day rain into today.
-    """
-    nws_temp: float | None = None
-    nws_pop: float | None = None
-
-    row_daily = conn.execute(
-        """
-        SELECT MAX(issued_at) FROM nws_forecasts
-        WHERE station_icao = ? AND forecast_type = 'daily' AND issued_at <= ?
-        """,
-        (station_icao, as_of_utc),
-    ).fetchone()
-    if row_daily and row_daily[0]:
-        latest_daily = row_daily[0]
-        rows = conn.execute(
-            """
-            SELECT valid_start, is_daytime, temp_f, precip_prob_pct
-            FROM nws_forecasts
-            WHERE station_icao = ?
-              AND forecast_type = 'daily'
-              AND issued_at = ?
-              AND substr(valid_start, 1, 10) = ?
-            """,
-            (station_icao, latest_daily, target_date_lst),
-        ).fetchall()
-        # Only use NWS daily period for daytime highs (`is_daytime = 1`).
-        # For calendar-day lows (`metric == "low"`), `is_daytime = 0` on target_date is
-        # "Tonight" (18:00 target_date -> 06:00 next morning), which misses morning lows;
-        # we extract calendar-day lows strictly from LST-bounded hourly forecasts below.
-        if metric == "high":
-            day_temps = [float(r[2]) for r in rows if r[2] is not None and int(r[1]) == 1]
-            if day_temps:
-                nws_temp = day_temps[0]
-        # Daytime-only daily fallback PoP (avoid leaking 18:00-06:00 next-morning front)
-        day_pops = [float(r[3]) for r in rows if r[3] is not None and int(r[1]) == 1]
-        if day_pops:
-            nws_pop = max(day_pops)
-
-    # Prefer strictly LST-bounded hourly NWS PoP & calendar-day low (plus high fallback/floor)
-    row_hourly = conn.execute(
-        """
-        SELECT MAX(issued_at) FROM nws_forecasts
-        WHERE station_icao = ? AND forecast_type = 'hourly' AND issued_at <= ?
-        """,
-        (station_icao, as_of_utc),
-    ).fetchone()
-    if row_hourly and row_hourly[0]:
-        latest_hourly = row_hourly[0]
-        d = date.fromisoformat(target_date_lst)
-        start_dt, end_dt = lst_day_utc_bounds(d, tz_name)
-        h_rows = conn.execute(
-            """
-            SELECT valid_start, temp_f, precip_prob_pct
-            FROM nws_forecasts
-            WHERE station_icao = ?
-              AND forecast_type = 'hourly'
-              AND issued_at = ?
-            """,
-            (station_icao, latest_hourly),
-        ).fetchall()
-        in_day_pops: list[float] = []
-        in_day_temps: list[float] = []
-        for vs, tf, pp in h_rows:
-            if not vs:
-                continue
-            try:
-                dt = datetime.fromisoformat(str(vs).replace("Z", "+00:00")).astimezone(timezone.utc)
-            except ValueError:
-                continue
-            if start_dt <= dt < end_dt:
-                if pp is not None:
-                    in_day_pops.append(float(pp))
-                if tf is not None:
-                    in_day_temps.append(float(tf))
-        if in_day_pops:
-            nws_pop = max(in_day_pops)
-        if len(in_day_temps) >= 16:
-            if metric == "low":
-                nws_temp = min(in_day_temps)
-            elif nws_temp is None:
-                nws_temp = max(in_day_temps)
-            else:
-                # If a warm front peaks at midnight LST, hourly max can exceed daytime high
-                nws_temp = max(nws_temp, max(in_day_temps))
-
-    return nws_temp, nws_pop
+    """Use the same publication, receipt and decision clocks as the indexed replay."""
+    return _forecast_reader(conn, station_icao).load_nws_point_forecast(
+        station_icao=station_icao,
+        target_date_lst=target_date_lst,
+        metric=metric,
+        as_of_dt=decision_time(as_of_utc),
+        tz_name=tz_name,
+    )
 
 
 def load_intraday_observed_extremes_detailed(
@@ -979,174 +796,11 @@ def load_intraday_observed_extremes_detailed(
     tz_name: str,
     as_of_utc: str,
 ) -> tuple[float | None, float | None, bool, bool]:
-    """Return `(obs_max_f, obs_min_f, observed_rain, obs_is_exact_asos)` inside `target_date_lst` up to `as_of_utc`.
-
-    Parses exact 0.1°C ASOS METAR remarks (`RMK Tsnnnsnnn`, plus `1snnn`/`2snnn` 6-hour extremes
-    strictly when the full 6-hour window falls inside the current LST day) so sub-hourly peaks and
-    0.1°C sensor readings are captured cleanly without leaking yesterday's extreme!
-    """
-    d = date.fromisoformat(target_date_lst)
-    start_dt, end_dt = lst_day_utc_bounds(d, tz_name)
-    as_of_dt = datetime.fromisoformat(as_of_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
-    start_iso = start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    # Enforce true ~2-minute ASOS METAR dissemination lag (zero lookahead)
-    obs_avail_dt = min(end_dt, as_of_dt - timedelta(minutes=2))
-    end_iso = obs_avail_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    if end_iso <= start_iso:
-        return None, None, False, False
-
-    # Load latest official NWS ASOS Daily Summary Message (DSM) for (station, target_date_lst)
-    # whose LST issuance cutoff lies strictly <= as_of_utc (zero lookahead).
-    # Official DSM reports the exact 1-minute ASOS integer-°F max/min used for CLI settlement, so it
-    # is authoritative over coarse whole-°C 5-minute rows at or before dsm_cutoff_dt!
-    dsm_cutoff_dt: datetime | None = None
-    dsm_max_cutoff_dt: datetime | None = None
-    dsm_min_cutoff_dt: datetime | None = None
-    dsm_max_f: float | None = None
-    dsm_min_f: float | None = None
-    try:
-        dsm_rows = conn.execute(
-            """
-            SELECT as_of_lst_hhmm, max_temp_f, min_temp_f, fetched_at
-            FROM nws_dsm_reports
-            WHERE station_icao = ?
-              AND target_date_lst = ?
-            """,
-            (station_icao, target_date_lst),
-        ).fetchall()
-        for hhmm, d_max, d_min, d_fetched in dsm_rows:
-            hhmm_s = str(hhmm or "")
-            if hhmm_s == "2400":
-                c_dt = end_dt
-            elif len(hhmm_s) == 4 and hhmm_s.isdigit():
-                c_dt = start_dt + timedelta(hours=int(hhmm_s[:2]), minutes=int(hhmm_s[2:]))
-            else:
-                continue
-            if c_dt > as_of_dt:
-                continue
-            if d_fetched:
-                try:
-                    f_dt = datetime.fromisoformat(str(d_fetched).replace("Z", "+00:00")).astimezone(timezone.utc)
-                    if f_dt > as_of_dt + timedelta(minutes=1):
-                        continue
-                except ValueError:
-                    pass
-            if dsm_cutoff_dt is None or c_dt >= dsm_cutoff_dt:
-                dsm_cutoff_dt = c_dt
-            if d_max is not None and (dsm_max_cutoff_dt is None or c_dt >= dsm_max_cutoff_dt):
-                dsm_max_cutoff_dt = c_dt
-                dsm_max_f = float(d_max)
-            if d_min is not None and (dsm_min_cutoff_dt is None or c_dt >= dsm_min_cutoff_dt):
-                dsm_min_cutoff_dt = c_dt
-                dsm_min_f = float(d_min)
-    except sqlite3.OperationalError:
-        pass
-
-    rows = conn.execute(
-        """
-        SELECT obs_time_utc, temp_f, precip_last_hour_mm, raw_text
-        FROM nws_observations
-        WHERE station_icao = ?
-          AND obs_time_utc >= ?
-          AND obs_time_utc <= ?
-        """,
-        (station_icao, start_iso, end_iso),
-    ).fetchall()
-    if not rows and dsm_max_f is None and dsm_min_f is None:
-        return None, None, False, False
-
-    six_hr_safe_dt = start_dt + timedelta(hours=6)
-    exact_highs: list[float] = []
-    exact_lows: list[float] = []
-    coarse_highs: list[float] = []
-    coarse_lows: list[float] = []
-    rained = False
-
-    if dsm_max_f is not None:
-        exact_highs.append(dsm_max_f)
-    if dsm_min_f is not None:
-        exact_lows.append(dsm_min_f)
-
-    for obs_ts, tf, p1h, raw_txt in rows:
-        if p1h is not None and float(p1h) >= 0.254:
-            rained = True
-        raw_s = str(raw_txt or "")
-        t_exact, max6, min6 = parse_metar_exact_temps_f(raw_s)
-        has_1h_rain, has_6h_rain = parse_metar_precip_observed(raw_s)
-        if has_1h_rain:
-            rained = True
-        obs_dt: datetime | None = None
-        try:
-            obs_dt = datetime.fromisoformat(str(obs_ts).replace("Z", "+00:00")).astimezone(timezone.utc)
-        except ValueError:
-            obs_dt = None
-
-        if t_exact is not None and -55.0 <= t_exact <= 135.0:
-            exact_highs.append(t_exact)
-            exact_lows.append(t_exact)
-        elif tf is not None and -55.0 <= float(tf) <= 135.0:
-            # Skip pre-DSM coarse whole-°C rows: official 1-minute ASOS DSM already covers
-            # [00:00 LST, dsm_cutoff_dt] without whole-°C rounding ghosts (e.g. 51.08°F -> 51.8°F).
-            covered_by_dsm = (
-                dsm_cutoff_dt is not None
-                and obs_dt is not None
-                and obs_dt <= dsm_cutoff_dt
-            )
-            if not covered_by_dsm:
-                coarse_highs.append(float(tf))
-                coarse_lows.append(float(tf))
-
-        # Only include 6-hour ASOS extremes (1snnn / 2snnn) and 6-hour precip (6xxxx) when the
-        # entire 6-hour window lies strictly inside the current LST calendar day.
-        if (max6 is not None or min6 is not None or has_6h_rain) and obs_dt is not None:
-            if obs_dt >= six_hr_safe_dt:
-                if max6 is not None and -55.0 <= max6 <= 135.0:
-                    exact_highs.append(max6)
-                if min6 is not None and -55.0 <= min6 <= 135.0:
-                    exact_lows.append(min6)
-                if has_6h_rain:
-                    rained = True
-
-    # Reject isolated coarse ASOS sensor spikes (e.g. corrupted -77.8°F NWS API readings)
-    all_valid_ref = exact_highs if exact_highs else coarse_highs
-    if len(all_valid_ref) >= 3 and coarse_highs:
-        ref_med = statistics.median(all_valid_ref)
-        coarse_highs = [v for v in coarse_highs if abs(v - ref_med) <= 25.0]
-        coarse_lows = [v for v in coarse_lows if abs(v - ref_med) <= 25.0]
-
-    # Guard against whole-°C rounding ghosts in 5-minute NWS API rows (±0.5°C = ±0.9°F exact
-    # quantization bound). Whenever a coarse reading exceeds exact 0.1°C ASOS by > 0.9°F, it is
-    # physically impossible to be a rounding artifact — the station genuinely reached a hotter
-    # peak / colder trough during a non-exact interval (e.g. 5-min ASOS between hourly METARs).
-    max_is_exact = False
-    if exact_highs:
-        e_max = max(exact_highs)
-        c_max = max(coarse_highs) if coarse_highs else None
-        if c_max is not None and c_max > e_max + 0.9:
-            obs_max = c_max
-            max_is_exact = False
-        else:
-            obs_max = e_max
-            max_is_exact = not (c_max is not None and c_max > e_max + 0.4)
-    else:
-        obs_max = max(coarse_highs) if coarse_highs else None
-
-    min_is_exact = False
-    if exact_lows:
-        e_min = min(exact_lows)
-        c_min = min(coarse_lows) if coarse_lows else None
-        if c_min is not None and c_min < e_min - 0.9:
-            obs_min = c_min
-            min_is_exact = False
-        else:
-            obs_min = e_min
-            min_is_exact = not (c_min is not None and c_min < e_min - 0.4)
-    else:
-        obs_min = min(coarse_lows) if coarse_lows else None
-
-    has_exact_asos = bool(max_is_exact and min_is_exact) if (obs_max is not None and obs_min is not None) else bool(max_is_exact or min_is_exact)
-    return obs_max, obs_min, rained, has_exact_asos
+    """Return receipt-eligible high, low, rain and measurement precision."""
+    return ObservationIndex(conn).load_intraday_observed_extremes_detailed(
+        station_icao=station_icao, target_date_lst=target_date_lst, tz_name=tz_name,
+        as_of_dt=decision_time(as_of_utc),
+    )[:4]
 
 
 def load_intraday_dsm_confirmed_flags(
@@ -1159,67 +813,14 @@ def load_intraday_dsm_confirmed_flags(
     obs_max_f: float | None,
     obs_min_f: float | None,
 ) -> tuple[bool, bool]:
-    """Return `(max_confirmed_by_dsm, min_confirmed_by_dsm)` using zero-lookahead NWS DSM reports.
-
-    True iff an official 1-minute ASOS DSM report with `dsm_cutoff_utc <= as_of_utc` matches the
-    observed extreme (i.e. no subsequent post-DSM observation beat it), proving there is zero
-    unobserved sub-hourly gap around the peak/trough.
-    """
-    try:
-        d = date.fromisoformat(target_date_lst)
-        start_dt, end_dt = lst_day_utc_bounds(d, tz_name)
-        as_of_dt = datetime.fromisoformat(as_of_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
-        dsm_rows = conn.execute(
-            """
-            SELECT as_of_lst_hhmm, max_temp_f, min_temp_f, fetched_at
-            FROM nws_dsm_reports
-            WHERE station_icao = ?
-              AND target_date_lst = ?
-            """,
-            (station_icao, target_date_lst),
-        ).fetchall()
-    except (sqlite3.OperationalError, ValueError):
-        return False, False
-
-    best_max_cutoff: datetime | None = None
-    best_min_cutoff: datetime | None = None
-    best_max: float | None = None
-    best_min: float | None = None
-    for hhmm, d_max, d_min, d_fetched in dsm_rows:
-        hhmm_s = str(hhmm or "")
-        if hhmm_s == "2400":
-            c_dt = end_dt
-        elif len(hhmm_s) == 4 and hhmm_s.isdigit():
-            c_dt = start_dt + timedelta(hours=int(hhmm_s[:2]), minutes=int(hhmm_s[2:]))
-        else:
-            continue
-        if c_dt > as_of_dt:
-            continue
-        if d_fetched:
-            try:
-                f_dt = datetime.fromisoformat(str(d_fetched).replace("Z", "+00:00")).astimezone(timezone.utc)
-                if f_dt > as_of_dt + timedelta(minutes=1):
-                    continue
-            except ValueError:
-                pass
-        if d_max is not None and (best_max_cutoff is None or c_dt >= best_max_cutoff):
-            best_max_cutoff = c_dt
-            best_max = float(d_max)
-        if d_min is not None and (best_min_cutoff is None or c_dt >= best_min_cutoff):
-            best_min_cutoff = c_dt
-            best_min = float(d_min)
-
-    max_conf = (
-        best_max is not None
-        and obs_max_f is not None
-        and abs(float(obs_max_f) - best_max) <= 0.15
+    """Confirm only the still-current extremes using already received DSM reports."""
+    high, low, _, _, _, high_confirmed, low_confirmed = (
+        ObservationIndex(conn).load_intraday_observed_extremes_detailed(
+            station_icao=station_icao, target_date_lst=target_date_lst, tz_name=tz_name,
+            as_of_dt=decision_time(as_of_utc),
+        )
     )
-    min_conf = (
-        best_min is not None
-        and obs_min_f is not None
-        and abs(float(obs_min_f) - best_min) <= 0.15
-    )
-    return max_conf, min_conf
+    return (high_confirmed and high == obs_max_f, low_confirmed and low == obs_min_f)
 
 
 def load_intraday_observed_extremes(
@@ -1250,59 +851,14 @@ def load_remaining_day_nws_extreme(
     as_of_utc: str,
     tz_name: str = "America/New_York",
 ) -> tuple[float | None, float]:
-    """Return `(remaining_extreme_f, hours_to_day_end)` from latest NWS hourly forecast in `[as_of_utc, lst_day_end)`.
-
-    Strictly uses forecasts issued <= `as_of_utc` (zero lookahead). Returns `remaining_extreme_f=None`
-    when `as_of_utc` is before the LST day starts (full-day forecast regime) or no hourly data exists.
-    """
-    d = date.fromisoformat(target_date_lst)
-    start_dt, end_dt = lst_day_utc_bounds(d, tz_name)
-    as_of_dt = datetime.fromisoformat(as_of_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
-    hours_to_end = (end_dt - as_of_dt).total_seconds() / 3600.0
-
-    # Only use remaining-day physical envelope once we are INSIDE the LST day (and before it ends)
-    if as_of_dt <= start_dt or as_of_dt >= end_dt:
-        return None, hours_to_end
-
-    row_hourly = conn.execute(
-        """
-        SELECT MAX(issued_at) FROM nws_forecasts
-        WHERE station_icao = ? AND forecast_type = 'hourly' AND issued_at <= ?
-        """,
-        (station_icao, as_of_utc),
-    ).fetchone()
-    if not row_hourly or not row_hourly[0]:
-        return None, hours_to_end
-
-    h_rows = conn.execute(
-        """
-        SELECT valid_start, temp_f
-        FROM nws_forecasts
-        WHERE station_icao = ?
-          AND forecast_type = 'hourly'
-          AND issued_at = ?
-        """,
-        (station_icao, row_hourly[0]),
-    ).fetchall()
-
-    rem_temps: list[float] = []
-    # Include the current hour slot (as_of_dt - 1h) through end_dt
-    window_start = as_of_dt - timedelta(minutes=59)
-    for vs, tf in h_rows:
-        if not vs or tf is None:
-            continue
-        try:
-            dt = datetime.fromisoformat(str(vs).replace("Z", "+00:00")).astimezone(timezone.utc)
-        except ValueError:
-            continue
-        if window_start <= dt < end_dt:
-            rem_temps.append(float(tf))
-
-    if not rem_temps:
-        return None, hours_to_end
-
-    rem_ext = max(rem_temps) if metric == "high" else min(rem_temps)
-    return rem_ext, hours_to_end
+    """Use the same publication, receipt and decision clocks as the indexed replay."""
+    return _forecast_reader(conn, station_icao).load_remaining_day_nws_extreme(
+        station_icao=station_icao,
+        target_date_lst=target_date_lst,
+        metric=metric,
+        as_of_dt=decision_time(as_of_utc),
+        tz_name=tz_name,
+    )
 
 
 def load_remaining_day_nowcast_extreme(
@@ -1315,169 +871,15 @@ def load_remaining_day_nowcast_extreme(
     tz_name: str = "America/New_York",
     persistence_tau_hours: float = 4.5,
 ) -> tuple[float | None, float]:
-    """Real-world intraday nowcast of the remaining LST-day high or low in `[as_of_utc, end_dt)`.
-
-    Combines:
-    1. Latest hourly NOAA HRRR 3km (`gfs_hrrr`, weight 0.45) & NBM 2.5km (`ncep_nbm_conus`, 0.35),
-       each dynamically bias-corrected by the live `0.1°C` ASOS current-hour tracking error
-       `delta_now = clamp(T_asos(now) - T_model(now), -6°F, +6°F)` decaying exponentially as
-       `exp(-dt / persistence_tau_hours)`.
-    2. Latest NWS hourly grid (`load_remaining_day_nws_extreme`, weight 0.20).
-
-    Strictly uses observations & forecasts issued <= `as_of_utc` (zero lookahead).
-    """
-    import json as _json
-
-    d = date.fromisoformat(target_date_lst)
-    start_dt, end_dt = lst_day_utc_bounds(d, tz_name)
-    as_of_dt = datetime.fromisoformat(as_of_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
-    hours_to_end = (end_dt - as_of_dt).total_seconds() / 3600.0
-
-    if as_of_dt <= start_dt or as_of_dt >= end_dt:
-        return None, hours_to_end
-
-    # 1) Load latest live ASOS temperature within last 90 minutes (strict 2-min dissemination lag)
-    latest_obs_f: float | None = None
-    obs_window_start = (as_of_dt - timedelta(minutes=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    obs_window_end = (as_of_dt - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    obs_row = conn.execute(
-        """
-        SELECT temp_f, raw_text
-        FROM nws_observations
-        WHERE station_icao = ?
-          AND obs_time_utc >= ?
-          AND obs_time_utc <= ?
-        ORDER BY obs_time_utc DESC
-        LIMIT 1
-        """,
-        (station_icao, obs_window_start, obs_window_end),
-    ).fetchone()
-    if obs_row is not None:
-        raw_txt = str(obs_row[1] or "")
-        if "RMK" in raw_txt:
-            cur_exact, _, _ = parse_metar_exact_temps_f(raw_txt)
-            if cur_exact is not None and -55.0 <= cur_exact <= 135.0:
-                latest_obs_f = cur_exact
-        if latest_obs_f is None and obs_row[0] is not None and -55.0 <= float(obs_row[0]) <= 135.0:
-            latest_obs_f = float(obs_row[0])
-
-    # 2) Compute ASOS-anchored remaining-day extremes from hourly HRRR 3km & NBM 2.5km
-    sources: list[tuple[float, float]] = []
-    window_start = as_of_dt - timedelta(minutes=59)
-
-    for mid, weight in (("gfs_hrrr", 0.45), ("ncep_nbm_conus", 0.35)):
-        run_row = conn.execute(
-            """
-            SELECT hourly_json
-            FROM open_meteo_runs
-            WHERE station_icao = ?
-              AND model_id = ?
-              AND init_time_utc <= ?
-              AND COALESCE(availability_time_utc, fetched_at, init_time_utc) <= ?
-              AND length(COALESCE(hourly_json, '')) > 10
-            ORDER BY init_time_utc DESC
-            LIMIT 1
-            """,
-            (station_icao, mid, as_of_utc, as_of_utc),
-        ).fetchone()
-        if not run_row or not run_row[0]:
-            continue
-        try:
-            payload = _json.loads(str(run_row[0]))
-        except Exception:
-            continue
-        times = payload.get("time") or []
-        temps = payload.get("temperature_2m") or []
-        if not times or not temps:
-            continue
-
-        # Find current-hour model temperature (closest slot within +/- 75 min of as_of_dt)
-        delta_now = 0.0
-        if latest_obs_f is not None:
-            best_dt_sec = 4500.0
-            best_mod_t: float | None = None
-            for ts_str, tf in zip(times, temps):
-                if tf is None:
-                    continue
-                try:
-                    t_dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
-                    if t_dt.tzinfo is None:
-                        t_dt = t_dt.replace(tzinfo=timezone.utc)
-                    else:
-                        t_dt = t_dt.astimezone(timezone.utc)
-                except ValueError:
-                    continue
-                diff_s = abs((t_dt - as_of_dt).total_seconds())
-                if diff_s < best_dt_sec:
-                    best_dt_sec = diff_s
-                    best_mod_t = float(tf)
-            if best_mod_t is not None:
-                delta_now = max(-6.0, min(6.0, latest_obs_f - best_mod_t))
-
-        rem_vals: list[float] = []
-        for ts_str, tf in zip(times, temps):
-            if tf is None:
-                continue
-            try:
-                t_dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
-                if t_dt.tzinfo is None:
-                    t_dt = t_dt.replace(tzinfo=timezone.utc)
-                else:
-                    t_dt = t_dt.astimezone(timezone.utc)
-            except ValueError:
-                continue
-            if window_start <= t_dt < end_dt:
-                dt_h = max(0.0, (t_dt - as_of_dt).total_seconds() / 3600.0)
-                adj = delta_now * math.exp(-dt_h / max(persistence_tau_hours, 0.5))
-                rem_vals.append(float(tf) + adj)
-        if rem_vals:
-            ext = max(rem_vals) if metric == "high" else min(rem_vals)
-            sources.append((ext, weight))
-
-    # 3) Include hourly METAR-anchored NOAA LAMP (`LAV`) & 3-hourly `NBS` (with live ASOS anomaly shift)
-    mos = load_latest_mos_guidance(
-        conn,
+    """Use the same publication, receipt and decision clocks as the indexed replay."""
+    return _forecast_reader(conn, station_icao).load_remaining_day_nowcast_extreme(
         station_icao=station_icao,
         target_date_lst=target_date_lst,
         metric=metric,
-        as_of_utc=as_of_utc,
+        as_of_dt=decision_time(as_of_utc),
         tz_name=tz_name,
+        persistence_tau_hours=persistence_tau_hours,
     )
-    if mos.lav_rem_extreme_f is not None:
-        # LAMP is already METAR-anchored hourly; apply gentle residual shift if latest ASOS diverged
-        lav_adj = 0.0
-        if latest_obs_f is not None and mos.lav_cur_temp_f is not None:
-            lav_adj = max(-4.0, min(4.0, (latest_obs_f - mos.lav_cur_temp_f) * 0.45))
-        sources.append((mos.lav_rem_extreme_f + lav_adj, 0.35))
-    if mos.nbs_rem_extreme_f is not None:
-        nbs_adj = 0.0
-        if latest_obs_f is not None and mos.nbs_cur_temp_f is not None:
-            nbs_adj = max(-6.0, min(6.0, (latest_obs_f - mos.nbs_cur_temp_f) * 0.45))
-        # 3-hourly sampling slightly clips diurnal peak/trough by ~0.8°F / -0.4°F
-        samp_adj = 0.8 if metric == "high" else -0.4
-        sources.append((mos.nbs_rem_extreme_f + samp_adj + nbs_adj, 0.22))
-
-    # 4) Include NWS hourly remaining-day extreme (with live ASOS anomaly nudge if present)
-    nws_ext, _ = load_remaining_day_nws_extreme(
-        conn,
-        station_icao=station_icao,
-        target_date_lst=target_date_lst,
-        metric=metric,
-        as_of_utc=as_of_utc,
-        tz_name=tz_name,
-    )
-    if nws_ext is not None:
-        nws_adj = 0.0
-        if latest_obs_f is not None and mos.nbs_cur_temp_f is not None:
-            nws_adj = max(-6.0, min(6.0, (latest_obs_f - mos.nbs_cur_temp_f) * 0.35))
-        sources.append((nws_ext + nws_adj, 0.25))
-
-    if not sources:
-        return None, hours_to_end
-
-    w_sum = sum(w for _, w in sources)
-    blended = sum(v * w for v, w in sources) / w_sum
-    return round(blended, 2), hours_to_end
 
 
 def load_latest_mos_guidance(
@@ -1489,66 +891,13 @@ def load_latest_mos_guidance(
     as_of_utc: str,
     tz_name: str = "America/New_York",
 ) -> MosGuidance:
-    """Load latest zero-lookahead NOAA MOS (`NBS`, `GFS`, `LAV`) strictly with `available_at_utc <= as_of_utc`."""
-    try:
-        def _load_one(model_name: str) -> list[tuple[Any, ...]]:
-            rt_row = conn.execute(
-                """
-                SELECT MAX(runtime_utc)
-                FROM mos_forecasts
-                WHERE station_icao = ? AND model = ? AND available_at_utc <= ?
-                """,
-                (station_icao.upper(), model_name, as_of_utc),
-            ).fetchone()
-            if not rt_row or not rt_row[0]:
-                return []
-            return conn.execute(
-                """
-                SELECT ftime_utc, tmp_f, txn_f, xnd_f, p06_pct, p12_pct
-                FROM mos_forecasts
-                WHERE station_icao = ? AND model = ? AND runtime_utc = ?
-                ORDER BY ftime_utc ASC
-                """,
-                (station_icao.upper(), model_name, rt_row[0]),
-            ).fetchall()
-
-        nbs_rows = _load_one("NBS")
-        gfs_rows = _load_one("GFS")
-        lav_rows = _load_one("LAV")
-    except sqlite3.OperationalError:
-        return MosGuidance()
-
-    nbs_t, nbs_xnd, nbs_rem, nbs_cur, nbs_pop = extract_mos_daily_summary(
-        rows=nbs_rows,
+    """Use the same publication, receipt and decision clocks as the indexed replay."""
+    return _forecast_reader(conn, station_icao).load_mos_guidance(
+        station_icao=station_icao,
         target_date_lst=target_date_lst,
-        tz_name=tz_name,
         metric=metric,
-        as_of_utc=as_of_utc,
-    )
-    gfs_t, _, _, _, gfs_pop = extract_mos_daily_summary(
-        rows=gfs_rows,
-        target_date_lst=target_date_lst,
+        as_of_dt=decision_time(as_of_utc),
         tz_name=tz_name,
-        metric=metric,
-        as_of_utc=as_of_utc,
-    )
-    _, _, lav_rem, lav_cur, _ = extract_mos_daily_summary(
-        rows=lav_rows,
-        target_date_lst=target_date_lst,
-        tz_name=tz_name,
-        metric=metric,
-        as_of_utc=as_of_utc,
-    )
-    return MosGuidance(
-        nbs_temp_f=nbs_t,
-        nbs_xnd_f=nbs_xnd,
-        nbs_rem_extreme_f=nbs_rem,
-        nbs_cur_temp_f=nbs_cur,
-        nbs_daily_pop=nbs_pop,
-        gfs_temp_f=gfs_t,
-        gfs_daily_pop=gfs_pop,
-        lav_rem_extreme_f=lav_rem,
-        lav_cur_temp_f=lav_cur,
     )
 
 
@@ -1560,134 +909,12 @@ def load_remaining_day_rain_guidance(
     as_of_utc: str,
     tz_name: str = "America/New_York",
 ) -> RemainingRainGuidance:
-    """Load strictly zero-lookahead remaining-hours rain guidance for `KXRAIN` (D-1 and D0).
-
-    Fixes the intraday stale-morning-PoP blind spot by restricting NWS hourly PoP and NOAA
-    `NBS` / `GFS` MOS `p06`/`p12` survival probabilities strictly to `[max(lst_start, as_of - 30m), lst_end)`
-    while simultaneously checking live ASOS METAR 1h/6h rain remarks for instant rain lock-in.
-    """
-    d = date.fromisoformat(target_date_lst)
-    start_dt, end_dt = lst_day_utc_bounds(d, tz_name)
-    as_of_dt = datetime.fromisoformat(as_of_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
-    is_same_day = as_of_dt >= start_dt
-    hrs_rem = max(0.0, (end_dt - as_of_dt).total_seconds() / 3600.0)
-    eff_start = max(start_dt, as_of_dt - timedelta(minutes=30))
-
-    _, _, already_rained, _ = load_intraday_observed_extremes_detailed(
-        conn,
+    """Use the same publication, receipt and decision clocks as the indexed replay."""
+    return _forecast_reader(conn, station_icao).load_remaining_day_rain_guidance(
         station_icao=station_icao,
         target_date_lst=target_date_lst,
+        as_of_dt=decision_time(as_of_utc),
         tz_name=tz_name,
-        as_of_utc=as_of_utc,
-    )
-    if already_rained:
-        return RemainingRainGuidance(
-            nws_rem_pop_pct=99.5,
-            nbs_rem_pop=0.995,
-            gfs_rem_pop=0.995,
-            already_rained=True,
-            is_same_day=is_same_day,
-            hours_to_day_end=hrs_rem,
-        )
-
-    # 1) Remaining-hours NWS hourly PoP
-    nws_rem_pop_pct: float | None = None
-    row_hourly = conn.execute(
-        """
-        SELECT MAX(issued_at) FROM nws_forecasts
-        WHERE station_icao = ? AND forecast_type = 'hourly' AND issued_at <= ?
-        """,
-        (station_icao, as_of_utc),
-    ).fetchone()
-    if row_hourly and row_hourly[0]:
-        h_rows = conn.execute(
-            """
-            SELECT valid_start, precip_prob_pct
-            FROM nws_forecasts
-            WHERE station_icao = ?
-              AND forecast_type = 'hourly'
-              AND issued_at = ?
-            """,
-            (station_icao, row_hourly[0]),
-        ).fetchall()
-        rem_pops: list[float] = []
-        for vs, pp in h_rows:
-            if not vs or pp is None:
-                continue
-            try:
-                dt = datetime.fromisoformat(str(vs).replace("Z", "+00:00")).astimezone(timezone.utc)
-            except ValueError:
-                continue
-            if eff_start <= dt < end_dt:
-                rem_pops.append(float(pp))
-        if rem_pops:
-            nws_rem_pop_pct = min(max(max(rem_pops), 0.8), 98.5)
-
-    # 2) Remaining-hours NOAA MOS survival probability across overlapping 6h (fallback 12h) windows
-    def _mos_rem_pop(model_name: str) -> float | None:
-        try:
-            rt_row = conn.execute(
-                """
-                SELECT MAX(runtime_utc)
-                FROM mos_forecasts
-                WHERE station_icao = ? AND model = ? AND available_at_utc <= ?
-                """,
-                (station_icao.upper(), model_name, as_of_utc),
-            ).fetchone()
-            if not rt_row or not rt_row[0]:
-                return None
-            mrows = conn.execute(
-                """
-                SELECT ftime_utc, p06_pct, p12_pct
-                FROM mos_forecasts
-                WHERE station_icao = ? AND model = ? AND runtime_utc = ?
-                ORDER BY ftime_utc ASC
-                """,
-                (station_icao.upper(), model_name, rt_row[0]),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return None
-
-        p_dry = 1.0
-        found = False
-        for ft, p6, _ in mrows:
-            if not ft or p6 is None:
-                continue
-            try:
-                dt = datetime.fromisoformat(str(ft).replace("Z", "+00:00")).astimezone(timezone.utc)
-            except ValueError:
-                continue
-            ov_h = (min(dt, end_dt) - max(dt - timedelta(hours=6), eff_start)).total_seconds() / 3600.0
-            if ov_h >= 1.5:
-                frac = min(1.0, ov_h / 6.0)
-                p_seg = min(max(float(p6) / 100.0, 0.0), 0.99)
-                p_dry *= (1.0 - p_seg) ** frac
-                found = True
-        if found:
-            return min(max(1.0 - p_dry, 0.008), 0.985)
-
-        for ft, _, p12 in mrows:
-            if not ft or p12 is None:
-                continue
-            try:
-                dt = datetime.fromisoformat(str(ft).replace("Z", "+00:00")).astimezone(timezone.utc)
-            except ValueError:
-                continue
-            ov_h = (min(dt, end_dt) - max(dt - timedelta(hours=12), eff_start)).total_seconds() / 3600.0
-            if ov_h >= 3.0:
-                frac = min(1.0, ov_h / 12.0)
-                p_seg = min(max(float(p12) / 100.0, 0.0), 0.99)
-                p_dry *= (1.0 - p_seg) ** frac
-                found = True
-        return min(max(1.0 - p_dry, 0.008), 0.985) if found else None
-
-    return RemainingRainGuidance(
-        nws_rem_pop_pct=nws_rem_pop_pct,
-        nbs_rem_pop=_mos_rem_pop("NBS"),
-        gfs_rem_pop=_mos_rem_pop("GFS"),
-        already_rained=False,
-        is_same_day=is_same_day,
-        hours_to_day_end=hrs_rem,
     )
 
 
@@ -1714,51 +941,13 @@ def load_rolling_model_station_biases(
     lookback_days: int = 32,
     shrinkage_n: float = 5.0,
     max_abs_bias_f: float = 6.5,
+    as_of_utc: str | None = None,
 ) -> dict[tuple[str, str], dict[str, float]]:
-    """Compute strictly zero-lookahead 30-day rolling Empirical-Bayes bias per `(station, metric) -> {model_id: bias_f}`.
-
-    Uses official NWS CLI truth (`historical_cli_daily`) paired with prior-day forecasts
-    (`historical_model_daily`) strictly over `[before_date_lst - lookback_days, before_date_lst)`.
-    """
-    try:
-        end_d = date.fromisoformat(before_date_lst)
-        start_iso = (end_d - timedelta(days=lookback_days)).isoformat()
-        rows = conn.execute(
-            """
-            SELECT m.station_icao, m.model_id,
-                   c.high_temp_f - m.max_temp_f AS err_high,
-                   c.low_temp_f - m.min_temp_f AS err_low
-            FROM historical_model_daily m
-            JOIN historical_cli_daily c
-              ON c.station_icao = m.station_icao
-             AND c.target_date_lst = m.target_date_lst
-            WHERE m.target_date_lst >= ?
-              AND m.target_date_lst < ?
-            """,
-            (start_iso, before_date_lst),
-        ).fetchall()
-    except (sqlite3.OperationalError, ValueError):
-        return {}
-
-    buckets: dict[tuple[str, str, str], list[float]] = {}
-    for icao, mid, err_hi, err_lo in rows:
-        ic = str(icao).upper()
-        md = str(mid)
-        if err_hi is not None and abs(float(err_hi)) <= 15.0:
-            buckets.setdefault((ic, "high", md), []).append(float(err_hi))
-        if err_lo is not None and abs(float(err_lo)) <= 15.0:
-            buckets.setdefault((ic, "low", md), []).append(float(err_lo))
-
-    out: dict[tuple[str, str], dict[str, float]] = {}
-    for (ic, metric, md), errs in buckets.items():
-        n = len(errs)
-        if n < 3:
-            continue
-        raw_mean = statistics.fmean(errs)
-        shrunk = raw_mean * (n / (n + shrinkage_n))
-        clamped = round(max(-max_abs_bias_f, min(max_abs_bias_f, shrunk)), 3)
-        out.setdefault((ic, metric), {})[md] = clamped
-    return out
+    """Require both the training-date cutoff and receipts by as_of_utc (UTC midnight for a date alone)."""
+    return _forecast_reader(conn).load_rolling_model_station_biases(
+        _training_clock(before_date_lst, as_of_utc), target_date_lst=before_date_lst,
+        lookback_days=lookback_days, shrinkage_n=shrinkage_n, max_abs_bias_f=max_abs_bias_f,
+    )
 
 
 def is_temp_physically_locked(
@@ -1942,177 +1131,12 @@ def load_empirical_calibrations(
     *,
     prior: CalibrationParams | None = None,
     before_date_lst: str | None = None,
+    as_of_utc: str | None = None,
 ) -> dict[str, CalibrationParams]:
-    """Fit empirical `high` and `low` CalibrationParams from Kalshi settled `expiration_value` vs prior ensembles.
-
-    Strictly uses official Kalshi settlements (never preliminary morning CLI reports) and ensemble
-    runs initialized at or before `12:00 UTC` on `target_date`. When `before_date_lst` is provided,
-    strictly restricts training settlements to `s.target_date < before_date_lst` (zero lookahead).
-    """
-    base = prior or CalibrationParams()
-    if before_date_lst:
-        rows = conn.execute(
-            """
-            SELECT DISTINCT s.series_ticker, s.station_icao, s.target_date, s.expiration_value,
-                            COALESCE(sm.timezone, 'America/New_York') AS tz_name
-            FROM settlements s
-            LEFT JOIN station_mappings sm ON sm.series_ticker = s.series_ticker
-            WHERE s.target_date IS NOT NULL
-              AND s.target_date < ?
-              AND s.station_icao IS NOT NULL
-              AND s.expiration_value IS NOT NULL
-              AND (s.series_ticker LIKE 'KXHIGH%' OR s.series_ticker LIKE 'KXLOWT%')
-            """,
-            (before_date_lst,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT DISTINCT s.series_ticker, s.station_icao, s.target_date, s.expiration_value,
-                            COALESCE(sm.timezone, 'America/New_York') AS tz_name
-            FROM settlements s
-            LEFT JOIN station_mappings sm ON sm.series_ticker = s.series_ticker
-            WHERE s.target_date IS NOT NULL
-              AND s.station_icao IS NOT NULL
-              AND s.expiration_value IS NOT NULL
-              AND (s.series_ticker LIKE 'KXHIGH%' OR s.series_ticker LIKE 'KXLOWT%')
-            """
-        ).fetchall()
-
-    high_ens_means, high_blended_errs, high_stds, high_actuals = [], [], [], []
-    low_ens_means, low_blended_errs, low_stds, low_actuals = [], [], [], []
-
-    for series_tk, icao, rdate, exp_val, tz_name in rows:
-        try:
-            actual = float(exp_val)
-        except (TypeError, ValueError):
-            continue
-        cutoff = f"{rdate}T12:00:00Z"
-        ens = load_latest_ensemble_members(
-            conn,
-            station_icao=str(icao),
-            target_date_lst=str(rdate),
-            as_of_utc=cutoff,
-        )
-        is_high = str(series_tk).startswith("KXHIGH")
-        metric = "high" if is_high else "low"
-        members = ens["max_temp_f"] if is_high else ens["min_temp_f"]
-        if len(members) < 5:
-            continue
-        ens_mean = statistics.fmean(members)
-        ens_std = statistics.pstdev(members)
-        nws_pt, _ = load_latest_nws_point_forecast(
-            conn,
-            station_icao=str(icao),
-            target_date_lst=str(rdate),
-            metric=metric,
-            as_of_utc=cutoff,
-            tz_name=str(tz_name or "America/New_York"),
-        )
-        if is_high:
-            high_ens_means.append(ens_mean)
-            high_stds.append(ens_std)
-            high_actuals.append(actual)
-            ens_adj = ens_mean + base.uncalibrated_high_bias_f
-            if nws_pt is not None:
-                pred = (1.0 - base.nws_blend_weight) * ens_adj + base.nws_blend_weight * (
-                    nws_pt + base.nws_high_bias_f
-                )
-            else:
-                pred = ens_adj
-            high_blended_errs.append(actual - pred)
-        else:
-            low_ens_means.append(ens_mean)
-            low_stds.append(ens_std)
-            low_actuals.append(actual)
-            ens_adj = ens_mean + base.uncalibrated_low_bias_f
-            if nws_pt is not None:
-                pred = (1.0 - base.nws_blend_weight) * ens_adj + base.nws_blend_weight * (
-                    nws_pt + base.nws_low_bias_f
-                )
-            else:
-                pred = ens_adj
-            low_blended_errs.append(actual - pred)
-
-    def _fit_blended(
-        ens_means: list[float],
-        blended_errs: list[float],
-        stds: list[float],
-        actuals: list[float],
-        prior_cal: CalibrationParams,
-    ) -> CalibrationParams:
-        if not actuals:
-            return prior_cal
-        # Fit ensemble bias on raw ensemble errors, but fit spread_scale on the
-        # ACTUAL blended forecast residuals so spread isn't over-inflated by raw 0.25° grid error!
-        raw_fit = fit_calibration_from_errors(
-            forecast_means_f=ens_means,
-            forecast_stds_f=stds,
-            actuals_f=actuals,
-            prior=prior_cal,
-        )
-        n = len(blended_errs)
-        if n <= 1:
-            return raw_fit
-        mean_be = statistics.fmean(blended_errs)
-        blended_rmse = math.sqrt(sum((e - mean_be) ** 2 for e in blended_errs) / max(n - 1, 1))
-        avg_std = max(statistics.fmean(stds), 0.5)
-        emp_scale = min(max(blended_rmse / avg_std, 0.70), 2.0)
-        w = n / (n + 15.0)
-        spread_scale = (1.0 - w) * prior_cal.spread_scale + w * emp_scale
-        return CalibrationParams(
-            bias_f=raw_fit.bias_f,
-            uncalibrated_high_bias_f=raw_fit.uncalibrated_high_bias_f,
-            uncalibrated_low_bias_f=raw_fit.uncalibrated_low_bias_f,
-            nws_high_bias_f=raw_fit.nws_high_bias_f,
-            nws_low_bias_f=raw_fit.nws_low_bias_f,
-            spread_scale=round(spread_scale, 3),
-            sigma_floor_f=raw_fit.sigma_floor_f,
-            kde_bandwidth_ratio=raw_fit.kde_bandwidth_ratio,
-            nws_blend_weight=raw_fit.nws_blend_weight,
-            rain_threshold_in=raw_fit.rain_threshold_in,
-            rain_prior_alpha=raw_fit.rain_prior_alpha,
-            rain_prior_beta=raw_fit.rain_prior_beta,
-            rain_nws_pop_weight=raw_fit.rain_nws_pop_weight,
-            sample_count=n,
-        )
-
-    high_prior = CalibrationParams(
-        bias_f=base.uncalibrated_high_bias_f,
-        uncalibrated_high_bias_f=base.uncalibrated_high_bias_f,
-        uncalibrated_low_bias_f=base.uncalibrated_low_bias_f,
-        nws_high_bias_f=base.nws_high_bias_f,
-        nws_low_bias_f=base.nws_low_bias_f,
-        spread_scale=base.spread_scale,
-        sigma_floor_f=base.sigma_floor_f,
-        kde_bandwidth_ratio=base.kde_bandwidth_ratio,
-        nws_blend_weight=base.nws_blend_weight,
-        rain_threshold_in=base.rain_threshold_in,
-        rain_prior_alpha=base.rain_prior_alpha,
-        rain_prior_beta=base.rain_prior_beta,
-        rain_nws_pop_weight=base.rain_nws_pop_weight,
-        sample_count=0,
+    """Require both the training-date cutoff and receipts by as_of_utc (UTC midnight for a date alone)."""
+    return _forecast_reader(conn).load_empirical_calibrations(
+        _training_clock(before_date_lst, as_of_utc), prior=prior, target_date_lst=before_date_lst,
     )
-    low_prior = CalibrationParams(
-        bias_f=base.uncalibrated_low_bias_f,
-        uncalibrated_high_bias_f=base.uncalibrated_high_bias_f,
-        uncalibrated_low_bias_f=base.uncalibrated_low_bias_f,
-        nws_high_bias_f=base.nws_high_bias_f,
-        nws_low_bias_f=base.nws_low_bias_f,
-        spread_scale=base.spread_scale,
-        sigma_floor_f=base.sigma_floor_f,
-        kde_bandwidth_ratio=base.kde_bandwidth_ratio,
-        nws_blend_weight=base.nws_blend_weight,
-        rain_threshold_in=base.rain_threshold_in,
-        rain_prior_alpha=base.rain_prior_alpha,
-        rain_prior_beta=base.rain_prior_beta,
-        rain_nws_pop_weight=base.rain_nws_pop_weight,
-        sample_count=0,
-    )
-    return {
-        "high": _fit_blended(high_ens_means, high_blended_errs, high_stds, high_actuals, high_prior),
-        "low": _fit_blended(low_ens_means, low_blended_errs, low_stds, low_actuals, low_prior),
-    }
 
 
 def load_station_bias_adjustments(
@@ -2122,79 +1146,10 @@ def load_station_bias_adjustments(
     before_date_lst: str | None = None,
     shrinkage_n: float = 6.0,
     max_abs_bias_f: float = 4.5,
+    as_of_utc: str | None = None,
 ) -> dict[tuple[str, str], float]:
-    """Compute zero-lookahead Empirical-Bayes per-station residual biases `{(station_icao, metric): delta_f}`.
-
-    Captures persistent airport microclimate biases (e.g., KAUS valley cold drainage on lows,
-    KPHX urban heat island on lows, KSFO marine-layer highs, KDEN dry adiabatic highs).
-    Strictly filters `target_date < before_date_lst` when provided (zero lookahead).
-    """
-    where_date = "AND s.target_date < ?" if before_date_lst else ""
-    params: tuple[Any, ...] = (before_date_lst,) if before_date_lst else ()
-    rows = conn.execute(
-        f"""
-        SELECT DISTINCT s.series_ticker, s.station_icao, s.target_date, s.expiration_value,
-                        COALESCE(sm.timezone, 'America/New_York') AS tz_name
-        FROM settlements s
-        LEFT JOIN station_mappings sm ON sm.series_ticker = s.series_ticker
-        WHERE s.target_date IS NOT NULL
-          AND s.station_icao IS NOT NULL
-          AND s.expiration_value IS NOT NULL
-          AND (s.series_ticker LIKE 'KXHIGH%' OR s.series_ticker LIKE 'KXLOWT%')
-          {where_date}
-        """,
-        params,
-    ).fetchall()
-
-    residuals: dict[tuple[str, str], list[float]] = {}
-    for series_tk, icao, rdate, exp_val, tz_name in rows:
-        try:
-            actual = float(exp_val)
-        except (TypeError, ValueError):
-            continue
-        is_high = str(series_tk).startswith("KXHIGH")
-        metric = "high" if is_high else "low"
-        cal = calibrations.get(metric) or CalibrationParams()
-        cutoff = f"{rdate}T12:00:00Z" if is_high else f"{rdate}T05:00:00Z"
-        ens = load_latest_ensemble_members(
-            conn,
-            station_icao=str(icao),
-            target_date_lst=str(rdate),
-            as_of_utc=cutoff,
-        )
-        members = ens["max_temp_f"] if is_high else ens["min_temp_f"]
-        if len(members) < 5:
-            continue
-        nws_pt, _ = load_latest_nws_point_forecast(
-            conn,
-            station_icao=str(icao),
-            target_date_lst=str(rdate),
-            metric=metric,
-            as_of_utc=cutoff,
-            tz_name=str(tz_name or "America/New_York"),
-        )
-        hr_pts = ens.get("highres_max_f" if is_high else "highres_min_f") or {}
-        dist = build_temp_distribution(
-            station_icao=str(icao),
-            target_date_lst=str(rdate),
-            metric=metric,
-            raw_members_f=members,
-            calibration=cal,
-            nws_point_f=nws_pt,
-            highres_points_f=hr_pts,
-        )
-        err = actual - dist.corrected_mean_f
-        # Guard against corrupted partial-day collector bootstrap rows (>12°F outlier)
-        if abs(err) > 12.0:
-            continue
-        residuals.setdefault((str(icao), metric), []).append(err)
-
-    out: dict[tuple[str, str], float] = {}
-    for key, errs in residuals.items():
-        n = len(errs)
-        if n < 2:
-            continue
-        raw_mean = statistics.fmean(errs)
-        shrunk = raw_mean * (n / (n + shrinkage_n))
-        out[key] = round(max(-max_abs_bias_f, min(max_abs_bias_f, shrunk)), 3)
-    return out
+    """Require both the training-date cutoff and receipts by as_of_utc (UTC midnight for a date alone)."""
+    return _forecast_reader(conn).load_station_bias_adjustments(
+        calibrations, _training_clock(before_date_lst, as_of_utc), target_date_lst=before_date_lst,
+        shrinkage_n=shrinkage_n, max_abs_bias_f=max_abs_bias_f,
+    )

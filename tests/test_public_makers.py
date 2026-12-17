@@ -91,7 +91,7 @@ def test_public_reads_fail_closed_on_stale_and_duplicate():
 
 def test_freshness_is_specific_to_station_and_target(tmp_path):
     now = datetime.now(timezone.utc)
-    ts = now.isoformat()
+    ts = (now-timedelta(minutes=3)).isoformat()
     old = (now-timedelta(hours=3)).isoformat()
     p = SimpleNamespace(station_icao="KBOS", target_date_lst="2026-12-17")
     caps = SimpleNamespace(max_obs_age_minutes=120, max_forecast_age_hours=24)

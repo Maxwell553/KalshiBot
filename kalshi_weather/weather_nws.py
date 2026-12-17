@@ -35,19 +35,24 @@ CLI_DATE_RE = re.compile(
     re.IGNORECASE,
 )
 CLI_MAX_RE = re.compile(
-    r"^\s*MAXIMUM\s+(-?\d+|M)\b",
-    re.MULTILINE,
+    r"^[ \t]*MAXIMUM[ \t]+(-?\d+)R?(?=\s|$)",
+    re.MULTILINE | re.IGNORECASE,
 )
 CLI_MIN_RE = re.compile(
-    r"^\s*MINIMUM\s+(-?\d+|M)\b",
-    re.MULTILINE,
+    r"^[ \t]*MINIMUM[ \t]+(-?\d+)R?(?=\s|$)",
+    re.MULTILINE | re.IGNORECASE,
+)
+CLI_TEMPERATURE_RE = re.compile(
+    r"^[ \t]*TEMPERATURE[ \t]*\(F\)(.*?)(?=\n[ \t]*(?:PRECIPITATION|SNOWFALL|"
+    r"DEGREE DAYS|WIND|NORMALS FOR TOMORROW|RELATIVE HUMIDITY)|\Z)",
+    re.MULTILINE | re.DOTALL | re.IGNORECASE,
 )
 CLI_PRECIP_SECTION_RE = re.compile(
     r"PRECIPITATION\s*\(IN\)(.*?)(?:\n\s*\n|\n[A-Z]{4,}|\Z)",
     re.DOTALL | re.IGNORECASE,
 )
 CLI_PRECIP_YESTERDAY_RE = re.compile(
-    r"^\s*(?:YESTERDAY|TODAY)\s+([0-9]+\.[0-9]+|T|M)\b",
+    r"^[ \t]*(YESTERDAY|TODAY)[ \t]+(?:(\d+\.\d+)R?|(T|MM?))(?=\s|$)",
     re.MULTILINE | re.IGNORECASE,
 )
 
@@ -93,7 +98,8 @@ def parse_cli_text(
 
     Handles:
     - Negative temperatures (e.g. `-5`)
-    - Missing values (`M` -> `None`)
+    - Record markers on the observed value (`86R` or `1.96R`)
+    - Missing values (`M` or `MM` -> `None`)
     - Trace precipitation (`T` -> `0.0` inches with `precip_is_trace=True`, matching Kalshi's
       explicit rule that trace precipitation counts as 0 inches)
     """
@@ -107,15 +113,12 @@ def parse_cli_text(
             except ValueError:
                 report_date = None
 
-    max_temp_f: int | None = None
-    m_max = CLI_MAX_RE.search(text)
-    if m_max and m_max.group(1) != "M":
-        max_temp_f = int(m_max.group(1))
-
-    min_temp_f: int | None = None
-    m_min = CLI_MIN_RE.search(text)
-    if m_min and m_min.group(1) != "M":
-        min_temp_f = int(m_min.group(1))
+    section = CLI_TEMPERATURE_RE.search(text)
+    temps = section.group(1) if section else ""
+    m_max = CLI_MAX_RE.search(temps)
+    m_min = CLI_MIN_RE.search(temps)
+    max_temp_f = int(m_max.group(1)) if m_max else None
+    min_temp_f = int(m_min.group(1)) if m_min else None
 
     precip_in: float | None = None
     precip_is_trace = False
@@ -123,12 +126,11 @@ def parse_cli_text(
     if m_sec:
         m_p = CLI_PRECIP_YESTERDAY_RE.search(m_sec.group(1))
         if m_p:
-            token = m_p.group(1).upper()
-            if token == "T":
+            if (m_p.group(3) or "").upper() == "T":
                 precip_in = 0.0
                 precip_is_trace = True
-            elif token != "M":
-                precip_in = float(token)
+            elif m_p.group(2):
+                precip_in = float(m_p.group(2))
 
     return ParsedCliReport(
         cli_code=cli_code,
@@ -656,6 +658,35 @@ _CLI_MIN_RE = re.compile(
     r"(?m)^\s*MINIMUM\s+(-?\d+)R?\b(?:\s+(\d{1,2}:?\d{2}\s*(?:AM|PM)))?",
     re.IGNORECASE,
 )
+
+
+def final_cli_values(
+    *, station: str, code: str, day: str, issued: str, raw: str,
+) -> tuple[int | None, int | None, float | None] | None:
+    """Reparse archived US daily reports for settlement comparison only.
+
+    A preliminary bulletin may be issued after midnight UTC. Require both
+    the observation-day label and the matching station and date inside it.
+    """
+    if (station != "K" + code or _CLI_PIL_RE.findall(raw) != [code]
+            or len(CLI_DATE_RE.findall(raw)) != 1
+            or re.search(r"VALID\s+(?:TODAY\s+)?AS\s+OF", raw, re.I)):
+        return None
+    section = CLI_TEMPERATURE_RE.search(raw)
+    if not section or not re.match(r"\s*YESTERDAY\b", section.group(1), re.I):
+        return None
+    report = parse_cli_text(cli_code=code, product_id="", issuance_time_utc=issued, text=raw)
+    try:
+        ts = datetime.fromisoformat(issued)
+    except (ValueError, TypeError):
+        return None
+    if (report.report_date is None or report.report_date.isoformat() != day or ts.tzinfo is None
+            or ts.astimezone(timezone.utc).date() <= report.report_date):
+        return None
+    rain = CLI_PRECIP_SECTION_RE.search(raw)
+    row = CLI_PRECIP_YESTERDAY_RE.search(rain.group(1)) if rain else None
+    amount = report.precip_in if row and row.group(1).upper() == "YESTERDAY" else None
+    return report.max_temp_f, report.min_temp_f, amount
 
 
 def _to_hhmm_24(hour_12: int, minute: int, ampm: str) -> str:

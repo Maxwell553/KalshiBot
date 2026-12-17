@@ -255,6 +255,13 @@ class BotSettings(BaseSettings):
     safety: SafetyLimits = Field(default_factory=SafetyLimits)
     strategy: StrategyConfig = Field(default_factory=StrategyConfig)
 
+    @field_validator("private_key_path", mode="before")
+    @classmethod
+    def _empty_path_to_none(cls, v: object) -> object:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
     @field_validator("trading_base_url", "market_data_base_url")
     @classmethod
     def _strip_trailing_slash(cls, v: str) -> str:
@@ -296,3 +303,19 @@ class BotSettings(BaseSettings):
                 "max_forecast_age_hours": self.safety.max_forecast_age_hours,
             },
         }
+
+
+def load_settings(env_file: Path | str | None = None) -> BotSettings:
+    """Load `BotSettings` from the default `.env` or an explicit `env_file` (e.g. `.env.live`).
+
+    Passing `env_file` propagates `_env_file` into the nested `SafetyLimits` and
+    `StrategyConfig` models as well so production settings never inherit demo `.env` values.
+    """
+    if env_file is None:
+        return BotSettings()
+    path = Path(env_file)
+    if not path.is_file():
+        raise FileNotFoundError(f"Config env file not found: {path}")
+    safety = SafetyLimits(_env_file=path)
+    strategy = StrategyConfig(_env_file=path)
+    return BotSettings(_env_file=path, safety=safety, strategy=strategy)
