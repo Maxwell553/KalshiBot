@@ -62,12 +62,13 @@ def windows(decisions, orders, since, until):
     return result, pending
 
 
-def account_history(client, key):
-    """Fetch every current page even with clients that default to a single page."""
+def account_history(client, key, *, historical=False):
+    """Fetch every page of one account history tier, including on older clients."""
     identity = {"orders": "order_id", "fills": "fill_id"}[key]
+    prefix = "/historical/" if historical else "/portfolio/"
     params, cursors, seen = {"limit": 200}, set(), {}
     for _ in range(100):
-        page = client._request_json("GET", "/portfolio/" + key, params=params)
+        page = client._request_json("GET", prefix + key, params=params)
         if not isinstance(page.get(key), list):
             raise ValueError("Missing account history")
         for row in page[key]:
