@@ -17,6 +17,7 @@ from typing import Any
 from kalshi_weather.backtest import log_loss
 from kalshi_weather.collector import parse_event_target_date
 from kalshi_weather.config import BotSettings
+from kalshi_weather import public_makers
 from kalshi_weather.fees import compute_fee, net_ev_per_contract
 from kalshi_weather.kalshi_demo import KalshiDemoClient
 from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
@@ -187,6 +188,8 @@ class DemoTrader:
         calibration: CalibrationParams | None = None,
     ) -> None:
         self.settings = settings
+        if settings.mirror_public_makers:
+            public_makers.require_demo_profile(settings)
         self.dry_run = dry_run
         self._explicit_calibration = calibration
         self.calibration = calibration or CalibrationParams()
@@ -596,11 +599,11 @@ class DemoTrader:
         canceled = 0
         still_resting: list[dict[str, Any]] = []
         cfg = self.settings.strategy
-        opening_stale_mins = (
-            max(float(cfg.stale_order_minutes), 60.0)
-            if not cfg.use_prod_reference_oracle
-            else float(cfg.stale_order_minutes)
-        )
+        opening_stale_mins = float(cfg.stale_order_minutes)
+        if self.settings.mirror_public_makers:
+            opening_stale_mins = min(opening_stale_mins, 15.0)
+        elif not cfg.use_prod_reference_oracle:
+            opening_stale_mins = max(opening_stale_mins, 60.0)
         budget_tight = hourly_orders_used >= max(
             self.settings.safety.max_orders_per_hour - 8, 1
         )
@@ -1525,6 +1528,11 @@ class DemoTrader:
                             logger.debug("Passive TP skipped on %s: %s", tk, exc)
 
         # --- Step C: Build Entry Proposals (Real-World Event-Normalized Shrunk Posterior vs Traded Book) ---
+        mirror = self.settings.mirror_public_makers
+        if mirror:
+            # Replace only the entry book. No comparisons against a reference midpoint
+            # or taker trades across venues. Exits still manage actual demo inventory.
+            market_eval_records = public_makers.entry_records(market_eval_records)
         rw_shrunk_by_ticker: dict[str, float] = {}
         event_mid_sum_by_evt: dict[str, float] = {}
         if not use_prod_oracle:
@@ -1627,7 +1635,8 @@ class DemoTrader:
                 max_open_exposure_dollars=effective_max_exposure,
                 max_contracts_per_order=self.settings.safety.max_contracts_per_order,
                 cfg=self.settings.strategy,
-                has_existing_position_or_order=(tk in resting_tickers),
+                has_existing_position_or_order=(tk in resting_tickers or
+                    (mirror and (tk in resting_by_ticker or pos_qty_by_ticker.get(tk, 0) != 0))),
                 current_market_exposure=exposure_by_ticker[tk],
                 now=now,
                 tz_name=rec["tz_name"],
@@ -1643,7 +1652,7 @@ class DemoTrader:
                 obs_is_dsm_confirmed=bool(rec.get("is_dsm_confirmed", False)),
                 max_clip_contracts=(
                     self.settings.strategy.max_clip_contracts_per_level
-                    if self.settings.strategy.enable_scaled_channels
+                    if self.settings.strategy.enable_scaled_channels or mirror
                     else None
                 ),
             )
@@ -1690,7 +1699,7 @@ class DemoTrader:
                     "limit_price": p.limit_price,
                     "contracts": p.contracts,
                     "max_loss_dollars": p.max_loss_dollars,
-                    "reason": p.reason,
+                    "reason": ("PUBLIC_MAKER " if mirror else "") + p.reason,
                     "order_id": None,
                     "dry_run": 1 if self.dry_run else 0,
                     "inputs_json": None,
@@ -2242,6 +2251,20 @@ class DemoTrader:
             order_id: str | None = None
             final_action = p.action
             final_reason = p.reason
+            expiry = None
+            if mirror:
+                if not public_makers.fresh_station(self.storage.conn, p, self.settings.safety):
+                    logger.warning("Skipping %s due to stale station data", p.market_ticker)
+                    continue
+                expiry = public_makers.confirm_ask(
+                    p, demo_market_by_ticker[p.market_ticker],
+                    self.settings.strategy.min_minutes_to_close,
+                    self.settings.strategy.stale_order_minutes,
+                )
+                if expiry is None:
+                    logger.info("Skipping %s after public maker recheck", p.market_ticker)
+                    continue
+                final_reason = f"PUBLIC_MAKER expires={expiry} {p.reason}"
 
             try:
                 self.safety_guard.check_order_allowed(safety_ctx)
@@ -2258,6 +2281,7 @@ class DemoTrader:
                         yes_price=eff_limit,
                         post_only=p.is_maker,
                         safety_ctx=safety_ctx,
+                        **({"expiration_time": expiry} if expiry is not None else {}),
                     )
                     order_id = str(resp.get("order_id") or "")
                     fill_cnt = parse_float(resp.get("fill_count_fp") or resp.get("fill_count")) or 0.0

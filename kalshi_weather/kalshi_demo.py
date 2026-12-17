@@ -309,6 +309,7 @@ class KalshiDemoClient:
         time_in_force: str | None = None,
         client_order_id: str | None = None,
         subaccount: int = 0,
+        expiration_time: int | None = None,
     ) -> dict[str, Any]:
         """Submit a V2 limit order to Kalshi DEMO after passing ALL hard safety gates."""
         self.safety_guard.check_order_allowed(safety_ctx)
@@ -334,6 +335,11 @@ class KalshiDemoClient:
         }
         if reduce_only:
             body["reduce_only"] = True
+        if expiration_time is not None:
+            if (tif != "good_till_canceled" or type(expiration_time) is not int
+                    or expiration_time <= time.time()):
+                raise ValueError("An expiring order requires GTC and a future Unix timestamp")
+            body["expiration_time"] = expiration_time
 
         resp = self._request_json("POST", "/portfolio/events/orders", json_body=body)
         self.safety_guard.record_order_timestamp()
