@@ -2,7 +2,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from kalshi_weather.maker_audit import compare, public_trades, stamp, windows
+from kalshi_weather.maker_audit import closed_pairs, compare, public_trades, stamp, volume, windows
 
 
 START = stamp("2026-12-17T02:00:00Z")
@@ -60,3 +60,27 @@ def test_public_pages_are_deduplicated_and_loops_fail():
     assert len(public_trades(Pages(False), "ticker", groups["ticker"])) == 1
     with pytest.raises(ValueError, match="pagination"):
         public_trades(Pages(True), "ticker", groups["ticker"])
+
+
+def test_pairs_use_actual_fees_and_opposite_public_taker():
+    entry = dict(ORDER, maker_fill_cost_dollars=".425", maker_fees_dollars=".01",
+                 taker_fill_cost_dollars="0", taker_fees_dollars="0")
+    close = dict(entry, order_id="two", book_side="bid", yes_price_dollars=".05",
+                 created_time="2026-12-17T02:05:00Z", last_update_time="2026-12-17T02:08:00Z",
+                 maker_fill_cost_dollars=".025", maker_fees_dollars=".005")
+    groups, _ = windows([DECISION], [entry, close], START, END)
+    def pairs(order, ids=("one", "two"), cutoff=END):
+        return list(closed_pairs(groups["ticker"], [order, entry], ids, cutoff))
+    pair, = pairs(close)
+    assert pair["demo_net"] == D(".035")
+    assert not pairs(close, ids=("one",))
+    assert not pairs(close, cutoff=stamp("2026-12-17T02:07:00Z"))
+    assert not pairs(dict(close, fill_count_fp=".1"))
+    assert not pairs(dict(close, created_time=entry["created_time"]))
+    with pytest.raises(ValueError, match="costs"):
+        pairs(dict(close, maker_fill_cost_dollars="0"))
+    trade = dict(is_block_trade=False, taker_outcome_side="no", created_time="2026-12-17T02:06:00Z",
+                 yes_price_dollars=".05", count_fp=".5")
+    assert volume(pair["exit"], [trade, dict(trade, taker_outcome_side="yes"),
+                                 dict(trade, yes_price_dollars=".04"),
+                                 dict(trade, yes_price_dollars=".06")], ask=False) == (1, D(".5"))

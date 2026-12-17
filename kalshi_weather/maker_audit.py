@@ -84,26 +84,64 @@ def public_trades(client, ticker, group):
         query["cursor"] = cursor
 
 
+def volume(w, trades, *, ask):
+    through = compatible = D(0)
+    for r in trades:
+        if r["is_block_trade"] is not False or r["taker_outcome_side"] != ("yes" if ask else "no"):
+            continue
+        ts = stamp(r["created_time"])
+        if (ts-w["start"]).total_seconds() <= 2 or ts >= w["end"]:
+            continue
+        px, qty = D(r["yes_price_dollars"]), D(r["count_fp"])
+        if not 0 <= px <= 1 or not qty.is_finite() or qty <= 0:
+            raise ValueError("Invalid public trade amounts")
+        improvement = (px-w["limit"]) if ask else (w["limit"]-px)
+        if improvement >= 0:
+            compatible += qty
+        if improvement > 0:
+            through += qty
+    return compatible, through
+
+
 def compare(ticker, group, trades):
     results = []
     for w in group:
-        through = compatible = D(0)
-        for r in trades:
-            if r["is_block_trade"] is not False or r["taker_outcome_side"] != "yes":
-                continue
-            ts = stamp(r["created_time"])
-            if (ts-w["start"]).total_seconds() <= 2 or ts >= w["end"]:
-                continue
-            px, qty = D(r["yes_price_dollars"]), D(r["count_fp"])
-            if not 0 <= px <= 1 or not qty.is_finite() or qty <= 0:
-                raise ValueError("Invalid public trade amounts")
-            if px >= w["limit"]:
-                compatible += qty
-            if px > w["limit"]:
-                through += qty
+        compatible, through = volume(w, trades, ask=True)
         results.append(dict(ticker=ticker, **w, at_or_above=min(w["offered"], compatible),
                             strictly_above=min(w["offered"], through)))
     return results
+
+
+def closed_pairs(group, orders, post_only_ids, until):
+    """Report only isolated, fully matched maker round trips, never an open mark."""
+    filled = sorted((o for o in orders if D(o["fill_count_fp"]) > 0),
+                    key=lambda o: stamp(o["created_time"]))
+    entries = {w["start"]: w for w in group if w["demo_filled"] > 0}
+    for opening, closing in zip(filled, filled[1:]):
+        w = entries.get(stamp(opening["created_time"]))
+        if not w or opening["book_side"] != "ask" or closing["book_side"] != "bid":
+            continue
+        qty = w["demo_filled"]
+        start, end = stamp(closing["created_time"]), stamp(closing["last_update_time"])
+        if (not w["end"] <= start < end <= until or D(closing["fill_count_fp"]) != qty
+                or D(opening["fill_count_fp"]) != qty or D(opening["yes_price_dollars"]) != w["limit"]
+                or closing["status"] not in {"executed", "canceled"}
+                or any(o["order_id"] not in post_only_ids or D(o["taker_fill_cost_dollars"]) != 0
+                       for o in (opening, closing))):
+            continue
+        if closing.get("expiration_time"):
+            end = min(end, stamp(closing["expiration_time"]))
+        if end <= start:
+            continue
+        costs = [D(o[key]) for o in (opening, closing)
+                 for key in ("maker_fill_cost_dollars", "maker_fees_dollars", "taker_fees_dollars")]
+        if any(not cost.is_finite() or cost < 0 for cost in costs):
+            raise ValueError("Invalid paired execution costs")
+        px = D(closing["yes_price_dollars"])
+        if not 0 < px < 1 or costs[0] != (1-w["limit"])*qty or costs[3] != px*qty:
+            raise ValueError("Maker costs do not match order prices")
+        yield dict(entry=w, exit=dict(start=start, end=end, limit=px), contracts=qty,
+                   demo_net=qty-sum(costs))
 
 
 def audit(settings, since, until):
@@ -117,21 +155,35 @@ def audit(settings, since, until):
             AND reason LIKE 'PUBLIC_MAKER expires=%' AND order_id IS NOT NULL
             AND unixepoch(decision_ts) BETWEEN ? AND ?
         """, (since.timestamp()-600, until.timestamp())))
+        post_only_ids = {r[0] for r in db.execute(
+            "SELECT order_id FROM demo_orders WHERE trading_env='demo' AND post_only=1")}
     with KalshiDemoClient(trading_base_url=settings.trading_base_url,
                           api_key_id=settings.api_key_id.get_secret_value(),
                           private_key_path=settings.private_key_path,
                           safety_guard=SafetyGuard(settings.trading_base_url, settings.safety)) as client:
-        groups, pending = windows(decisions, client.list_orders(status=None), since, until)
-    rows = []
+        orders = client.list_orders(status=None)
+        groups, pending = windows(decisions, orders, since, until)
+    rows, pairs = [], []
     with RateLimitedHttpClient(user_agent="weather-maker-audit/1", min_interval_seconds=1) as http:
         if groups and since <= stamp(http.get_json(
                 DEFAULT_PUBLIC_MARKET_DATA_BASE_URL+"/historical/cutoff")["trades_created_ts"]):
             raise ValueError("Window requires archived trades")
         for ticker, group in groups.items():
-            rows.extend(compare(ticker, group, public_trades(http, ticker, group)))
+            local = [o for o in orders if o["ticker"] == ticker]
+            completed = list(closed_pairs(group, local, post_only_ids, until))
+            all_windows = group + [p["exit"] for p in completed]
+            trades = public_trades(http, ticker, sorted(all_windows, key=lambda w: w["end"]))
+            rows.extend(compare(ticker, group, trades))
+            for pair in completed:
+                entry, strict_entry = volume(pair["entry"], trades, ask=True)
+                exit_qty, strict_exit = volume(pair["exit"], trades, ask=False)
+                pairs.append(dict(ticker=ticker, **pair,
+                                  compatible_both=min(entry, exit_qty, pair["contracts"]),
+                                  through_both=min(strict_entry, strict_exit, pair["contracts"])))
     totals = {key: sum((r[key] for r in rows), D(0)) for key in
               ("offered", "demo_filled", "at_or_above", "strictly_above")}
     return dict(since=since, until=until, completed=len(rows), pending=pending, totals=totals,
+                paired_demo_net=sum((p["demo_net"] for p in pairs), D(0)), maker_pairs=pairs,
                 measure="Public trade volume capped by order size. No public fills inferred.", rows=rows)
 
 
