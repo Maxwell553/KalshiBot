@@ -62,6 +62,29 @@ def windows(decisions, orders, since, until):
     return result, pending
 
 
+def account_history(client, key):
+    """Fetch every current page even with clients that default to a single page."""
+    identity = {"orders": "order_id", "fills": "fill_id"}[key]
+    params, cursors, seen = {"limit": 200}, set(), {}
+    for _ in range(100):
+        page = client._request_json("GET", "/portfolio/" + key, params=params)
+        if not isinstance(page.get(key), list):
+            raise ValueError("Missing account history")
+        for row in page[key]:
+            uid = row[identity]
+            if not uid or uid in seen:
+                raise ValueError("Duplicate or missing account receipt")
+            seen[uid] = row
+        cursor = page.get("cursor")
+        if cursor == "":
+            return list(seen.values())
+        if not isinstance(cursor, str) or cursor in cursors:
+            raise ValueError("Incomplete account pagination")
+        cursors.add(cursor)
+        params = dict(params, cursor=cursor)
+    raise ValueError("Account history exceeds page budget")
+
+
 def public_trades(client, ticker, group):
     """Read all pages for a recent window or fail without a partial score."""
     query = dict(ticker=ticker, min_ts=int(group[0]["start"].timestamp()) - 1,
@@ -112,7 +135,39 @@ def compare(ticker, group, trades):
     return results
 
 
-def closed_pairs(group, orders, post_only_ids, until):
+def fill_schedule(order, window, receipts):
+    """Check individual maker fills against the exchange's terminal order totals."""
+    schedule, ids, fees = [], set(), D(0)
+    for f in receipts:
+        if f["order_id"] != order["order_id"]:
+            continue
+        when, qty, fee = stamp(f["created_time"]), D(f["count_fp"]), D(f["fee_cost"])
+        if (not f["fill_id"] or f["fill_id"] in ids or f["is_taker"] is not False
+                or f["ticker"] != order["ticker"] or f["book_side"] != order["book_side"]
+                or D(f["yes_price_dollars"]) != window["limit"]
+                or not window["start"] <= when <= window["end"]
+                or not qty.is_finite() or qty <= 0 or not fee.is_finite() or fee < 0):
+            raise ValueError("Invalid maker fill receipt")
+        ids.add(f["fill_id"])
+        schedule.append((when, qty))
+        fees += fee
+    if (sum(q for _, q in schedule) != D(order["fill_count_fp"])
+            or fees != D(order["maker_fees_dollars"]) or D(order["taker_fees_dollars"]) != 0):
+        raise ValueError("Maker receipts disagree with order totals")
+    return sorted(schedule)
+
+
+def volume_by_fill(window, trades, schedule, *, ask):
+    """Each partial fill can use only public prints preceding it, once per measure."""
+    matched = strict = D(0)
+    for when, qty in schedule:
+        available, through = volume(dict(window, end=when), trades, ask=ask)
+        matched = min(available, matched + qty)
+        strict = min(through, strict + qty)
+    return matched, strict
+
+
+def closed_pairs(group, orders, post_only_ids, until, receipts):
     """Report only isolated, fully matched maker round trips, never an open mark."""
     filled = sorted((o for o in orders if D(o["fill_count_fp"]) > 0),
                     key=lambda o: stamp(o["created_time"]))
@@ -140,8 +195,24 @@ def closed_pairs(group, orders, post_only_ids, until):
         px = D(closing["yes_price_dollars"])
         if not 0 < px < 1 or costs[0] != (1-w["limit"])*qty or costs[3] != px*qty:
             raise ValueError("Maker costs do not match order prices")
-        yield dict(entry=w, exit=dict(start=start, end=end, limit=px), contracts=qty,
-                   demo_net=qty-sum(costs))
+        exit_window = dict(start=start, end=end, limit=px)
+        entry_fills = fill_schedule(opening, w, receipts)
+        exit_fills = fill_schedule(closing, exit_window, receipts)
+        inventory = D(0)
+        for f in receipts:
+            if f["order_id"] in (opening["order_id"], closing["order_id"]):
+                continue
+            when = stamp(f["created_time"])
+            if when < w["start"]:
+                if f["book_side"] not in {"bid", "ask"}:
+                    raise ValueError("Unknown fill direction")
+                inventory += D(f["count_fp"]) * (1 if f["book_side"] == "bid" else -1)
+            elif when <= end:
+                break  # Another fill overlaps this pair.
+        else:
+            if inventory == 0:
+                yield dict(entry=w, exit=exit_window, contracts=qty, demo_net=qty-sum(costs),
+                           entry_fills=entry_fills, exit_fills=exit_fills)
 
 
 def audit(settings, since, until):
@@ -161,8 +232,11 @@ def audit(settings, since, until):
                           api_key_id=settings.api_key_id.get_secret_value(),
                           private_key_path=settings.private_key_path,
                           safety_guard=SafetyGuard(settings.trading_base_url, settings.safety)) as client:
-        orders = client.list_orders(status=None)
+        orders = account_history(client, "orders")
         groups, pending = windows(decisions, orders, since, until)
+        receipts = defaultdict(list)
+        for f in account_history(client, "fills"):
+            receipts[f["ticker"]].append(f)
     rows, pairs = [], []
     with RateLimitedHttpClient(user_agent="weather-maker-audit/1", min_interval_seconds=1) as http:
         if groups and since <= stamp(http.get_json(
@@ -170,13 +244,13 @@ def audit(settings, since, until):
             raise ValueError("Window requires archived trades")
         for ticker, group in groups.items():
             local = [o for o in orders if o["ticker"] == ticker]
-            completed = list(closed_pairs(group, local, post_only_ids, until))
+            completed = list(closed_pairs(group, local, post_only_ids, until, receipts[ticker]))
             all_windows = group + [p["exit"] for p in completed]
             trades = public_trades(http, ticker, sorted(all_windows, key=lambda w: w["end"]))
             rows.extend(compare(ticker, group, trades))
             for pair in completed:
-                entry, strict_entry = volume(pair["entry"], trades, ask=True)
-                exit_qty, strict_exit = volume(pair["exit"], trades, ask=False)
+                entry, strict_entry = volume_by_fill(pair["entry"], trades, pair["entry_fills"], ask=True)
+                exit_qty, strict_exit = volume_by_fill(pair["exit"], trades, pair["exit_fills"], ask=False)
                 pairs.append(dict(ticker=ticker, **pair,
                                   compatible_both=min(entry, exit_qty, pair["contracts"]),
                                   through_both=min(strict_entry, strict_exit, pair["contracts"])))
