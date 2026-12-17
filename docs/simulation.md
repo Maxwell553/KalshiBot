@@ -1,6 +1,6 @@
-# $100 weather trial
+# $100 simulation
 
-The trial runs in simulation. No command here enables live trading or modifies the running account. User approval, a supported live order path, complete reconciliation, and successful forward testing remain separate requirements.
+**Simulation only.** These limits preserve the original rehearsal and its regression tests. The [execution-cost pilot](cost-pilot.md) has its own funding policy and ledger.
 
 ## Limits
 
@@ -19,7 +19,7 @@ Cash must stay at or above $85 after reserving orders. Existing stricter limits 
 
 Run `.venv/bin/python -m kalshi_weather.trial100` for offline risk checks and `.venv/bin/pytest -v` for regression tests. Retain the demo host lock and blank production confirmation.
 
-The optional `.venv/bin/python -m kalshi_weather.trial100 --demo-books` also needs the separate local `pilot100` engine, a collected weather database and demo read credentials. It uses public demo quotes, an authenticated demo feed and an isolated database with a throwaway signing key. Private order operations run in memory. It verifies disconnect handling, deliberately breaks simulated cash reconciliation and checks that the stop survives a restart. A fresh rehearsal creates a new disposable account. Its results do not establish profitability or live execution quality.
+The optional `.venv/bin/python -m kalshi_weather.trial100 --demo-books` also needs a collected weather database and demo read credentials. It uses public demo quotes, an authenticated demo feed and an isolated database with a throwaway signing key. Private order operations run in memory. It verifies disconnect handling, deliberately breaks simulated cash reconciliation and checks that the stop survives a restart. A fresh rehearsal creates a new disposable account. Its results do not establish profitability or live execution quality.
 
 ## Historical cancellations
 

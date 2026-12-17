@@ -16,6 +16,10 @@ venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
+build/
+dist/
+.coverage
+htmlcov/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -27,6 +31,11 @@ data/
 *.db-shm
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite-journal
 *.parquet
 logs/
 *.log

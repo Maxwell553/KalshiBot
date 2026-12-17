@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kalshi-weather-bot"
 version = "0.1.0"
-description = "Kalshi daily weather market research, data collector, and demo trading bot"
+description = "Weather market data, point-in-time research, demo execution and an isolated Kalshi cost pilot"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

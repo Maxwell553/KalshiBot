@@ -50,7 +50,7 @@ def _configure_logging(verbose: bool) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kalshi-weather",
-        description="Kalshi weather-market Stage 1 read-only data collector & safety utilities.",
+        description="Kalshi weather research and execution. Demo is the default. Production commands can place real orders.",
     )
     parser.add_argument(
         "-v", "--verbose", action="store_true", help="Enable debug logging."
@@ -132,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     # check-safety
     sub.add_parser(
         "check-safety",
-        help="Verify demo-only trading base URL, kill switch status, and configured hard limits.",
+        help="Check the configured venue, kill switch and hard limits locally.",
     )
 
     # cancel-all (Phase 1 emergency fail-safe)

@@ -112,10 +112,44 @@ def capture(st, account, client):
                 exchange_writes=0, shared_ledger_writes=0)
 
 
+def _gaps(snapshot):
+    """Index only one-sided zero-fill records. Keep each direction distinct."""
+    local = {("local", key): terms for key, terms in snapshot["local_only_terms"].items()}
+    remote = {
+        ("exchange", key): (row["terms"], row["receipt"])
+        for key, row in snapshot["exchange_receipts"].items()
+        if not row["local_match"]
+    }
+    return local | remote
+
+
+def _gap_activity(current, history):
+    """Compare IDs and terms across the same demo account, without clearing any checks."""
+    gaps = _gaps(current)
+    if not history:
+        return {"status": "no_baseline", "current": len(gaps), "prior_snapshots": 0}
+    history.sort(key=lambda item: item[0])
+    last = history[-1][1]
+    unchanged = set(gaps.items())
+    for _, prior in history:
+        unchanged.intersection_update(prior.items())
+    return {
+        "status": "unchanged" if all(gaps == prior for _, prior in history) else "changed",
+        "prior_snapshots": len(history),
+        "first_observed_utc": history[0][0].isoformat(),
+        "current": len(gaps),
+        "unchanged_across_all": len(unchanged),
+        "new_since_previous": len(gaps.keys() - last.keys()),
+        "absent_since_previous": len(last.keys() - gaps.keys()),
+        "changed_since_previous": sum(gaps[k] != last[k] for k in gaps.keys() & last.keys()),
+    }
+
+
 def previous_summary(folder, current):
     previous = {}
     receipts = defaultdict(set)
     skipped = 0
+    history = []
     for path in sorted(folder.glob("*.json")):
         past = json.loads(path.read_bytes())
         if path.stem != digest(past) or past["history"]["environment"] != "demo":
@@ -124,12 +158,14 @@ def previous_summary(folder, current):
                 timestamp(past["history"]["observed_at"]) >= timestamp(current["history"]["observed_at"])):
             skipped += 1
             continue
+        history.append((timestamp(past["history"]["observed_at"]), _gaps(past)))
         for key, row in past["exchange_receipts"].items():
             previous.setdefault(key, set()).add(row["terms"])
             receipts[key].add(row["receipt"])
     lost = current["local_only_terms"]
     common = previous.keys() & current["exchange_receipts"].keys()
-    return dict(previously_observed=len(previous), excluded_snapshots=skipped,
+    return dict(gap_activity=_gap_activity(current, history),
+                previously_observed=len(previous), excluded_snapshots=skipped,
                 changed_receipts=sum(receipts[k] != {current["exchange_receipts"][k]["receipt"]} for k in common),
                 changed_terms=sum(previous[k] != {current["exchange_receipts"][k]["terms"]} for k in common),
                 now_absent=len(previous.keys() - current["exchange_receipts"].keys()),

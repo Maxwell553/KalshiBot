@@ -1,0 +1,41 @@
+# From observation to settlement
+
+[Documentation](README.md) · [Reconciliation](reconciliation.md)
+
+Start at [the CLI](../kalshi_weather/cli.py). The command selects a workflow, loads [settings](../kalshi_weather/config.py) and opens its data sources. Application code lives under `kalshi_weather/`. The [research scripts](../research/README.md) consume local evidence separately.
+
+## 1. Identify the contract
+
+[Discovery and collection](../kalshi_weather/collector.py) connect a series to its settlement station using [station mappings](../kalshi_weather/stations.py). A city name alone is ambiguous. For example, the Chicago temperature and rain mappings can use different airports. Validate each market against its own terms.
+
+Keep timestamps in UTC and derive the target day with the station’s local standard time. Daylight-saving wall time can shift a boundary by an hour. Check units, strict versus inclusive bounds and whether the event measures a daily high, low or rain.
+
+## 2. Rebuild what was knowable
+
+[SQLite storage](../kalshi_weather/storage.py) retains public markets, forecasts, weather observations, revisions and private trading records. [Weather snapshots](../kalshi_weather/weather_snapshot.py) bind model inputs to a decision time.
+
+Suppose an observation describes 10:00, first arrives at 10:07 and is corrected at 10:20. A 10:05 replay must exclude it. A 10:15 replay may use the initial value only. The cost pilot [hides later receipts](../kalshi_weather/pilot100/cutoff.py) and [repeats pricing](../kalshi_weather/pilot100/cost_evidence.py) in the same database snapshot. A changed input or result blocks the decision.
+
+## 3. Price and size
+
+The [model](../kalshi_weather/model.py) estimates probabilities. [Strategy](../kalshi_weather/strategy.py) compares them with the book and [fee schedule](../kalshi_weather/fees.py), then sizes a candidate. [Backtests](../kalshi_weather/backtest.py) replay historical inputs. Keep diagnostics, forward evidence and real fills distinct.
+
+For a maker ask selling YES at $0.20, each whole contract has $0.80 of downside before fees. A 100-contract order reserves $80. If 30 fill and the remaining 70 are confirmed canceled, $24 stays exposed and $56 becomes available. The [pilot tests](../tests/test_cost_pilot.py) exercise this sequence across a restart.
+
+## 4. Submit and verify
+
+| Responsibility | Code |
+| --- | --- |
+| Endpoint, kill switch, data age and risk limits | [Safety guard](../kalshi_weather/safety.py) |
+| Decision loop and account reconciliation | [Trader](../kalshi_weather/demo_trader.py) |
+| Signing, order submission and private reads | [Authenticated client](../kalshi_weather/kalshi_demo.py) |
+| Subscription health and resting orders | [Stream protection](../kalshi_weather/ws_protection.py) |
+| Quantity, cancellation and fill transitions | [Receipts](../kalshi_weather/order_receipts.py) and [transitions](../kalshi_weather/order_transitions.py) |
+| Dedicated account, funded policy and shutdown | [Cost runner](../kalshi_weather/pilot100/cost_pilot.py) |
+| Historical coverage and consistency | [Account review](../kalshi_weather/account_review.py) and [audit](../kalshi_weather/account_audit.py) |
+
+An order intent precedes the network request. If an acknowledgment is lost, reconcile the original client order ID before considering another submission. A cancellation can race with a fill. Agreement across orders, fills, positions, balances and settlements determines what may be released.
+
+## 5. Interpret the outcome
+
+A fill price, a later market midpoint and a settlement payout answer different questions. The [cost report](cost-pilot.md) records fees and execution shortfall, then measures price movement when a valid later quote exists. Settlement closes economic exposure. A profitable historical replay alone cannot establish future returns.
