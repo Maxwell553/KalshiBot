@@ -1497,6 +1497,10 @@ class EvaluatedBracket:
     short_ttl_path: tuple[tuple[float | None, float | None, float | None, float | None], ...] = ()
     has_highres_nwp: bool = False
     obs_physically_locked: bool = False
+    obs_is_dsm_confirmed: bool = False
+    strike_type: str | None = None
+    floor_strike: float | None = None
+    cap_strike: float | None = None
 
 
 def log_loss(probs: list[float], outcomes: list[int], eps: float = 1e-6) -> float:
@@ -1696,6 +1700,7 @@ def _load_settled_evaluation_set(
 
             has_highres_nwp = False
             is_phys_locked = False
+            obs_is_dsm = False
 
             if is_high or is_low:
                 metric = "high" if is_high else "low"
@@ -1889,6 +1894,10 @@ def _load_settled_evaluation_set(
                         short_ttl_path=ttl_path,
                         has_highres_nwp=has_highres_nwp,
                         obs_physically_locked=is_phys_locked,
+                        obs_is_dsm_confirmed=obs_is_dsm,
+                        strike_type=str(first["strike_type"]) if first["strike_type"] else None,
+                        floor_strike=float(first["floor_strike"]) if first["floor_strike"] is not None else None,
+                        cap_strike=float(first["cap_strike"]) if first["cap_strike"] is not None else None,
                     )
                 )
 
@@ -1958,8 +1967,27 @@ def run_stage2_backtest(
             )
             for i in idxs
         ]
+        b_specs = (
+            {
+                items[i].market_ticker: BracketSpec(
+                    ticker=items[i].market_ticker,
+                    strike_type=items[i].strike_type,
+                    floor_strike=items[i].floor_strike,
+                    cap_strike=items[i].cap_strike,
+                )
+                for i in idxs
+                if items[i].strike_type
+            }
+            if is_temp_evt
+            else None
+        )
+        evt_dsm = any(items[i].obs_is_dsm_confirmed for i in idxs)
         e_probs, e_mid_sum = shrink_event_probs_with_traded_books(
-            entries, is_partition=is_temp_evt
+            entries,
+            is_partition=is_temp_evt,
+            bracket_specs=b_specs,
+            obs_is_dsm_confirmed=evt_dsm,
+            use_parametric_model=True,
         )
         evt_mid_sums[ekey] = e_mid_sum
         for i in idxs:
@@ -2850,6 +2878,7 @@ def run_portfolio_backtest(
     next_snap_map: dict[tuple[str, str], tuple[str, float, float, float | None]] = data["next_snap_map"]
     sweeps_per_day: dict[str, set[str]] = data["sweeps_per_day"]
     raw_cache: dict[tuple[tuple[str, str], str], tuple[dict[str, float], bool, bool, int]] = data["raw_cache"]
+    dsm_cache: dict[tuple[tuple[str, str], str], bool] = data.get("dsm_cache", {})
     snap_close_time_map: dict[tuple[str, str], str | None] = data.get("snap_close_time_map") or {}
     pit_audit_dict = data.get("point_in_time_audit")
 
@@ -3021,6 +3050,7 @@ def run_portfolio_backtest(
                 continue
 
             is_temp_evt = not evt.startswith("KXRAIN")
+            obs_is_dsm = bool(dsm_cache.get((ekey, bucket), False))
             entries = [
                 (tk, raw_probs[tk], bid, ask, has_hr, phys_locked)
                 for tk, bid, ask, *_ in evt_rows
@@ -3028,8 +3058,26 @@ def run_portfolio_backtest(
             ]
             if not entries:
                 continue
+            b_specs = (
+                {
+                    tk: BracketSpec(
+                        ticker=tk,
+                        strike_type=str(mkt_meta[tk]["strike_type"]),
+                        floor_strike=mkt_meta[tk].get("floor_strike"),
+                        cap_strike=mkt_meta[tk].get("cap_strike"),
+                    )
+                    for tk, *_ in evt_rows
+                    if tk in raw_probs and mkt_meta[tk].get("strike_type")
+                }
+                if is_temp_evt
+                else None
+            )
             shrunk_probs, e_mid_sum = shrink_event_probs_with_traded_books(
-                entries, is_partition=is_temp_evt
+                entries,
+                is_partition=is_temp_evt,
+                bracket_specs=b_specs,
+                obs_is_dsm_confirmed=obs_is_dsm,
+                use_parametric_model=True,
             )
 
             for row in evt_rows:
@@ -3524,8 +3572,26 @@ def run_scaled_portfolio_backtest(
             ]
             if not entries:
                 continue
+            b_specs = (
+                {
+                    tk: BracketSpec(
+                        ticker=tk,
+                        strike_type=str(mkt_meta[tk]["strike_type"]),
+                        floor_strike=mkt_meta[tk].get("floor_strike"),
+                        cap_strike=mkt_meta[tk].get("cap_strike"),
+                    )
+                    for tk, *_ in evt_rows
+                    if tk in raw_probs and mkt_meta[tk].get("strike_type")
+                }
+                if is_temp_evt
+                else None
+            )
             shrunk_probs, e_mid_sum = shrink_event_probs_with_traded_books(
-                entries, is_partition=is_temp_evt
+                entries,
+                is_partition=is_temp_evt,
+                bracket_specs=b_specs,
+                obs_is_dsm_confirmed=obs_is_dsm,
+                use_parametric_model=True,
             )
 
             for row in evt_rows:

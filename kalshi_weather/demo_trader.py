@@ -2385,8 +2385,27 @@ class DemoTrader:
                     )
                     for r in recs
                 ]
+                b_specs = (
+                    {
+                        str(r["market"]["ticker"]): BracketSpec(
+                            ticker=str(r["market"]["ticker"]),
+                            strike_type=str(r["market"]["strike_type"]),
+                            floor_strike=r["market"].get("floor_strike"),
+                            cap_strike=r["market"].get("cap_strike"),
+                        )
+                        for r in recs
+                        if r["market"].get("strike_type")
+                    }
+                    if is_temp_evt
+                    else None
+                )
+                evt_dsm = any(bool(r.get("is_dsm_confirmed", False)) for r in recs)
                 e_probs, e_mid_sum = shrink_event_probs_with_traded_books(
-                    entries, is_partition=is_temp_evt
+                    entries,
+                    is_partition=is_temp_evt,
+                    bracket_specs=b_specs,
+                    obs_is_dsm_confirmed=evt_dsm,
+                    use_parametric_model=True,
                 )
                 rw_shrunk_by_ticker.update(e_probs)
                 event_mid_sum_by_evt[evt_k] = e_mid_sum

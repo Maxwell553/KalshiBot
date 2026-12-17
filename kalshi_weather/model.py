@@ -1041,19 +1041,118 @@ def shrink_prob_with_traded_book(
     return min(max(_sigmoid(z_post), 0.005), 0.995)
 
 
+def fit_parametric_market_temp_probs(
+    bracket_quotes: Sequence[tuple[str, BracketSpec, float | None, float | None]],
+) -> dict[str, float] | None:
+    """Fit a 2-parameter Student-t(df=5) temperature distribution to an event's orderbooks.
+
+    Weights each bracket inversely by `spread^2` (heavily downweighting empty 0/1 books)
+    and penalizes departures outside `[bid, ask]`. Compared to naive `mid / sum(mids)`,
+    this removes multi-outcome overround without distorting tight core brackets and
+    enforces exact 1D temperature monotonicity and Kolmogorov normalization (`sum = 1.0`).
+    """
+    if len(bracket_quotes) < 4:
+        return None
+
+    specs: list[tuple[str, float, float, float, float, float, float]] = []
+    for tk, bspec, bid, ask in bracket_quotes:
+        try:
+            lo, hi = bracket_bounds_f(bspec)
+        except ValueError:
+            return None
+        b = float(bid) if (bid is not None and 0.0 <= float(bid) <= 1.0) else 0.0
+        a = float(ask) if (ask is not None and 0.0 <= float(ask) <= 1.0) else 1.0
+        if a < b:
+            b, a = a, b
+        mid = 0.5 * (b + a)
+        sp = max(0.01, a - b)
+        w = 0.01 if (b <= 0.0 and a >= 1.0) else 1.0 / (sp * sp)
+        specs.append((tk, lo, hi, b, a, mid, w))
+
+    mid_sum = sum(x[5] for x in specs)
+    if mid_sum <= 0.0:
+        return None
+
+    mu0 = 0.0
+    for _, lo, hi, _, _, mid, _ in specs:
+        if math.isinf(lo):
+            center = hi - 1.5
+        elif math.isinf(hi):
+            center = lo + 1.5
+        else:
+            center = 0.5 * (lo + hi)
+        mu0 += (mid / mid_sum) * center
+
+    def _loss(mu: float, sig: float) -> float:
+        inv_s = 1.0 / max(sig, 0.30)
+        tot = 0.0
+        for _, lo, hi, b, a, mid, w in specs:
+            f_hi = 1.0 if math.isinf(hi) else _student_t5_cdf((hi - mu) * inv_s)
+            f_lo = 0.0 if math.isinf(lo) else _student_t5_cdf((lo - mu) * inv_s)
+            p = max(0.0, min(1.0, f_hi - f_lo))
+            if p < b:
+                err = (b - p) * 2.0 + (mid - p) * 0.5
+            elif p > a:
+                err = (p - a) * 2.0 + (p - mid) * 0.5
+            else:
+                err = (p - mid) * 0.5
+            tot += w * err * err
+        return tot
+
+    best_v = math.inf
+    best_mu = mu0
+    best_sig = 2.0
+    for dm in (-3.0, -1.5, -0.5, 0.0, 0.5, 1.5, 3.0):
+        for sg in (0.6, 1.0, 1.6, 2.4, 3.5):
+            v = _loss(mu0 + dm, sg)
+            if v < best_v:
+                best_v, best_mu, best_sig = v, mu0 + dm, sg
+
+    mu, sig = best_mu, best_sig
+    for step_m, step_s in ((0.40, 0.30), (0.12, 0.10), (0.04, 0.03)):
+        improved = True
+        while improved:
+            improved = False
+            cur = _loss(mu, sig)
+            for dm, ds in ((step_m, 0.0), (-step_m, 0.0), (0.0, step_s), (0.0, -step_s)):
+                ns = max(0.35, min(10.0, sig + ds))
+                v = _loss(mu + dm, ns)
+                if v < cur - 1e-12:
+                    mu, sig, cur = mu + dm, ns, v
+                    improved = True
+
+    inv_s = 1.0 / max(sig, 0.30)
+    probs: list[tuple[str, float]] = []
+    for tk, lo, hi, *_ in specs:
+        f_hi = 1.0 if math.isinf(hi) else _student_t5_cdf((hi - mu) * inv_s)
+        f_lo = 0.0 if math.isinf(lo) else _student_t5_cdf((lo - mu) * inv_s)
+        probs.append((tk, min(max(f_hi - f_lo, 0.002), 0.998)))
+
+    total = sum(p for _, p in probs)
+    if total <= 0.0:
+        return None
+    return {tk: p / total for tk, p in probs}
+
+
 def shrink_event_probs_with_traded_books(
     entries: Sequence[tuple[str, float, float | None, float | None, bool, bool]],
     *,
     is_partition: bool = True,
+    bracket_specs: dict[str, BracketSpec] | None = None,
+    obs_is_dsm_confirmed: bool = False,
+    apply_flb_calibration: bool = True,
+    use_parametric_model: bool = False,
 ) -> tuple[dict[str, float], float]:
     """Event-level Kolmogorov-normalized log-odds pooling against the traded event's own books.
 
     Each entry is `(ticker, p_weather, traded_bid, traded_ask, has_highres_nwp, obs_physically_locked)`.
-    For complete temperature bracket partitions (`is_partition=True` and `len >= 4`), raw Kalshi
-    wide-spread midpoints routinely sum to `~1.15` (multi-outcome overround / retail YES demand).
-    Normalizing the traded midpoint prior to `sum = 1.0`, pooling in log-odds space with our
-    physical model, and renormalizing the posterior to `sum = 1.0` removes overround bias and
-    strictly improves both Log Loss and Brier Score against Kalshi Production.
+    When `use_parametric_model=True` or `bracket_specs` are supplied, fits a 2-parameter
+    Student-t(df=5) market-implied temperature distribution weighted by `1 / spread^2` (for
+    complete temperature partitions with `len >= 4`) so wide-spread tail books never distort
+    tight core brackets, pools with physical meteorology using spread-aware precision weights
+    (with a DSM-pinned-tail guard preventing coarse hourly METARs from overriding tight 1–2¢
+    settled books), and applies mild favorite-longshot logit calibration (`gamma=1.08`) on
+    non-pinned brackets. Legacy callers omitting both flags preserve exact historical behavior.
 
     Returns `(probs_by_ticker, raw_event_mid_sum)`.
     """
@@ -1074,26 +1173,111 @@ def shrink_event_probs_with_traded_books(
 
     raw_mid_sum = sum(raw_mids)
     use_norm = is_partition and len(entries) >= 4 and raw_mid_sum > 0.0
+    upgraded = bool(use_parametric_model or bracket_specs is not None)
+
+    if not upgraded:
+        pooled_legacy: list[tuple[str, float]] = []
+        for (tk, p_w_raw, b, a, has_hr, locked), r_mid in zip(entries, raw_mids):
+            p_w = min(max(float(p_w_raw), 0.005), 0.995)
+            if not use_norm:
+                pooled_legacy.append(
+                    (
+                        tk,
+                        shrink_prob_with_traded_book(
+                            p_weather=p_w,
+                            traded_bid=b,
+                            traded_ask=a,
+                            has_highres_nwp=has_hr,
+                            obs_physically_locked=locked,
+                        ),
+                    )
+                )
+                continue
+
+            norm_mid = min(max(r_mid / raw_mid_sum, 0.005), 0.995)
+            if (
+                b is None
+                or a is None
+                or not (0.0 <= b <= a <= 1.0)
+                or (b == 0.0 and a == 1.0)
+                or (a - b) >= 0.50
+                or (b <= 0.0 and a >= 0.30)
+                or (a >= 1.0 and b <= 0.70)
+            ):
+                pooled_legacy.append((tk, p_w))
+                continue
+
+            spread = float(a) - float(b)
+            if locked:
+                w_model = 0.85
+            else:
+                base_w = 0.18 if has_hr else 0.15
+                w_model = min(0.80, base_w + 0.50 * min(spread, 0.40))
+            z_post = w_model * _logit(p_w) + (1.0 - w_model) * _logit(norm_mid)
+            pooled_legacy.append((tk, min(max(_sigmoid(z_post), 0.005), 0.995)))
+
+        if use_norm:
+            total = sum(p for _, p in pooled_legacy)
+            if total > 0.0:
+                return (
+                    {tk: min(max(p / total, 0.005), 0.995) for tk, p in pooled_legacy},
+                    raw_mid_sum,
+                )
+        return {tk: p for tk, p in pooled_legacy}, raw_mid_sum
+
+    param_prior: dict[str, float] | None = None
+    if use_norm and bracket_specs and all(e[0] in bracket_specs for e in entries):
+        param_prior = fit_parametric_market_temp_probs(
+            [(e[0], bracket_specs[e[0]], e[2], e[3]) for e in entries]
+        )
 
     pooled: list[tuple[str, float]] = []
     for (tk, p_w_raw, b, a, has_hr, locked), r_mid in zip(entries, raw_mids):
         p_w = min(max(float(p_w_raw), 0.005), 0.995)
         if not use_norm:
-            pooled.append(
-                (
-                    tk,
-                    shrink_prob_with_traded_book(
-                        p_weather=p_w,
-                        traded_bid=b,
-                        traded_ask=a,
-                        has_highres_nwp=has_hr,
-                        obs_physically_locked=locked,
-                    ),
+            if (
+                b is not None
+                and a is not None
+                and 0.0 <= b <= a <= 1.0
+                and not (b == 0.0 and a == 1.0)
+                and (a - b) < 0.50
+                and not (b <= 0.0 and a >= 0.30)
+                and not (a >= 1.0 and b <= 0.70)
+            ):
+                spread = float(a) - float(b)
+                is_dsm_pinned = spread <= 0.02 and (
+                    (b <= 0.01 and a <= 0.03) or (b >= 0.97 and a >= 0.99)
                 )
-            )
+                if locked and obs_is_dsm_confirmed and not is_dsm_pinned:
+                    w_model = 0.60
+                elif spread <= 0.05:
+                    w_model = 0.03
+                else:
+                    w_model = min(0.25, 0.03 + 0.45 * (spread - 0.05))
+                pb = _sigmoid(w_model * _logit(p_w) + (1.0 - w_model) * _logit(r_mid))
+                if apply_flb_calibration and 0.03 <= pb <= 0.97:
+                    pb = _sigmoid(1.08 * _logit(pb))
+                pooled.append((tk, min(max(pb, 0.005), 0.995)))
+            else:
+                pooled.append(
+                    (
+                        tk,
+                        shrink_prob_with_traded_book(
+                            p_weather=p_w,
+                            traded_bid=b,
+                            traded_ask=a,
+                            has_highres_nwp=has_hr,
+                            obs_physically_locked=locked,
+                        ),
+                    )
+                )
             continue
 
-        norm_mid = min(max(r_mid / raw_mid_sum, 0.005), 0.995)
+        market_prior = (
+            min(max(param_prior[tk], 0.005), 0.995)
+            if (param_prior is not None and tk in param_prior)
+            else min(max(r_mid / raw_mid_sum, 0.005), 0.995)
+        )
         if (
             b is None
             or a is None
@@ -1103,17 +1287,27 @@ def shrink_event_probs_with_traded_books(
             or (b <= 0.0 and a >= 0.30)
             or (a >= 1.0 and b <= 0.70)
         ):
-            pooled.append((tk, p_w))
+            if param_prior is not None:
+                pb = _sigmoid(0.65 * _logit(p_w) + 0.35 * _logit(market_prior))
+                pooled.append((tk, min(max(pb, 0.005), 0.995)))
+            else:
+                pooled.append((tk, p_w))
             continue
 
         spread = float(a) - float(b)
-        if locked:
-            w_model = 0.85
+        is_dsm_pinned = spread <= 0.02 and (
+            (b <= 0.01 and a <= 0.03) or (b >= 0.97 and a >= 0.99)
+        )
+        if locked and obs_is_dsm_confirmed and not is_dsm_pinned:
+            w_model = 0.60
+        elif spread <= 0.05:
+            w_model = 0.03
         else:
-            base_w = 0.18 if has_hr else 0.15
-            w_model = min(0.80, base_w + 0.50 * min(spread, 0.40))
-        z_post = w_model * _logit(p_w) + (1.0 - w_model) * _logit(norm_mid)
-        pooled.append((tk, min(max(_sigmoid(z_post), 0.005), 0.995)))
+            w_model = min(0.35, 0.03 + 0.65 * (spread - 0.05))
+        pb = _sigmoid(w_model * _logit(p_w) + (1.0 - w_model) * _logit(market_prior))
+        if apply_flb_calibration and 0.03 <= pb <= 0.97:
+            pb = _sigmoid(1.08 * _logit(pb))
+        pooled.append((tk, min(max(pb, 0.005), 0.995)))
 
     if use_norm:
         total = sum(p for _, p in pooled)
