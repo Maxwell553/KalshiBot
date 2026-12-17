@@ -211,8 +211,11 @@ class BotSettings(BaseSettings):
         populate_by_name=True,
     )
 
-    # Execution venue selection is deliberately outside frozen strategy profiles.
+    # Execution venue & concurrency controls deliberately outside frozen strategy profiles.
     mirror_public_makers: bool = Field(default=False, alias="KALSHI_MIRROR_PUBLIC_MAKERS")
+    enable_diversified_maker: bool = Field(
+        default=False, alias="KALSHI_ENABLE_DIVERSIFIED_MAKER"
+    )
     # API base URLs
     trading_base_url: str = Field(
         default=DEFAULT_DEMO_TRADING_BASE_URL,

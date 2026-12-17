@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import signal
 import sqlite3
 import statistics
@@ -275,6 +276,7 @@ class DemoTrader:
         self._highres_retry_at = 0.0
         self._highres_failures = 0
         self._prev_mids: dict[str, float] = {}
+        self._prev_vols: dict[str, float] = {}
         self._last_reconciliation_ok: bool = True
         self._last_reconciliation_error: str | None = None
         self._account_session: object | None = None
@@ -2432,6 +2434,7 @@ class DemoTrader:
         eval_total_exposure = max(0.0, total_exposure - reclaimable_maker_exposure)
 
         all_proposals: list[TradeProposal] = []
+        dv_by_ticker: dict[str, float] = {}
         quarantined_stations = get_quarantined_stations(self.storage.conn)
         for rec in market_eval_records:
             m = rec["market"]
@@ -2513,10 +2516,16 @@ class DemoTrader:
             )
             if y_bid is not None and y_ask is not None and 0.0 <= y_bid <= y_ask <= 1.0:
                 self._prev_mids[tk] = 0.5 * (y_bid + y_ask)
+            cur_vol = parse_float(m.get("volume_fp") or m.get("volume"))
+            prev_vol = self._prev_vols.get(tk)
+            if cur_vol is not None:
+                if prev_vol is not None:
+                    dv_by_ticker[tk] = max(0.0, cur_vol - prev_vol)
+                self._prev_vols[tk] = cur_vol
             all_proposals.append(prop)
 
-        # Rank actionable proposals: confirmed immediate TAKER fills FIRST by risk-adjusted Return on Capital (ROC),
-        # so high-ROC (+25-50%) trades get funded first and locked-in overnight bonds (+10-15%) soak up remaining cash!
+        # Rank actionable proposals: confirmed immediate TAKER fills FIRST by activity-weighted ROC,
+        # so active liquid markets with high edge get funded before idle wide-spread quotes!
         actionable = [p for p in all_proposals if p.action != "SKIP"]
         skips = [p for p in all_proposals if p.action == "SKIP"]
 
@@ -2525,7 +2534,8 @@ class DemoTrader:
             cost_pc = px if p.side == "bid" else max(1.0 - px, 0.05)
             win_p = p.model_prob if p.side == "bid" else (1.0 - p.model_prob)
             roc = p.net_ev_per_contract / max(cost_pc, 0.05)
-            return roc * (1.0 + 0.5 * win_p)
+            act_mult = 1.0 + min(3.0, math.log1p(dv_by_ticker.get(p.market_ticker, 0.0)))
+            return roc * (1.0 + 0.5 * win_p) * act_mult
 
         actionable.sort(key=lambda p: (1 if p.is_maker else 0, -_roc_score(p)))
 
@@ -2569,6 +2579,9 @@ class DemoTrader:
         if use_prod_oracle:
             max_makers_per_cycle = 2 if total_exposure < (0.30 * effective_max_exposure) else 0
             max_total_resting = 2
+        elif self.settings.enable_diversified_maker:
+            max_makers_per_cycle = 6
+            max_total_resting = max(12, 8 * int(self.settings.strategy.ladder_levels))
         else:
             max_makers_per_cycle = 4
             max_total_resting = 10

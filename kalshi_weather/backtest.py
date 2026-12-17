@@ -2847,9 +2847,9 @@ def run_portfolio_backtest(
     db_path: Path,
     *,
     initial_bankroll: float = 1000.0,
-    kelly_fraction: float = 0.75,
-    max_market_pct: float = 0.22,
-    max_region_pct: float = 0.48,
+    kelly_fraction: float = 0.85,
+    max_market_pct: float = 0.10,
+    max_region_pct: float = 0.40,
     max_total_pct: float = 0.95,
     volume_capture_frac: float = 0.50,
     max_ttl_hours: float = 2.0,
@@ -2899,6 +2899,7 @@ def run_portfolio_backtest(
     open_exp_by_ticker: dict[str, float] = defaultdict(float)
     open_exp_by_region: dict[str, float] = defaultdict(float)
     prev_mid_by_ticker: dict[str, float] = {}
+    prev_vol_by_ticker: dict[str, float] = {}
 
     pnl_by_market: dict[str, float] = defaultdict(float)
     pnl_by_day: dict[str, float] = defaultdict(float)
@@ -3090,6 +3091,10 @@ def run_portfolio_backtest(
                 p_fair = shrunk_probs.get(tk)
                 prev_mid = prev_mid_by_ticker.get(tk)
                 prev_mid_by_ticker[tk] = 0.5 * (bid + ask)
+                pv = prev_vol_by_ticker.get(tk)
+                dv_prev = max(0.0, vol - pv) if (vol is not None and pv is not None) else 0.0
+                if vol is not None:
+                    prev_vol_by_ticker[tk] = vol
 
                 if p_raw is None or p_fair is None:
                     continue
@@ -3133,7 +3138,7 @@ def run_portfolio_backtest(
                 )
                 if prop.action != "SKIP" and prop.limit_price is not None and prop.contracts > 0:
                     cost_pc = prop.limit_price if prop.side == "bid" else max(1.0 - prop.limit_price, 0.05)
-                    roc = prop.net_ev_per_contract / cost_pc
+                    roc = (prop.net_ev_per_contract / cost_pc) * (1.0 + min(3.0, math.log1p(dv_prev)))
                     candidates.append((roc, prop, meta, row, p_fair, p_raw))
 
         candidates.sort(key=lambda x: (-x[0], x[1].market_ticker))

@@ -576,8 +576,9 @@ def evaluate_market_opportunity(
                 and (
                     (obs_physically_locked and cand_bid_px <= 0.97 and ev_scaled_bid >= 0.015)
                     or (
-                        cand_bid_px >= 0.60
-                        and raw_model_prob_yes >= 0.72
+                        cand_bid_px >= 0.70
+                        and raw_model_prob_yes >= 0.80
+                        and (1.0 - cand_bid_px) >= 1.8 * (1.0 - raw_model_prob_yes) - 1e-9
                         and (raw_model_prob_yes - cand_bid_px) >= 0.06 - 1e-9
                         and ev_scaled_bid >= 0.015
                     )
