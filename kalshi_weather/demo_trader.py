@@ -1132,14 +1132,44 @@ class DemoTrader:
             settles_new,
         )
 
-    def _refresh_highres_conus_forecasts(self, *, min_interval_seconds: float = 1800.0) -> int:
-        """One best-effort batch per eligible cycle (throttled to 30m; hourly NWP). Never sleep through a retry."""
+    def _refresh_highres_conus_forecasts(
+        self,
+        *,
+        min_interval_seconds: float = 1800.0,
+        db_fresh_minutes: float = 45.0,
+    ) -> int:
+        """One best-effort batch per eligible cycle (throttled to 30m; skips HTTP when SQLite is <45m fresh)."""
         now_m = time.monotonic()
         if now_m < self._highres_retry_at:
             return 0
         last_hr = float(getattr(self, "_last_highres_refresh_monotonic", 0.0))
         if last_hr > 0.0 and (now_m - last_hr) < min_interval_seconds:
             return 0
+        if db_fresh_minutes > 0.0:
+            try:
+                fresh_row = self.storage.conn.execute(
+                    """
+                    SELECT MAX(fetched_at) AS latest_fetch
+                    FROM open_meteo_runs
+                    WHERE model_id IN ('gfs_hrrr', 'ncep_nbm_conus')
+                    """
+                ).fetchone()
+                latest_fetch = fresh_row["latest_fetch"] if fresh_row is not None else None
+                if latest_fetch:
+                    fetched_dt = datetime.fromisoformat(str(latest_fetch).replace("Z", "+00:00"))
+                    if fetched_dt.tzinfo is None:
+                        fetched_dt = fetched_dt.replace(tzinfo=timezone.utc)
+                    age_sec = (datetime.now(timezone.utc) - fetched_dt.astimezone(timezone.utc)).total_seconds()
+                    if -300.0 <= age_sec < db_fresh_minutes * 60.0:
+                        self._last_highres_refresh_monotonic = now_m
+                        logger.debug(
+                            "Skipping high-res CONUS HTTP refresh: SQLite NBM/HRRR runs are fresh (%.1fm < %.0fm).",
+                            max(0.0, age_sec) / 60.0,
+                            db_fresh_minutes,
+                        )
+                        return 0
+            except Exception as exc:
+                logger.debug("High-res SQLite freshness check skipped: %s", exc)
         rows = self.storage.conn.execute(
             """
             SELECT DISTINCT icao_station, latitude, longitude, timezone
@@ -1843,13 +1873,28 @@ class DemoTrader:
                             or rain_g.nws_rem_pop_pct is not None
                             or bool(ifs_p)
                         )
+                        # Refuse rain physical-lock override when the traded book disagrees with 99.5% by >20c
+                        # (e.g. noisy ASOS single-tip/snow/maintenance readings that the market doubts).
+                        m_bid_r = parse_float(m.get("yes_bid_dollars"))
+                        m_ask_r = parse_float(m.get("yes_ask_dollars"))
+                        effective_already_rained = bool(rain_g.already_rained)
+                        if (
+                            effective_already_rained
+                            and m_bid_r is not None
+                            and m_ask_r is not None
+                            and 0.0 <= m_bid_r <= m_ask_r <= 1.0
+                            and not (m_bid_r <= 0.0 and m_ask_r >= 1.0)
+                        ):
+                            m_mid_r = 0.5 * (m_bid_r + m_ask_r)
+                            if (0.995 - m_mid_r) > 0.20 + 1e-9:
+                                effective_already_rained = False
                         p_rain = price_rain_probability(
                             member_precips_in=ens["precip_in"],
                             calibration=self.calibration,
                             nws_pop_pct=rain_g.nws_rem_pop_pct,
                             nbs_pop=rain_g.nbs_rem_pop,
                             gfs_pop=rain_g.gfs_rem_pop,
-                            already_rained=rain_g.already_rained,
+                            already_rained=effective_already_rained,
                             ecmwf_ifs_precips_in=ifs_p,
                             ecmwf_aifs_precips_in=aifs_p,
                             is_same_day=rain_g.is_same_day,
@@ -1858,7 +1903,7 @@ class DemoTrader:
                         )
                         is_post_cut = self._is_past_intraday_cutoff(st, target_date, tz_name, now)
                         pure_model_prob_by_ticker[tk] = p_rain
-                        phys_locked_by_ticker[tk] = bool(rain_g.already_rained)
+                        phys_locked_by_ticker[tk] = effective_already_rained
                         has_highres_by_ticker[tk] = rain_has_hr
                         market_eval_records.append(
                             {
@@ -1872,8 +1917,9 @@ class DemoTrader:
                                 "fee_mult": fee_mult,
                                 "p_weather": p_rain,
                                 "is_post_cut": is_post_cut,
-                                "is_phys_locked": bool(rain_g.already_rained),
-                                "is_dsm_confirmed": bool(rain_g.already_rained),
+                                "is_phys_locked": effective_already_rained,
+                                # Never mark unconfirmed METAR rain as an official 1-minute NWS DSM.
+                                "is_dsm_confirmed": False,
                                 "has_highres": rain_has_hr,
                                 "sample_count": self.calibration.sample_count,
                             }
@@ -1998,6 +2044,8 @@ class DemoTrader:
         pos_qty_by_ticker: dict[str, float] = {}
         exposure_by_ticker: dict[str, float] = defaultdict(float)
         exposure_by_region: dict[str, float] = defaultdict(float)
+        exposure_by_event: dict[str, float] = defaultdict(float)
+        exposure_by_city_day: dict[tuple[str, str], float] = defaultdict(float)
         total_exposure = 0.0
 
         def _ticker_region(ticker: str) -> str:
@@ -2005,6 +2053,17 @@ class DemoTrader:
             tkey = build_target_key(series_part, {"ticker": ticker})
             mp = self.storage.get_station_mapping_by_target(tkey)
             return get_station_region(mp["icao_station"] if mp else None)
+
+        def _ticker_event_and_city_day(ticker: str) -> tuple[str, tuple[str, str] | None]:
+            parts = ticker.split("-")
+            evt_tk = "-".join(parts[:2]) if len(parts) >= 2 else ticker
+            series_part = parts[0] if parts else ticker
+            tkey = build_target_key(series_part, {"ticker": ticker})
+            mp = self.storage.get_station_mapping_by_target(tkey)
+            td = parse_event_target_date(evt_tk)
+            if mp and mp.get("icao_station") and td:
+                return evt_tk, (str(mp["icao_station"]).upper(), td)
+            return evt_tk, None
 
         for p in positions:
             tk = str(p.get("ticker") or "")
@@ -2016,6 +2075,10 @@ class DemoTrader:
             total_exposure += exp
             exposure_by_ticker[tk] += exp
             exposure_by_region[_ticker_region(tk)] += exp
+            evt_k, cd_k = _ticker_event_and_city_day(tk)
+            exposure_by_event[evt_k] += exp
+            if cd_k is not None:
+                exposure_by_city_day[cd_k] += exp
 
         for o in active_resting:
             tk = str(o.get("ticker") or "")
@@ -2027,6 +2090,10 @@ class DemoTrader:
             total_exposure += exp
             exposure_by_ticker[tk] += exp
             exposure_by_region[_ticker_region(tk)] += exp
+            evt_k, cd_k = _ticker_event_and_city_day(tk)
+            exposure_by_event[evt_k] += exp
+            if cd_k is not None:
+                exposure_by_city_day[cd_k] += exp
 
         # Dynamic equity-scaled exposure ceiling: compound up to 85% of live account equity
         # (never exceeding configured hard safety cap or available cash collateral).
@@ -2562,32 +2629,41 @@ class DemoTrader:
                                 )
                 elif hold_val < avg_cost - 0.03:
                     tp_mode = "PASSIVE-SALVAGE"
-                    salvage_exit_val = round(min(0.94, max(0.06, hold_val + 0.05)), 2)
-                    if qty > 0:
-                        if best_yes_bid is not None and salvage_exit_val <= best_yes_bid:
-                            if best_yes_ask is not None and best_yes_ask >= round(best_yes_bid + 0.02, 2):
-                                target_tp_yes = round(min(0.94, best_yes_ask - 0.01), 2)
-                            else:
-                                target_tp_yes = round(min(0.94, best_yes_bid + 0.01), 2)
-                        else:
-                            target_tp_yes = salvage_exit_val
-                        valid_tp = (
-                            0.06 <= target_tp_yes <= 0.94
-                            and (best_yes_bid is None or target_tp_yes > best_yes_bid)
-                        )
+                    # Skip (and cancel any resting) dead salvage on pinned/decided books so we
+                    # never burn exposure headroom bidding $0.94 against a 0.99/1.00 loser.
+                    book_pinned_against = (
+                        (qty < 0 and best_yes_bid is not None and best_yes_bid >= 0.96 - 1e-9)
+                        or (qty > 0 and best_yes_ask is not None and best_yes_ask <= 0.04 + 1e-9)
+                    )
+                    if book_pinned_against:
+                        valid_tp = False
                     else:
-                        raw_tp_yes = round(1.0 - salvage_exit_val, 2)
-                        if best_yes_ask is not None and raw_tp_yes >= best_yes_ask:
-                            if best_yes_bid is not None and best_yes_bid <= round(best_yes_ask - 0.02, 2):
-                                target_tp_yes = round(max(0.06, best_yes_bid + 0.01), 2)
+                        salvage_exit_val = round(min(0.94, max(0.06, hold_val + 0.05)), 2)
+                        if qty > 0:
+                            if best_yes_bid is not None and salvage_exit_val <= best_yes_bid:
+                                if best_yes_ask is not None and best_yes_ask >= round(best_yes_bid + 0.02, 2):
+                                    target_tp_yes = round(min(0.94, best_yes_ask - 0.01), 2)
+                                else:
+                                    target_tp_yes = round(min(0.94, best_yes_bid + 0.01), 2)
                             else:
-                                target_tp_yes = round(max(0.06, best_yes_ask - 0.01), 2)
+                                target_tp_yes = salvage_exit_val
+                            valid_tp = (
+                                0.06 <= target_tp_yes <= 0.94
+                                and (best_yes_bid is None or target_tp_yes > best_yes_bid)
+                            )
                         else:
-                            target_tp_yes = raw_tp_yes
-                        valid_tp = (
-                            0.06 <= target_tp_yes <= 0.94
-                            and (best_yes_ask is None or target_tp_yes < best_yes_ask)
-                        )
+                            raw_tp_yes = round(1.0 - salvage_exit_val, 2)
+                            if best_yes_ask is not None and raw_tp_yes >= best_yes_ask:
+                                if best_yes_bid is not None and best_yes_bid <= round(best_yes_ask - 0.02, 2):
+                                    target_tp_yes = round(max(0.06, best_yes_bid + 0.01), 2)
+                                else:
+                                    target_tp_yes = round(max(0.06, best_yes_ask - 0.01), 2)
+                            else:
+                                target_tp_yes = raw_tp_yes
+                            valid_tp = (
+                                0.06 <= target_tp_yes <= 0.94
+                                and (best_yes_ask is None or target_tp_yes < best_yes_ask)
+                            )
 
                 # A cancel may race a fill. Reconcile quantity on the next cycle
                 # before placing any replacement, even on a successful cancel.
@@ -2667,6 +2743,10 @@ class DemoTrader:
                         total_exposure += tp_risk
                         exposure_by_ticker[tk] += tp_risk
                         exposure_by_region[tp_region] += tp_risk
+                        tp_evt_k, tp_cd_k = _ticker_event_and_city_day(tk)
+                        exposure_by_event[tp_evt_k] += tp_risk
+                        if tp_cd_k is not None:
+                            exposure_by_city_day[tp_cd_k] += tp_risk
                         balance -= tp_risk
                         resting_tickers.add(tk)
                         hourly_orders_used += 1
@@ -3174,6 +3254,23 @@ class DemoTrader:
             )
             rem_reg = eff_reg_cap - exposure_by_region[p.region]
             rem_tot = effective_max_exposure - total_exposure
+            p_city_day = (p.station_icao.upper(), p.target_date_lst) if (p.station_icao and p.target_date_lst) else None
+            if self.settings.enable_diversified_maker and not is_phys_lock_bond:
+                max_evt_cap = round(
+                    float(self.settings.diversified_max_event_exposure_pct) * account_equity, 2
+                )
+                max_cd_cap = round(
+                    float(self.settings.diversified_max_city_day_exposure_pct) * account_equity, 2
+                )
+                rem_evt = max(0.0, max_evt_cap - exposure_by_event[p.event_ticker])
+                rem_cd = (
+                    max(0.0, max_cd_cap - exposure_by_city_day[p_city_day])
+                    if p_city_day is not None
+                    else math.inf
+                )
+            else:
+                rem_evt = math.inf
+                rem_cd = math.inf
 
             # Smart Collateral Preemption: if a high-EV immediate TAKER (>= +12c/ct) is starved
             # by unfilled passive opening makers (not closing/TP orders), cancel those opening
@@ -3437,7 +3534,7 @@ class DemoTrader:
                         continue
 
             cash_reserve = float(self.settings.safety.min_cash_reserve_dollars)
-            avail_budget = min(rem_mkt, rem_reg, rem_tot, max(balance - cash_reserve, 0.0))
+            avail_budget = min(rem_mkt, rem_reg, rem_tot, rem_evt, rem_cd, max(balance - cash_reserve, 0.0))
             if p.is_maker and eff_max_loss > avail_budget + 1e-6 and avail_budget > 0.0:
                 cost_pc = eff_limit if p.side == "bid" else max(1.0 - eff_limit, 0.01)
                 resized_cts = min(eff_contracts, int(avail_budget / cost_pc))
@@ -3445,7 +3542,14 @@ class DemoTrader:
                     eff_contracts = resized_cts
                     eff_max_loss = round(resized_cts * cost_pc, 4)
 
-            if eff_max_loss > rem_mkt + 1e-6 or eff_max_loss > rem_reg + 1e-6 or eff_max_loss > rem_tot + 1e-6 or eff_max_loss > max(balance - cash_reserve, 0.0) + 1e-6:
+            if (
+                eff_max_loss > rem_mkt + 1e-6
+                or eff_max_loss > rem_reg + 1e-6
+                or eff_max_loss > rem_tot + 1e-6
+                or eff_max_loss > rem_evt + 1e-6
+                or eff_max_loss > rem_cd + 1e-6
+                or eff_max_loss > max(balance - cash_reserve, 0.0) + 1e-6
+            ):
                 self.storage.insert_trade_decision(
                     {
                         "decision_ts": now_iso,
@@ -3469,7 +3573,13 @@ class DemoTrader:
                         "max_loss_dollars": 0.0,
                         "reason": (
                             f"Skipped after higher-EV trades consumed budget "
-                            f"(rem_region=${rem_reg:.2f}, rem_total=${rem_tot:.2f})."
+                            f"(rem_region=${rem_reg:.2f}, rem_total=${rem_tot:.2f}"
+                            + (
+                                f", rem_event=${rem_evt:.2f}, rem_city_day=${rem_cd:.2f}"
+                                if math.isfinite(rem_evt)
+                                else ""
+                            )
+                            + ")."
                         ),
                         "order_id": None,
                         "dry_run": 1 if self.dry_run else 0,
@@ -3574,6 +3684,9 @@ class DemoTrader:
                         total_exposure += actual_exp
                         exposure_by_ticker[p.market_ticker] += actual_exp
                         exposure_by_region[p.region] += actual_exp
+                        exposure_by_event[p.event_ticker] += actual_exp
+                        if p_city_day is not None:
+                            exposure_by_city_day[p_city_day] += actual_exp
                         balance = max(0.0, balance - actual_exp - actual_fee)
                         if rem_cnt > 0:
                             resting_tickers.add(p.market_ticker)
@@ -3625,6 +3738,31 @@ class DemoTrader:
                         deeper_rungs = [
                             r for r in rungs if r.level_index > 1 and abs(r.limit_price - eff_limit) >= 0.005
                         ]
+                        if self.settings.enable_diversified_maker and not is_phys_lock_bond and deeper_rungs:
+                            rem_evt_l = max(
+                                0.0,
+                                round(float(self.settings.diversified_max_event_exposure_pct) * account_equity, 2)
+                                - exposure_by_event[p.event_ticker],
+                            )
+                            rem_cd_l = (
+                                max(
+                                    0.0,
+                                    round(float(self.settings.diversified_max_city_day_exposure_pct) * account_equity, 2)
+                                    - exposure_by_city_day[p_city_day],
+                                )
+                                if p_city_day is not None
+                                else math.inf
+                            )
+                            cap_l = min(rem_evt_l, rem_cd_l)
+                            capped_rungs = []
+                            for r_l in deeper_rungs:
+                                cost_l = r_l.limit_price if r_l.side == "bid" else max(1.0 - r_l.limit_price, 0.01)
+                                max_cts_l = int(cap_l // cost_l) if cap_l > 0.0 else 0
+                                if max_cts_l >= 1:
+                                    use_cts_l = min(r_l.contracts, max_cts_l)
+                                    capped_rungs.append(replace(r_l, contracts=use_cts_l))
+                                    cap_l = max(0.0, cap_l - use_cts_l * cost_l)
+                            deeper_rungs = capped_rungs
                         if deeper_rungs:
                             existing_deeper = [
                                 ro
@@ -3652,6 +3790,9 @@ class DemoTrader:
                             total_exposure += float(l_res["exposure_delta"])
                             exposure_by_ticker[p.market_ticker] += float(l_res["exposure_delta"])
                             exposure_by_region[p.region] += float(l_res["exposure_delta"])
+                            exposure_by_event[p.event_ticker] += float(l_res["exposure_delta"])
+                            if p_city_day is not None:
+                                exposure_by_city_day[p_city_day] += float(l_res["exposure_delta"])
                             balance = max(0.0, balance - float(l_res["cash_delta"]))
                             current_resting_count += max(0, int(l_res["submitted"]) - int(l_res["filled"]))
                 else:
@@ -3659,6 +3800,9 @@ class DemoTrader:
                     total_exposure += eff_max_loss
                     exposure_by_ticker[p.market_ticker] += eff_max_loss
                     exposure_by_region[p.region] += eff_max_loss
+                    exposure_by_event[p.event_ticker] += eff_max_loss
+                    if p_city_day is not None:
+                        exposure_by_city_day[p_city_day] += eff_max_loss
                     if p.is_maker:
                         resting_tickers.add(p.market_ticker)
             except SafetyViolationError as exc:

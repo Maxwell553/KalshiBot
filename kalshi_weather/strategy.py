@@ -631,11 +631,20 @@ def evaluate_market_opportunity(
                 and cand_bid_px <= 0.97
                 and ev_scaled_bid >= 0.015
             )
+            # Refuse rain physical-lock override when a two-sided traded book disagrees with 99.5% by >20c.
+            rain_lock_book_ok = (
+                (not two_sided_book) or (0.995 - 0.5 * (bid + ask) <= 0.20 + 1e-9)
+            )
             rain_buy_ok = (
                 scaled_rain_enabled
                 and raw_model_prob_yes is not None
                 and (
-                    (obs_physically_locked and cand_bid_px <= 0.97 and ev_scaled_bid >= 0.015)
+                    (
+                        obs_physically_locked
+                        and rain_lock_book_ok
+                        and cand_bid_px <= 0.97
+                        and ev_scaled_bid >= 0.015
+                    )
                     or (
                         cand_bid_px >= 0.70
                         and raw_model_prob_yes >= 0.80

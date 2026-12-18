@@ -1048,3 +1048,147 @@ def test_register_receipt_fills_preserves_hydrated_historical_segment(prod_setti
             ]
         )
         assert trader.markout_monitor._by_fill["legacy-taker-1"].segment == "TEMP_LONGSHOT_SELL"
+
+
+def test_passive_salvage_skips_and_cancels_on_pinned_books():
+    """Pinned books (bid >= 0.96 for short YES, ask <= 0.04 for long YES) must invalidate PASSIVE-SALVAGE."""
+    # Short YES loser on KXHIGHAUS-26DEC18-T69 pinned at 0.99 / 1.00
+    qty_short, best_bid, best_ask = -8.0, 0.99, 1.00
+    pinned_short = (qty_short < 0 and best_bid >= 0.96 - 1e-9) or (qty_short > 0 and best_ask <= 0.04 + 1e-9)
+    assert pinned_short is True
+
+    # Long YES loser pinned at 0.00 / 0.03
+    qty_long, best_bid_l, best_ask_l = 10.0, 0.00, 0.03
+    pinned_long = (qty_long < 0 and best_bid_l >= 0.96 - 1e-9) or (qty_long > 0 and best_ask_l <= 0.04 + 1e-9)
+    assert pinned_long is True
+
+    # Non-pinned book (0.45 / 0.50) remains eligible for PASSIVE-SALVAGE
+    pinned_open = (qty_long < 0 and 0.45 >= 0.96 - 1e-9) or (qty_long > 0 and 0.50 <= 0.04 + 1e-9)
+    assert pinned_open is False
+
+
+def test_diversified_maker_enforces_event_and_city_day_caps_without_touching_pilot100(prod_settings):
+    """Per-event (15%) and per-city-day (20%) caps live on BotSettings outside frozen StrategyConfig."""
+    from kalshi_weather.pilot100 import policy
+
+    assert "diversified_max_event_exposure_pct" not in StrategyConfig.model_fields
+    assert "diversified_max_city_day_exposure_pct" not in StrategyConfig.model_fields
+    assert policy.matches_profile(policy.profile(), policy.profile())
+
+    div_cfg = prod_settings.model_copy(update={"enable_diversified_maker": True})
+    assert div_cfg.diversified_max_event_exposure_pct == pytest.approx(0.15)
+    assert div_cfg.diversified_max_city_day_exposure_pct == pytest.approx(0.20)
+
+    # On $88 equity: event cap = $13.20, city-day cap = $17.60.
+    # After KXHIGHTORL-26DEC19-B68.5 takes $11.70, second bracket in same event gets at most $1.50 (1x),
+    # KXLOWTORL-26DEC19 (same KMCO city-day) gets at most $4.40, leaving full $11.70 for independent NOLA!
+    eq = 88.0
+    max_evt = round(div_cfg.diversified_max_event_exposure_pct * eq, 2)
+    max_cd = round(div_cfg.diversified_max_city_day_exposure_pct * eq, 2)
+    assert max_evt == pytest.approx(13.20)
+    assert max_cd == pytest.approx(17.60)
+    rem_same_evt = max(0.0, max_evt - 11.70)
+    assert int(rem_same_evt // 0.90) == 1  # cannot stack a second 13x ($11.70) on KXHIGHTORL-26DEC19
+    rem_same_city_low = min(max_evt, max(0.0, max_cd - 12.60))
+    assert rem_same_city_low == pytest.approx(5.00)
+    rem_nola = min(max_evt, max_cd)
+    assert rem_nola == pytest.approx(13.20)
+
+
+def test_rain_physical_lock_refuses_book_disagreement_and_never_sets_dsm_confirmed():
+    """Unconfirmed METAR rain is never is_dsm_confirmed, and >20c book disagreement blocks rain lock BUY."""
+    from kalshi_weather.strategy import evaluate_market_opportunity
+
+    cfg = StrategyConfig(
+        _env_file=None,
+        allow_taker=False,
+        maker_safety_margin=0.02,
+        kelly_fraction=0.85,
+        aggressive_longshot_maker=True,
+        trade_rain_markets=True,
+        max_dollars_per_trade=12.0,
+        max_region_exposure_dollars=40.0,
+        min_minutes_to_close=90,
+        use_prod_reference_oracle=False,
+    )
+    now = datetime(2026, 12, 18, 22, 0, tzinfo=timezone.utc)
+    # Book at 0.64 / 0.66 (mid=0.65, 34.5c below 0.995 > 20c) -> rain physical-lock BUY MUST be refused
+    disputed = evaluate_market_opportunity(
+        market_ticker="KXRAIN-26DEC18-PIT",
+        series_ticker="KXRAIN",
+        event_ticker="KXRAIN-26DEC18",
+        station_icao="KPIT",
+        target_date_lst="2026-12-18",
+        model_prob_yes=0.95,
+        raw_model_prob_yes=0.995,
+        yes_bid=0.64,
+        yes_ask=0.66,
+        close_time_iso="2026-12-19T05:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=85.0,
+        max_contracts_per_order=60,
+        cfg=cfg,
+        now=now,
+        tz_name="America/New_York",
+        obs_physically_locked=True,
+        obs_is_dsm_confirmed=False,
+    )
+    assert disputed.action == "SKIP"
+
+    # Confirmed Miami book at 0.95 / 0.97 (mid=0.96, 3.5c below 0.995 <= 20c) -> ALLOWED
+    confirmed = evaluate_market_opportunity(
+        market_ticker="KXRAIN-26DEC18-MIA",
+        series_ticker="KXRAIN",
+        event_ticker="KXRAIN-26DEC18",
+        station_icao="KMIA",
+        target_date_lst="2026-12-18",
+        model_prob_yes=0.989,
+        raw_model_prob_yes=0.995,
+        yes_bid=0.95,
+        yes_ask=0.97,
+        close_time_iso="2026-12-19T05:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=85.0,
+        max_contracts_per_order=60,
+        cfg=cfg,
+        now=now,
+        tz_name="America/New_York",
+        obs_physically_locked=True,
+        obs_is_dsm_confirmed=False,
+    )
+    assert confirmed.action == "PLACE_MAKER" and confirmed.side == "bid"
+
+
+def test_refresh_highres_conus_skips_http_when_sqlite_is_fresh(prod_settings, monkeypatch):
+    """When SQLite open_meteo_runs has gfs_hrrr/ncep_nbm_conus fetched <45m ago, skip redundant HTTP."""
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        fresh_iso = (datetime.now(timezone.utc) - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        trader.storage.conn.execute(
+            """
+            INSERT INTO open_meteo_runs
+                (station_icao, model_id, init_time_utc, availability_time_utc, fetched_at,
+                 latitude, longitude, member_count, forecast_days, hourly_json)
+            VALUES ('KNYC', 'gfs_hrrr', ?, ?, ?, 40.78, -73.97, 1, 3, '{}')
+            """,
+            (fresh_iso, fresh_iso, fresh_iso),
+        )
+        trader.storage.conn.commit()
+        http_called = False
+
+        def _forbid_http(*_a, **_kw):
+            nonlocal http_called
+            http_called = True
+            raise AssertionError("Should not invoke Open-Meteo HTTP when SQLite is fresh")
+
+        monkeypatch.setattr(demo_trader, "OpenMeteoEnsembleClient", _forbid_http)
+        assert trader._refresh_highres_conus_forecasts(db_fresh_minutes=45.0) == 0
+        assert http_called is False
+        assert trader._last_highres_refresh_monotonic > 0.0

@@ -216,6 +216,12 @@ class BotSettings(BaseSettings):
     enable_diversified_maker: bool = Field(
         default=False, alias="KALSHI_ENABLE_DIVERSIFIED_MAKER"
     )
+    diversified_max_event_exposure_pct: float = Field(
+        default=0.15, gt=0.0, le=1.0, alias="KALSHI_MAX_EVENT_EXPOSURE_PCT"
+    )
+    diversified_max_city_day_exposure_pct: float = Field(
+        default=0.20, gt=0.0, le=1.0, alias="KALSHI_MAX_CITY_DAY_EXPOSURE_PCT"
+    )
     allow_live_real_world_taker: bool = Field(
         default=False, alias="KALSHI_ALLOW_LIVE_REAL_WORLD_TAKER"
     )
