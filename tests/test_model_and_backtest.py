@@ -512,6 +512,17 @@ def test_parse_metar_precip_observed() -> None:
     assert parse_metar_precip_observed("KNYC 161251Z 18008KT 5SM -RA RMK AO2 P0003 T01000090") == (True, False)
     assert parse_metar_precip_observed("KBOS 161154Z 09010KT 10SM OVC020 RMK AO2 60012 T00500044") == (False, True)
     assert parse_metar_precip_observed("KORD 161251Z 27010KT 10SM CLR RMK AO2 P0000 60000 T00101020") == (False, False)
+    # Single-tip 0.01" under ASOS maintenance ($) or snow-only (-SN) must NOT trigger 99.5% lock-in
+    assert parse_metar_precip_observed(
+        "METAR KPIT 181651Z 27010G17KT 10SM SCT014 BKN024 OVC044 02/M01 A3003 RMK AO2 SNE50 SLP188 P0001 T00221006 $"
+    ) == (False, False)
+    assert parse_metar_precip_observed(
+        "METAR KPIT 181751Z 26008G19KT 10SM -SN FEW014 BKN021 OVC047 02/M02 A3002 RMK AO2 SNB06E33B50 SLP183 P0000 60001 T00221017 $"
+    ) == (False, False)
+    # >= 0.02" even with $ or -SN still confirms measurable precip
+    assert parse_metar_precip_observed(
+        "METAR KPIT 181751Z 26008G19KT 10SM -SN RMK AO2 P0002 60003 T00221017 $"
+    ) == (True, True)
 
 
 def test_is_temp_physically_locked_prevents_premature_evening_front_lock() -> None:

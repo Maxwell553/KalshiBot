@@ -1614,3 +1614,40 @@ def test_late_complete_readback_leaves_exit_reserved(tmp_path):
         assert result.status == "uncertain_timeout" and result.exposure_blocked
         assert not result.reconciled
         assert order_transitions.awaiting_account(storage.conn, "demo")
+
+
+def test_kalshi_v2_ask_fill_with_outcome_side_no_and_action_sell_reconciles(tmp_path):
+    """Real Kalshi Production V2 ask fills return book_side='ask', outcome_side='no', side='no', action='sell'."""
+    guard = _make_guard(tmp_path)
+    exchange = FakeExchange(balance="100.00", safety_guard=guard)
+    with WeatherStorage(tmp_path / "v2_ask.sqlite") as storage:
+        # Open long YES position first
+        coid_buy, ack_buy = _submit_via_storage_and_receipts(
+            storage, exchange, side="bid", contracts=2, yes_price=0.45,
+            post_only=False, reduce_only=False, cycle_bucket="v2-buy",
+        )
+        exchange.fills[-1]["outcome_side"] = "yes"
+        r_buy = reconcile_post_submit(
+            storage, exchange, trading_env="demo", submit_ack=ack_buy, safety_guard=guard, sleep=lambda _: None
+        )
+        assert r_buy.reconciled and r_buy.audit_matched
+
+        # Reduce-only sell (book_side='ask') formatted like live Kalshi Production V2
+        coid_sell, ack_sell = _submit_via_storage_and_receipts(
+            storage, exchange, side="ask", contracts=1, yes_price=0.43,
+            post_only=False, reduce_only=True, cycle_bucket="v2-sell",
+        )
+        exchange.fills[-1]["side"] = "no"
+        exchange.fills[-1]["outcome_side"] = "no"
+        exchange.fills[-1]["action"] = "sell"
+        r_sell = reconcile_post_submit(
+            storage, exchange, trading_env="demo", submit_ack=ack_sell, safety_guard=guard, sleep=lambda _: None
+        )
+        assert r_sell.reconciled and not r_sell.exposure_blocked and r_sell.audit_matched
+
+        # Corrupted outcome_side conflicting with book_side must still fail closed
+        exchange.fills[-1]["outcome_side"] = "yes"
+        r_bad = reconcile_post_submit(
+            storage, exchange, trading_env="demo", client_order_id=coid_sell, safety_guard=guard, sleep=lambda _: None
+        )
+        assert not r_bad.reconciled and r_bad.exposure_blocked and r_bad.status == "uncertain_mismatch"

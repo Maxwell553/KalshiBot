@@ -216,6 +216,18 @@ class BotSettings(BaseSettings):
     enable_diversified_maker: bool = Field(
         default=False, alias="KALSHI_ENABLE_DIVERSIFIED_MAKER"
     )
+    allow_live_real_world_taker: bool = Field(
+        default=False, alias="KALSHI_ALLOW_LIVE_REAL_WORLD_TAKER"
+    )
+    d0_max_obs_age_minutes: int = Field(
+        default=20, ge=0, alias="KALSHI_D0_MAX_OBS_AGE_MINUTES"
+    )
+    mid_lookback_minutes: int = Field(
+        default=30, ge=0, alias="KALSHI_MID_LOOKBACK_MINUTES"
+    )
+    autoexit_cooldown_minutes: int = Field(
+        default=30, ge=0, alias="KALSHI_AUTOEXIT_COOLDOWN_MINUTES"
+    )
     # API base URLs
     trading_base_url: str = Field(
         default=DEFAULT_DEMO_TRADING_BASE_URL,

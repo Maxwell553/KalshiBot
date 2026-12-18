@@ -182,9 +182,13 @@ def evaluate_market_opportunity(
     yes_bid_size: float | None = None,
     yes_ask_size: float | None = None,
     prev_mid_price: float | None = None,
+    window_min_mid_price: float | None = None,
+    window_max_mid_price: float | None = None,
     obs_is_dsm_confirmed: bool = False,
     max_clip_contracts: int | None = None,
     allow_real_world_taker: bool = False,
+    latest_obs_age_minutes: float | None = None,
+    max_d0_obs_age_minutes: float | None = None,
 ) -> TradeProposal:
     """Evaluate one market and return a fully auditable `TradeProposal`."""
     region = get_station_region(station_icao)
@@ -283,6 +287,26 @@ def evaluate_market_opportunity(
                     return _skip(
                         f"Same-day post-cutoff ({target_date_lst} in {tz_name}) without live ASOS physical lock-in."
                     )
+                # Same-day (D0) post-cutoff observation-freshness guard: refuse passive D0 temperature
+                # entries when the station's newest observation is stale beyond the configured limit
+                # (prevents quoting stale hourly METARs during active afternoon heating/cooling surges).
+                if (
+                    series_ticker.startswith(("KXHIGH", "KXLOWT"))
+                    and not has_tight_prod
+                    and not obs_physically_locked
+                    and max_d0_obs_age_minutes is not None
+                    and max_d0_obs_age_minutes > 0
+                ):
+                    if latest_obs_age_minutes is None or latest_obs_age_minutes > max_d0_obs_age_minutes:
+                        age_desc = (
+                            "missing"
+                            if latest_obs_age_minutes is None
+                            else f"{latest_obs_age_minutes:.1f}m"
+                        )
+                        return _skip(
+                            f"Stale D0 station observation for {station_icao} "
+                            f"({age_desc} > {max_d0_obs_age_minutes:.0f}m freshness limit)."
+                        )
                 same_day_confirmed_only = True
         except Exception:
             pass
@@ -401,7 +425,19 @@ def evaluate_market_opportunity(
                     req_t_buy = max(cfg.taker_safety_margin, 0.10 if book_spread > 0.12 else 0.08)
                 else:
                     req_t_buy = cfg.taker_safety_margin
-                if ev_t_bid >= req_t_buy:
+                raw_t_buy_ok = True
+                if is_real_world_mode and allow_real_world_taker and raw_model_prob_yes is not None:
+                    raw_ev_t_bid = net_ev_per_contract(
+                        model_prob_yes=raw_model_prob_yes,
+                        yes_price=ask,
+                        side="bid",
+                        contracts=1,
+                        is_maker=False,
+                        fee_type=fee_type,
+                        fee_multiplier=fee_multiplier,
+                    )
+                    raw_t_buy_ok = raw_ev_t_bid >= req_t_buy
+                if ev_t_bid >= req_t_buy and raw_t_buy_ok:
                     # Prioritize confirmed immediate +EV TAKER when backed by physical lock-in,
                     # explicit reference book, or huge (>=10c) immediate post-spread net EV.
                     priority = (
@@ -438,7 +474,19 @@ def evaluate_market_opportunity(
                     req_t_sell = max(cfg.taker_safety_margin, 0.10 if book_spread > 0.12 else 0.08)
                 else:
                     req_t_sell = cfg.taker_safety_margin
-                if ev_t_ask >= req_t_sell:
+                raw_t_sell_ok = True
+                if is_real_world_mode and allow_real_world_taker and raw_model_prob_yes is not None:
+                    raw_ev_t_ask = net_ev_per_contract(
+                        model_prob_yes=raw_model_prob_yes,
+                        yes_price=bid,
+                        side="ask",
+                        contracts=1,
+                        is_maker=False,
+                        fee_type=fee_type,
+                        fee_multiplier=fee_multiplier,
+                    )
+                    raw_t_sell_ok = raw_ev_t_ask >= req_t_sell
+                if ev_t_ask >= req_t_sell and raw_t_sell_ok:
                     priority = (
                         (10.0 + ev_t_ask)
                         if (has_tight_prod or obs_physically_locked or ev_t_ask >= 0.10)
@@ -459,20 +507,32 @@ def evaluate_market_opportunity(
 
     # Anti-toxic microstructure guards (verified to add +6% to +11% ROI out-of-sample across H1/H2):
     # - `mid_delta`: avoid stepping in front of informed momentum moves (> +1c for SELL, < -1c for BUY)
+    #   using both single-cycle delta and (when provided) the rolling lookback window min/max baseline
+    #   so multi-cycle breakouts (`0.00/0.01 -> 0.02/0.03 -> 0.04/0.11`) are caught even across restarts.
     # - `book_imbalance`: avoid selling into overwhelming bid pressure (> +0.30) or buying into ask pressure (< -0.30)
     cur_mid_full = 0.5 * (bid + ask) if two_sided_book else None
-    mid_delta = (
+    single_mid_delta = (
         (cur_mid_full - prev_mid_price)
         if (cur_mid_full is not None and prev_mid_price is not None)
         else 0.0
+    )
+    sell_mid_delta = (
+        max(single_mid_delta, cur_mid_full - window_min_mid_price)
+        if (cur_mid_full is not None and window_min_mid_price is not None)
+        else single_mid_delta
+    )
+    buy_mid_delta = (
+        min(single_mid_delta, cur_mid_full - window_max_mid_price)
+        if (cur_mid_full is not None and window_max_mid_price is not None)
+        else single_mid_delta
     )
     if yes_bid_size is not None and yes_ask_size is not None and (yes_bid_size + yes_ask_size) > 0:
         book_imb = (float(yes_bid_size) - float(yes_ask_size)) / (float(yes_bid_size) + float(yes_ask_size))
     else:
         book_imb = 0.0
 
-    anti_tox_sell_ok = (not is_real_world_mode) or (mid_delta <= 0.0101 and book_imb <= 0.30)
-    anti_tox_buy_ok = (not is_real_world_mode) or (mid_delta >= -0.0101 and book_imb >= -0.30)
+    anti_tox_sell_ok = (not is_real_world_mode) or (sell_mid_delta <= 0.0101 and book_imb <= 0.30)
+    anti_tox_buy_ok = (not is_real_world_mode) or (buy_mid_delta >= -0.0101 and book_imb >= -0.30)
 
     # Metric-aware wide-spread passive SELL YES (BUY NO) longshot overround parameters
     # (verified positive in both H1 & H2 on real Kalshi Production with p < 0.01 city-day CI):

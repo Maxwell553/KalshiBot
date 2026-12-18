@@ -296,8 +296,13 @@ class ObservationIndex:
             t_exact, max6, min6 = parse_metar_exact_temps_f(raw_s)
             has_1h_rain, has_6h_rain = parse_metar_precip_observed(raw_s)
             # A rolling accumulation just after midnight can belong to yesterday.
+            # When raw METAR remarks are present (`RMK`), trust `parse_metar_precip_observed`
+            # (which enforces `>= 0.02"` under ASOS `$` maintenance or snow-only conditions)
+            # instead of letting raw `p1h == 0.254mm` bypass that guard.
+            has_rmk = bool(raw_s and "RMK" in raw_s)
             if obs_dt >= start_dt + timedelta(hours=1) and (
-                has_1h_rain or (p1h is not None and math.isfinite(p1h) and p1h >= 0.254)
+                has_1h_rain
+                or (not has_rmk and p1h is not None and math.isfinite(p1h) and p1h >= 0.254)
             ):
                 rained = True
 

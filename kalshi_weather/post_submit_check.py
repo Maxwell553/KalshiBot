@@ -204,13 +204,21 @@ def _validate_and_normalize_fills(
         book_side = f.get("book_side")
         side = f.get("side")
         action = f.get("action")
+        v1_side_ok = (book_side == "bid") == ((side == "yes") == (action == "buy"))
+        outcome_side = f.get("outcome_side")
+        v2_side_ok = (
+            outcome_side in ("yes", "no")
+            and outcome_side == side
+            and (book_side == "bid") == (outcome_side == "yes")
+            and (book_side == "bid") == (action == "buy")
+        )
         if (
             oid is None
             or tk is None
             or book_side not in ("bid", "ask")
             or side not in ("yes", "no")
             or action not in ("buy", "sell")
-            or (book_side == "bid") != ((side == "yes") == (action == "buy"))
+            or not (v1_side_ok or v2_side_ok)
             or type(f.get("is_taker")) is not bool
         ):
             raise _ReceiptMismatchError(f"Invalid fill receipt fields for {fid}")

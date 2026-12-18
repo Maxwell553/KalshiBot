@@ -51,7 +51,15 @@ def _body(row, seen):
     _check(0 < px < 1)
     if "side" in row and "action" in row:
         _check(row["side"] in ("yes", "no") and row["action"] in ("buy", "sell"))
-        _check((row["book_side"] == "bid") == ((row["side"] == "yes") == (row["action"] == "buy")))
+        v1_ok = (row["book_side"] == "bid") == ((row["side"] == "yes") == (row["action"] == "buy"))
+        out_side = row.get("outcome_side")
+        v2_ok = (
+            out_side in ("yes", "no")
+            and out_side == row["side"]
+            and (row["book_side"] == "bid") == (out_side == "yes")
+            and (row["book_side"] == "bid") == (row["action"] == "buy")
+        )
+        _check(v1_ok or v2_ok)
     if "no_price_dollars" in row:
         _check(px + _money(row["no_price_dollars"]) == 1)
     for field in ("maker_fees_dollars", "taker_fees_dollars"):

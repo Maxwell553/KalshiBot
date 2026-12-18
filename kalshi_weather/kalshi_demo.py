@@ -114,7 +114,7 @@ class KalshiDemoClient:
         private_key_path: Path | str,
         safety_guard: SafetyGuard,
         timeout_seconds: float = 20.0,
-        min_request_interval_seconds: float = 0.14,
+        min_request_interval_seconds: float = 0.20,
     ) -> None:
         # HARD SAFETY CHECK: enforce demo host lock (or verified two-key production lock)
         safety_guard.assert_venue(trading_base_url)

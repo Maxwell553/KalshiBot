@@ -58,6 +58,9 @@ def _amount(row, field):
 class PilotTrader(DemoTrader):
     """Use the existing pricing, intent, safety, order and reconciliation paths on demo only."""
     settlement_only = True
+    # Preserve frozen pilot100 lockbox / cutoff replay invariants independently of live guards.
+    _enforce_d0_obs_freshness = False
+    _enforce_rolling_mid_window = False
     # Local refresh-to-dispatch budget. Network and matching latency are additional.
     refresh_budget_seconds = 2.0
 

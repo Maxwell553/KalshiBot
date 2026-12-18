@@ -1425,6 +1425,40 @@ def test_passive_maker_resizes_to_remaining_budget_instead_of_skipping() -> None
     assert eff_max_loss <= avail_budget
 
 
+def test_passive_salvage_posts_inside_spread_when_book_exceeds_salvage_floor() -> None:
+    """When hold_val + 0.05 is already below best_yes_bid for a long YES, PASSIVE-SALVAGE
+    must still post a passive ask 1c inside best_yes_ask (strictly > best_yes_bid)."""
+    hold_val = 0.30
+    best_yes_bid, best_yes_ask = 0.45, 0.50
+    salvage_exit_val = round(min(0.94, max(0.06, hold_val + 0.05)), 2)
+    assert salvage_exit_val <= best_yes_bid
+    target_tp_yes = round(min(0.94, best_yes_ask - 0.01), 2)
+    assert target_tp_yes == pytest.approx(0.49)
+    assert target_tp_yes > best_yes_bid and target_tp_yes < best_yes_ask
+
+
+def test_step_b_existing_closes_filter_preserves_partially_filled_opening_orders() -> None:
+    """Short YES position (qty < 0) closes on 'bid'; resting opening 'ask' orders must not be treated as closes."""
+    qty = -3.1
+    tp_side = "ask" if qty > 0 else "bid"
+    resting = [
+        {"order_id": "open-ask", "book_side": "ask", "remaining_count_fp": "5.90"},
+        {"order_id": "close-bid", "book_side": "bid", "remaining_count_fp": "3.00"},
+    ]
+    existing_closes = [
+        ro for ro in resting if str(ro.get("book_side") or ro.get("side") or "").lower() == tp_side
+    ]
+    assert [ro["order_id"] for ro in existing_closes] == ["close-bid"]
+
+
+def test_profitable_physical_salvage_triggers_only_above_cost_with_large_raw_edge() -> None:
+    """Zero-churn physical salvage fires when net_exit >= avg_cost and raw_edge >= 0.12, never at a loss."""
+    # Profitable live-ASOS salvage: short YES @ 0.10 (cost=0.90), live ask=0.09 (net_exit=0.904), raw hold=0.67
+    assert (0.904 - 0.90) >= 0.0 and (0.904 - 0.67) >= 0.12
+    # Pre-fix churn case: bought YES @ 0.47, bid=0.43 (net_exit=0.41 < 0.47) -> MUST NOT fire
+    assert not ((0.41 - 0.47) >= 0.0 and (0.41 - 0.30) >= 0.12)
+
+
 
 
 

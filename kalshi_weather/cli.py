@@ -241,7 +241,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_lt.add_argument(
         "--full-strategy",
         action="store_true",
-        help="Opt into DemoTrader-equivalent full strategy (maker+taker, all price bands) while keeping all hard safety guards, clock sync, and risk caps.",
+        help="Opt into DemoTrader-equivalent full maker strategy (all price bands, active exits) while keeping all hard safety guards, clock sync, and risk caps. Real-world taker entries remain disabled unless --allow-real-world-taker is also passed.",
+    )
+    p_lt.add_argument(
+        "--allow-real-world-taker",
+        action="store_true",
+        help="Explicitly opt into real-world taker entries under --full-strategy (disabled by default).",
     )
 
     # live-smoke-test (Production preflight + optional $0.01 1-contract order/cancel round-trip)
@@ -652,6 +657,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 verify_clock=not args.skip_clock_check,
                 full_strategy=args.full_strategy,
+                allow_real_world_taker=args.allow_real_world_taker,
             ) as trader:
                 if args.loop:
                     trader.run_loop(interval_minutes=args.interval_minutes)

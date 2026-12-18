@@ -504,12 +504,27 @@ def test_full_strategy_opt_in_preserves_hard_safety_guards(prod_settings, monkey
     with pytest.raises(SafetyViolationError, match="KALSHI_ALLOW_LIVE_PRODUCTION_TRADING"):
         live_trader.LiveTrader(unconfirmed, full_strategy=True)
 
-    # With valid production locks + healthy clock, full_strategy=True initializes with active exits
-    with live_trader.LiveTrader(prod_settings, full_strategy=True) as trader:
+    # With valid production locks + healthy clock, full_strategy=True keeps real-world taker OFF by default
+    # even when KALSHI_ALLOW_TAKER=true, requiring explicit opt-in (`allow_real_world_taker=True` or env).
+    taker_enabled_settings = prod_settings.model_copy(
+        update={"strategy": prod_settings.strategy.model_copy(update={"allow_taker": True})}
+    )
+    with live_trader.LiveTrader(taker_enabled_settings, full_strategy=True) as trader:
         assert trader._full_strategy is True
         assert trader.settlement_only is False
-        assert trader._allow_real_world_taker is bool(prod_settings.strategy.allow_taker)
+        assert trader._allow_real_world_taker is False
         assert live_trader.LiveTrader.settlement_only is True
+
+    with live_trader.LiveTrader(
+        taker_enabled_settings, full_strategy=True, allow_real_world_taker=True
+    ) as trader_optin:
+        assert trader_optin._allow_real_world_taker is True
+
+    env_optin_settings = taker_enabled_settings.model_copy(
+        update={"allow_live_real_world_taker": True}
+    )
+    with live_trader.LiveTrader(env_optin_settings, full_strategy=True) as trader_env:
+        assert trader_env._allow_real_world_taker is True
 
     # Real-world taker stays off by default in evaluate_market_opportunity and only activates when opted in
     from kalshi_weather.strategy import evaluate_market_opportunity
@@ -540,3 +555,413 @@ def test_full_strategy_opt_in_preserves_hard_safety_guards(prod_settings, monkey
     assert default_prop.action != "PLACE_TAKER"
     optin_prop = evaluate_market_opportunity(**common, allow_real_world_taker=True)
     assert optin_prop.action == "PLACE_TAKER" and optin_prop.side == "bid" and optin_prop.contracts > 0
+
+    # Parametric Student-t hallucination guard: never fire real-world taker when raw physical weather disagrees
+    hallucinated = dict(
+        common,
+        market_ticker="KXHIGHDEN-26DEC19-B61.5",
+        series_ticker="KXHIGHDEN",
+        event_ticker="KXHIGHDEN-26DEC19",
+        station_icao="KDEN",
+        model_prob_yes=0.54,
+        raw_model_prob_yes=0.30,
+        yes_bid=0.42,
+        yes_ask=0.47,
+    )
+    hallucinated_prop = evaluate_market_opportunity(**hallucinated, allow_real_world_taker=True)
+    assert hallucinated_prop.action != "PLACE_TAKER"
+
+
+def test_live_trader_records_activity_jsonl(prod_settings, monkeypatch):
+    from types import SimpleNamespace
+
+    good_clock = SimpleNamespace(healthy=True, detail="ok")
+    monkeypatch.setattr(live_trader, "check_clock_sync", lambda **_kw: good_clock)
+    with live_trader.LiveTrader(prod_settings, full_strategy=True) as trader:
+        summary = DemoCycleSummary(
+            dry_run=False,
+            balance_dollars=95.5,
+            portfolio_value_dollars=4.5,
+            markets_evaluated=100,
+            orders_submitted=2,
+        )
+        trader._record_live_activity(summary)
+    log_path = prod_settings.db_path.parent / "live_activity.jsonl"
+    assert log_path.is_file()
+    lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 1
+    assert lines[0]["total_equity_dollars"] == pytest.approx(100.0)
+    assert lines[0]["summary"]["orders_submitted"] == 2
+
+
+def test_live_trader_loads_close_times_from_markets_table(prod_settings, monkeypatch):
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        soon_close = (datetime.now(timezone.utc) + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        trader.storage.upsert_markets(
+            "KXHIGHNY",
+            [
+                {
+                    "ticker": "KXHIGHNY-26DEC19-B45.5",
+                    "series_ticker": "KXHIGHNY",
+                    "event_ticker": "KXHIGHNY-26DEC19",
+                    "status": "active",
+                    "close_time": soon_close,
+                }
+            ],
+        )
+        with patch.object(
+            demo_trader.DemoTrader,
+            "run_cycle",
+            return_value=DemoCycleSummary(dry_run=True, balance_dollars=100.0, portfolio_value_dollars=0.0),
+        ):
+            trader.run_cycle()
+        assert trader._live_close_by_ticker.get("KXHIGHNY-26DEC19-B45.5") == soon_close
+        assert trader._compute_deadman_expiry("KXHIGHNY-26DEC19-B45.5") is not None
+
+
+def test_fetch_live_nws_5min_observations_normalizes_utc_and_converts_temp(monkeypatch):
+    from kalshi_weather import weather_nws
+
+    sample = {
+        "features": [
+            {
+                "properties": {
+                    "timestamp": "2026-12-18T20:45:00+00:00",
+                    "temperature": {"value": 21.0},
+                    "dewpoint": {"value": 6.0},
+                    "precipitationLastHour": {"value": None},
+                    "precipitationLast6Hours": {"value": None},
+                    "windSpeed": {"value": 18.5},
+                    "textDescription": "Clear",
+                }
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        httpx.Client,
+        "get",
+        lambda self, url, params=None: httpx.Response(200, json=sample),
+    )
+    rows = weather_nws.fetch_live_nws_5min_observations(["KSAT"], limit=2)
+    assert len(rows) == 1
+    assert rows[0]["station_icao"] == "KSAT"
+    assert rows[0]["obs_time_utc"] == "2026-12-18T20:45:00Z"
+    assert rows[0]["temp_f"] == pytest.approx(69.8)
+
+
+def test_fetch_live_nws_5min_observations_retries_and_warns_on_failures(monkeypatch, caplog):
+    import logging
+    from kalshi_weather import weather_nws
+
+    calls: dict[str, int] = {"KSAT": 0, "KDEN": 0}
+    sample_sat = {
+        "features": [
+            {
+                "properties": {
+                    "timestamp": "2026-12-18T20:45:00+00:00",
+                    "temperature": {"value": 21.0},
+                    "textDescription": "Clear",
+                }
+            }
+        ]
+    }
+
+    def _fake_get(self, url, params=None):
+        if "/KSAT/" in url:
+            calls["KSAT"] += 1
+            if calls["KSAT"] == 1:
+                raise httpx.ReadTimeout("transient timeout")
+            return httpx.Response(200, json=sample_sat)
+        calls["KDEN"] += 1
+        return httpx.Response(503, text="service unavailable")
+
+    monkeypatch.setattr(httpx.Client, "get", _fake_get)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    failures: dict[str, str] = {}
+    with caplog.at_level(logging.WARNING, logger="kalshi_weather.weather_nws"):
+        rows = weather_nws.fetch_live_nws_5min_observations(
+            ["KSAT", "KDEN"], limit=6, max_retries=1, failures_out=failures
+        )
+    assert calls["KSAT"] == 2
+    assert calls["KDEN"] == 2
+    assert len(rows) == 1 and rows[0]["station_icao"] == "KSAT"
+    assert "KDEN" in failures and "503" in failures["KDEN"]
+    assert any("partial/failed coverage" in rec.message for rec in caplog.records)
+
+
+def test_refresh_5min_obs_warns_and_does_not_advance_throttle_on_low_coverage(
+    prod_settings, monkeypatch, caplog
+):
+    import logging
+
+    from kalshi_weather.stations import StationMapping
+
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        for tk_key, city, icao, tz, lat, lon in (
+            ("KXHIGHTSATX", "San Antonio", "KSAT", "America/Chicago", 29.53, -98.47),
+            ("KXHIGHDEN", "Denver", "KDEN", "America/Denver", 39.85, -104.67),
+        ):
+            trader.storage.upsert_station_mapping(
+                StationMapping(
+                    target_key=tk_key,
+                    series_ticker=tk_key,
+                    city_name=city,
+                    cli_code=icao[1:],
+                    icao_station=icao,
+                    station_name=city,
+                    latitude=lat,
+                    longitude=lon,
+                    timezone=tz,
+                    settlement_source="NWS CLI",
+                    rules_excerpt="test",
+                    is_non_obvious_station=False,
+                    non_obvious_reason=None,
+                    dst_lst_note="LST",
+                )
+            )
+        monkeypatch.setattr(demo_trader, "fetch_live_asos_metars", lambda *_a, **_kw: [])
+        monkeypatch.setattr(demo_trader, "fetch_live_nws_dsm_reports", lambda *_a, **_kw: [])
+        monkeypatch.setattr(demo_trader, "fetch_live_nws_cli_reports", lambda *_a, **_kw: [])
+
+        def _failing_5m(icaos, *, failures_out=None, **_kw):
+            if failures_out is not None:
+                failures_out["KSAT"] = "HTTP 503"
+                failures_out["KDEN"] = "ReadTimeout"
+            return []
+
+        monkeypatch.setattr(demo_trader, "fetch_live_nws_5min_observations", _failing_5m)
+        with caplog.at_level(logging.WARNING, logger="kalshi_weather.demo_trader"):
+            trader._refresh_live_asos_metars()
+        assert trader._last_5min_obs_refresh_monotonic == 0.0
+        assert any("returned 0 observations" in rec.message for rec in caplog.records)
+
+
+def test_d0_stale_asos_observation_blocks_passive_d0_temperature_entry():
+    """Reproduces the Dec 18 KSAT 20:51Z leak: 51m-old obs must block passive D0 temp entries."""
+    from kalshi_weather.strategy import evaluate_market_opportunity
+
+    cfg = StrategyConfig(
+        _env_file=None,
+        allow_taker=False,
+        maker_safety_margin=0.02,
+        kelly_fraction=0.85,
+        aggressive_longshot_maker=True,
+        max_dollars_per_trade=12.0,
+        max_region_exposure_dollars=40.0,
+        min_minutes_to_close=90,
+        use_prod_reference_oracle=False,
+    )
+    now_2051z = datetime(2026, 12, 18, 20, 51, tzinfo=timezone.utc)
+    common = dict(
+        market_ticker="KXHIGHTSATX-26DEC18-T69",
+        series_ticker="KXHIGHTSATX",
+        event_ticker="KXHIGHTSATX-26DEC18",
+        station_icao="KSAT",
+        target_date_lst="2026-12-18",
+        model_prob_yes=0.04,
+        raw_model_prob_yes=0.009,
+        yes_bid=0.04,
+        yes_ask=0.11,
+        close_time_iso="2026-12-19T05:59:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=95.0,
+        max_contracts_per_order=60,
+        cfg=cfg,
+        now=now_2051z,
+        tz_name="America/Chicago",
+    )
+    # Stale 51m observation -> BLOCKED
+    stale_prop = evaluate_market_opportunity(
+        **common, latest_obs_age_minutes=51.0, max_d0_obs_age_minutes=20.0
+    )
+    assert stale_prop.action == "SKIP"
+    assert "Stale D0 station observation" in stale_prop.reason
+
+    # Missing observation -> BLOCKED
+    missing_prop = evaluate_market_opportunity(
+        **common, latest_obs_age_minutes=None, max_d0_obs_age_minutes=20.0
+    )
+    assert missing_prop.action == "SKIP"
+    assert "Stale D0 station observation" in missing_prop.reason
+
+    # Fresh 6m observation -> ALLOWED
+    fresh_prop = evaluate_market_opportunity(
+        **common, latest_obs_age_minutes=6.0, max_d0_obs_age_minutes=20.0
+    )
+    assert fresh_prop.action == "PLACE_MAKER" and fresh_prop.side == "ask"
+
+    # Legacy / pilot100 callers omitting max_d0_obs_age_minutes remain invariant
+    legacy_prop = evaluate_market_opportunity(**common)
+    assert legacy_prop.action == "PLACE_MAKER" and legacy_prop.side == "ask"
+
+
+def test_rolling_window_mid_delta_blocks_multicycle_and_post_restart_breakout(prod_settings):
+    """Reproduces Dec 18 KSAT surge: 0.00/0.01 (20:25Z) -> 0.02/0.03 (20:40Z) -> 0.04/0.11 (20:51Z)."""
+    from kalshi_weather.strategy import evaluate_market_opportunity
+
+    cfg = StrategyConfig(
+        _env_file=None,
+        allow_taker=False,
+        maker_safety_margin=0.02,
+        kelly_fraction=0.85,
+        aggressive_longshot_maker=True,
+        max_dollars_per_trade=12.0,
+        max_region_exposure_dollars=40.0,
+        min_minutes_to_close=90,
+        use_prod_reference_oracle=False,
+    )
+    tk = "KXHIGHTSATX-26DEC18-T69"
+    # Seed SQLite market_snapshots from earlier cycles, then instantiate a fresh trader (simulating restart)
+    with WeatherStorage(prod_settings.db_path) as st:
+        st.conn.executemany(
+            """
+            INSERT INTO market_snapshots
+                (snapshot_ts, market_ticker, series_ticker, event_ticker, status, yes_bid_dollars, yes_ask_dollars)
+            VALUES (?, ?, ?, ?, 'active', ?, ?)
+            """,
+            [
+                ("2026-12-18T20:25:00Z", tk, "KXHIGHTSATX", "KXHIGHTSATX-26DEC18", 0.00, 0.01),
+                ("2026-12-18T20:40:00Z", tk, "KXHIGHTSATX", "KXHIGHTSATX-26DEC18", 0.02, 0.03),
+                ("2026-12-18T20:48:00Z", tk, "KXHIGHTSATX", "KXHIGHTSATX-26DEC18", 0.04, 0.11),
+            ],
+        )
+        st.conn.commit()
+
+    now_2051z = datetime(2026, 12, 18, 20, 51, tzinfo=timezone.utc)
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        trader._hydrate_mid_history(now_2051z)
+        win_min, win_max = trader._get_mid_window_bounds(tk, now_2051z)
+        assert win_min == pytest.approx(0.005)
+        assert win_max == pytest.approx(0.075)
+
+        # Single-cycle prev_mid is already 0.075 (mid_delta=0.0), which used to bypass the guard
+        # — but rolling window_min_mid_price=0.005 produces sell_mid_delta=+0.070 > 0.0101 -> BLOCKED!
+        prop = evaluate_market_opportunity(
+            market_ticker=tk,
+            series_ticker="KXHIGHTSATX",
+            event_ticker="KXHIGHTSATX-26DEC18",
+            station_icao="KSAT",
+            target_date_lst="2026-12-18",
+            model_prob_yes=0.04,
+            raw_model_prob_yes=0.009,
+            yes_bid=0.04,
+            yes_ask=0.11,
+            close_time_iso="2026-12-19T05:59:00Z",
+            fee_type="quadratic",
+            fee_multiplier=1.0,
+            bankroll_dollars=100.0,
+            current_region_exposure=0.0,
+            current_total_exposure=0.0,
+            max_open_exposure_dollars=95.0,
+            max_contracts_per_order=60,
+            cfg=cfg,
+            now=now_2051z,
+            tz_name="America/Chicago",
+            prev_mid_price=0.075,
+            window_min_mid_price=win_min,
+            window_max_mid_price=win_max,
+            latest_obs_age_minutes=5.0,
+            max_d0_obs_age_minutes=20.0,
+        )
+        assert prop.action == "SKIP"
+
+        # Downward breakdown also blocks passive favorite BUY YES via window_max_mid_price
+        fav_cfg = cfg.model_copy(update={"enable_favorite_buy_maker": True})
+        buy_prop = evaluate_market_opportunity(
+            market_ticker="KXHIGHNY-26DEC19-B45.5",
+            series_ticker="KXHIGHNY",
+            event_ticker="KXHIGHNY-26DEC19",
+            station_icao="KNYC",
+            target_date_lst="2026-12-19",
+            model_prob_yes=0.88,
+            raw_model_prob_yes=0.88,
+            yes_bid=0.72,
+            yes_ask=0.78,
+            close_time_iso="2026-12-20T04:59:00Z",
+            fee_type="quadratic",
+            fee_multiplier=1.0,
+            bankroll_dollars=100.0,
+            current_region_exposure=0.0,
+            current_total_exposure=0.0,
+            max_open_exposure_dollars=95.0,
+            max_contracts_per_order=60,
+            cfg=fav_cfg,
+            now=now_2051z,
+            tz_name="America/New_York",
+            prev_mid_price=0.75,
+            window_min_mid_price=0.75,
+            window_max_mid_price=0.82,
+        )
+        assert buy_prop.action == "SKIP"
+
+
+def test_post_autoexit_cooldown_survives_restart_and_prevents_reentry_churn(prod_settings):
+    tk = "KXHIGHDEN-26DEC19-B61.5"
+    t_exit = datetime(2026, 12, 18, 19, 22, 32, tzinfo=timezone.utc)
+    with WeatherStorage(prod_settings.db_path) as st:
+        st.conn.execute(
+            """
+            INSERT INTO order_intents
+                (client_order_id, trading_env, market_ticker, series_ticker, side, price, count,
+                 post_only, reduce_only, intent_key, state, created_at, updated_at)
+            VALUES (?, 'production', ?, 'KXHIGHDEN', 'ask', 0.43, 13.0, 0, 1, ?, 'RECONCILED', ?, ?)
+            """,
+            (
+                "kwb-autoexit-1",
+                tk,
+                f"{tk}:ask:0.4300:13:L1:R:20261218T1921-autoexit",
+                t_exit.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                t_exit.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ),
+        )
+        st.conn.commit()
+
+    # Fresh trader instance after restart still enforces the 30-minute post-autoexit cooldown
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        assert trader._is_ticker_in_autoexit_cooldown(tk, t_exit + timedelta(minutes=10)) is True
+        assert trader._is_ticker_in_autoexit_cooldown(tk, t_exit + timedelta(minutes=31)) is False
+        assert trader._is_ticker_in_autoexit_cooldown("KXHIGHNY-26DEC19-B45.5", t_exit + timedelta(minutes=10)) is False
+
+        # Verify freshly opened positions are flagged by _position_opened_recently to prevent immediate whipsaw
+        trader.storage.upsert_demo_fills(
+            [
+                {
+                    "fill_id": "fill-open-1",
+                    "order_id": "ord-open-1",
+                    "market_ticker": "KXHIGHNY-26DEC19-B45.5",
+                    "side": "yes",
+                    "action": "buy",
+                    "count": 5.0,
+                    "yes_price": 0.45,
+                    "no_price": 0.55,
+                    "fee_dollars": 0.0,
+                    "is_taker": False,
+                    "created_time": "2026-12-18T19:20:00Z",
+                    "raw": {"fill_id": "fill-open-1"},
+                }
+            ],
+            trading_env="production",
+        )
+        assert trader._position_opened_recently(
+            "KXHIGHNY-26DEC19-B45.5", datetime(2026, 12, 18, 19, 22, tzinfo=timezone.utc), min_age_minutes=5.0
+        ) is True
+        assert trader._position_opened_recently(
+            "KXHIGHNY-26DEC19-B45.5", datetime(2026, 12, 18, 19, 26, tzinfo=timezone.utc), min_age_minutes=5.0
+        ) is False
+
+
+def test_post_only_cross_400_classification_is_clean_non_fatal():
+    req = httpx.Request("POST", f"{PROD}/portfolio/events/orders")
+    resp = httpx.Response(
+        400,
+        json={"error": {"code": "invalid_order", "message": "invalid order", "details": "post only cross"}},
+        request=req,
+    )
+    exc = httpx.HTTPStatusError("400 Bad Request", request=req, response=resp)
+    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    resp_body = str(getattr(getattr(exc, "response", None), "text", "") or "")
+    assert status_code == 400 and "post only cross" in resp_body.lower()

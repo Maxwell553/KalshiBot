@@ -12,6 +12,8 @@ Strictly isolated from `demo-trade` / `DemoTrader`:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
+import json
 import logging
 import os
 import signal
@@ -115,8 +117,14 @@ class LiveTrader(DemoTrader):
         verify_clock: bool = True,
         alerts: AlertDispatcher | None = None,
         full_strategy: bool = False,
+        allow_real_world_taker: bool = False,
     ) -> None:
-        if type(dry_run) is not bool or type(full_strategy) is not bool or (not dry_run and verify_clock is not True):
+        if (
+            type(dry_run) is not bool
+            or type(full_strategy) is not bool
+            or type(allow_real_world_taker) is not bool
+            or (not dry_run and verify_clock is not True)
+        ):
             raise SafetyViolationError("Live pilot requires clock sync and an explicit execution mode")
         self._verify_clock = verify_clock
         self._full_strategy = full_strategy
@@ -130,7 +138,11 @@ class LiveTrader(DemoTrader):
         super().__init__(settings, dry_run=dry_run, calibration=calibration)
         if full_strategy:
             self.settlement_only = False
-            self._allow_real_world_taker = bool(settings.strategy.allow_taker)
+            # Keep real-world taker entries disabled by default even in full_strategy mode;
+            # require an explicit opt-in flag (`allow_real_world_taker=True` or
+            # `KALSHI_ALLOW_LIVE_REAL_WORLD_TAKER=true`) in addition to `KALSHI_ALLOW_TAKER=true`.
+            explicit_rw_taker = bool(allow_real_world_taker or settings.allow_live_real_world_taker)
+            self._allow_real_world_taker = bool(explicit_rw_taker and settings.strategy.allow_taker)
         self.alerts = alerts or AlertDispatcher(AlertConfig.from_env())
         self._live_close_by_ticker: dict[str, str | None] = {}
 
@@ -205,16 +217,95 @@ class LiveTrader(DemoTrader):
         kwargs["expiration_time"] = min(expiry, requested)
         return super()._submit_order_idempotent(**kwargs)
 
+    def _record_live_activity(self, summary: DemoCycleSummary) -> None:
+        """Append a lossless structured JSONL record of cycle state, orders, fills, fees, and PnL."""
+        if self.dry_run:
+            return
+        try:
+            conn = self.storage.conn
+            order_stats = conn.execute(
+                """
+                SELECT COUNT(*) AS total_orders,
+                       SUM(CASE WHEN status = 'resting' THEN 1 ELSE 0 END) AS resting_orders,
+                       SUM(CASE WHEN post_only = 1 THEN 1 ELSE 0 END) AS maker_orders,
+                       SUM(CASE WHEN post_only = 0 THEN 1 ELSE 0 END) AS taker_orders
+                FROM demo_orders WHERE trading_env = 'production'
+                """
+            ).fetchone()
+            fill_stats = conn.execute(
+                """
+                SELECT COUNT(*) AS total_fills,
+                       COALESCE(SUM(count), 0.0) AS total_contracts,
+                       COALESCE(SUM(CASE WHEN is_taker = 0 THEN count ELSE 0.0 END), 0.0) AS maker_contracts,
+                       COALESCE(SUM(CASE WHEN is_taker = 1 THEN count ELSE 0.0 END), 0.0) AS taker_contracts,
+                       COALESCE(SUM(fee_dollars), 0.0) AS total_fees_dollars
+                FROM demo_fills WHERE trading_env = 'production'
+                """
+            ).fetchone()
+            settle_stats = conn.execute(
+                """
+                SELECT COUNT(*) AS total_settlements,
+                       COALESCE(SUM(net_pnl_dollars), 0.0) AS settled_net_pnl_dollars,
+                       COALESCE(SUM(fee_cost_dollars), 0.0) AS settled_fees_dollars
+                FROM demo_settlements WHERE trading_env = 'production'
+                """
+            ).fetchone()
+            recent_orders = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT order_id, market_ticker, side, price, count, fill_count, remaining_count,
+                           status, post_only, avg_fill_price, fee_dollars, created_at, canceled_reason
+                    FROM demo_orders WHERE trading_env = 'production'
+                    ORDER BY rowid DESC LIMIT 10
+                    """
+                ).fetchall()
+            ]
+            recent_fills = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT fill_id, order_id, market_ticker, side, action, count, yes_price,
+                           fee_dollars, is_taker, created_time
+                    FROM demo_fills WHERE trading_env = 'production'
+                    ORDER BY rowid DESC LIMIT 10
+                    """
+                ).fetchall()
+            ]
+            record = {
+                "ts_utc": utc_now_iso(),
+                "summary": asdict(summary),
+                "total_equity_dollars": round(
+                    float(summary.balance_dollars) + float(summary.portfolio_value_dollars), 4
+                ),
+                "reconciliation_ok": bool(self._last_reconciliation_ok),
+                "reconciliation_error": self._last_reconciliation_error,
+                "cumulative": {
+                    "orders": dict(order_stats) if order_stats else {},
+                    "fills": dict(fill_stats) if fill_stats else {},
+                    "settlements": dict(settle_stats) if settle_stats else {},
+                },
+                "recent_orders": recent_orders,
+                "recent_fills": recent_fills,
+            }
+            log_path = self.settings.db_path.parent / "live_activity.jsonl"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+        except Exception as exc:
+            logger.debug("Live activity JSONL write suppressed error: %s", exc)
+
     def run_cycle(self) -> DemoCycleSummary:
         self._live_close_by_ticker = {}
         try:
             for row in self.storage.conn.execute(
-                "SELECT market_ticker, close_time FROM markets WHERE close_time IS NOT NULL"
+                "SELECT ticker, close_time FROM markets WHERE close_time IS NOT NULL"
             ).fetchall():
-                self._live_close_by_ticker[str(row["market_ticker"])] = str(row["close_time"])
-        except Exception:
-            pass
+                self._live_close_by_ticker[str(row["ticker"])] = str(row["close_time"])
+        except Exception as exc:
+            logger.warning("Failed loading market close times for deadman expiry: %s", exc)
         summary = super().run_cycle()
+        self._record_live_activity(summary)
         if not self._last_reconciliation_ok:
             self._send_alert(
                 category="API_ERROR",

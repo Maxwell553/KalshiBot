@@ -43,6 +43,7 @@ from kalshi_weather.model import (
 from kalshi_weather.weather_mos import fetch_live_mos_bulletins
 from kalshi_weather.weather_nws import (
     fetch_live_asos_metars,
+    fetch_live_nws_5min_observations,
     fetch_live_nws_cli_reports,
     fetch_live_nws_dsm_reports,
 )
@@ -224,6 +225,8 @@ class DemoTrader:
     """Orchestrates Stage 3 weather trading strictly against Kalshi's DEMO environment."""
 
     settlement_only = False
+    _enforce_d0_obs_freshness = True
+    _enforce_rolling_mid_window = True
 
     def _assert_execution_environment(self) -> None:
         """Validate execution venue lock (strictly demo on `DemoTrader`; overridden by `LiveTrader`)."""
@@ -273,9 +276,14 @@ class DemoTrader:
         self._stop_requested = False
         self._trading_env = (settings.safety.trading_env or "demo").strip().lower()
         self._last_mos_refresh_monotonic: float = 0.0
+        self._last_highres_refresh_monotonic: float = 0.0
+        self._last_5min_obs_refresh_monotonic: float = 0.0
         self._highres_retry_at = 0.0
         self._highres_failures = 0
         self._prev_mids: dict[str, float] = {}
+        self._mid_history: dict[str, list[tuple[datetime, float]]] = {}
+        self._mid_history_hydrated: bool = False
+        self._autoexit_cooldown_until: dict[str, datetime] = {}
         self._prev_vols: dict[str, float] = {}
         self._allow_real_world_taker: bool = False
         self._last_reconciliation_ok: bool = True
@@ -747,9 +755,16 @@ class DemoTrader:
         result = post_submit_check.reconcile_post_submit(
             self.storage, self.demo_client, trading_env=self._trading_env,
             submit_ack=acknowledged, safety_guard=self.safety_guard,
+            bounds=post_submit_check.PostSubmitBounds(
+                max_attempts=4, retry_delay_seconds=0.4, max_duration_seconds=10.0,
+            ),
         )
         if result.exposure_blocked or not result.reconciled or not result.audit_matched:
-            self._last_reconciliation_error = f"Post-submit reconciliation blocked: {result.status}"
+            detail = result.error or (str(result.audit_errors) if result.audit_errors else "")
+            self._last_reconciliation_error = (
+                f"Post-submit reconciliation blocked: {result.status}"
+                + (f" ({detail})" if detail else "")
+            )
             logger.warning("%s", self._last_reconciliation_error)
             return
         self._register_receipt_fills(result.normalized_fills)
@@ -1108,9 +1123,13 @@ class DemoTrader:
             settles_new,
         )
 
-    def _refresh_highres_conus_forecasts(self) -> int:
-        """One best-effort batch per eligible cycle. Never sleep through a retry."""
-        if time.monotonic() < self._highres_retry_at:
+    def _refresh_highres_conus_forecasts(self, *, min_interval_seconds: float = 1800.0) -> int:
+        """One best-effort batch per eligible cycle (throttled to 30m; hourly NWP). Never sleep through a retry."""
+        now_m = time.monotonic()
+        if now_m < self._highres_retry_at:
+            return 0
+        last_hr = float(getattr(self, "_last_highres_refresh_monotonic", 0.0))
+        if last_hr > 0.0 and (now_m - last_hr) < min_interval_seconds:
             return 0
         rows = self.storage.conn.execute(
             """
@@ -1156,6 +1175,7 @@ class DemoTrader:
                     stored += len(summaries)
             self._highres_failures = 0
             self._highres_retry_at = 0.0
+            self._last_highres_refresh_monotonic = time.monotonic()
             logger.info("Refreshed high-res CONUS forecasts (NBM 2.5km + HRRR 3km): %d station-days stored", stored)
         except Exception as exc:
             self._highres_failures = min(5, self._highres_failures + 1)
@@ -1213,6 +1233,44 @@ class DemoTrader:
                     len({r["station_icao"] for r in cli_rows}),
                     cli_stored,
                 )
+            now_m = time.monotonic()
+            last_5m = float(getattr(self, "_last_5min_obs_refresh_monotonic", 0.0))
+            if last_5m <= 0.0 or (now_m - last_5m) >= 180.0:
+                failures_5m: dict[str, str] = {}
+                try:
+                    obs_5m = fetch_live_nws_5min_observations(
+                        icaos,
+                        limit=6,
+                        timeout_seconds=8.0,
+                        user_agent=self.settings.nws_user_agent,
+                        failures_out=failures_5m,
+                    )
+                    if obs_5m:
+                        stored_5m = self.storage.insert_nws_observations(obs_5m)
+                        covered = len({o["station_icao"] for o in obs_5m})
+                        logger.info(
+                            "Refreshed live 5-min NWS ASOS obs: %d obs across %d/%d stations (%d upserted)",
+                            len(obs_5m),
+                            covered,
+                            len(icaos),
+                            stored_5m,
+                        )
+                    else:
+                        logger.warning(
+                            "Live 5-min NWS ASOS refresh returned 0 observations across %d stations (%d failures).",
+                            len(icaos),
+                            len(failures_5m),
+                        )
+                    succeeded_ratio = (len(icaos) - len(failures_5m)) / max(len(icaos), 1)
+                    if obs_5m and succeeded_ratio >= 0.75:
+                        self._last_5min_obs_refresh_monotonic = time.monotonic()
+                    elif failures_5m:
+                        logger.warning(
+                            "Live 5-min NWS ASOS coverage below 75%% (%.0f%%); will retry on next cycle.",
+                            succeeded_ratio * 100.0,
+                        )
+                except Exception as exc:
+                    logger.warning("Live 5-min NWS ASOS refresh failed: %s", exc)
             return stored
         except Exception as exc:
             logger.warning("Live ASOS METAR/DSM refresh failed (falling back to cached obs): %s", exc)
@@ -1239,6 +1297,160 @@ class DemoTrader:
         except Exception as exc:
             logger.warning("Live NOAA MOS refresh failed (falling back to cached runs): %s", exc)
         return 0
+
+    def _hydrate_mid_history(self, now: datetime) -> None:
+        """Seed rolling midpoint history from recent SQLite `market_snapshots` (strictly <= now)."""
+        if getattr(self, "_mid_history_hydrated", False):
+            return
+        self._mid_history_hydrated = True
+        lookback_min = int(getattr(self.settings, "mid_lookback_minutes", 30) or 0)
+        if lookback_min <= 0:
+            return
+        cutoff_iso = (now - timedelta(minutes=lookback_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_iso = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            rows = self.storage.conn.execute(
+                """
+                SELECT snapshot_ts, market_ticker, yes_bid_dollars, yes_ask_dollars
+                FROM market_snapshots
+                WHERE snapshot_ts >= ? AND snapshot_ts <= ?
+                  AND yes_bid_dollars IS NOT NULL AND yes_ask_dollars IS NOT NULL
+                ORDER BY snapshot_ts ASC
+                """,
+                (cutoff_iso, now_iso),
+            ).fetchall()
+        except Exception as exc:
+            logger.debug("Mid-history hydration from market_snapshots skipped: %s", exc)
+            return
+        hist = getattr(self, "_mid_history", None)
+        if hist is None:
+            hist = {}
+            self._mid_history = hist
+        for r in rows:
+            b = parse_float(r["yes_bid_dollars"])
+            a = parse_float(r["yes_ask_dollars"])
+            if b is None or a is None or not (0.0 <= b <= a <= 1.0) or (b <= 0.0 and a >= 1.0):
+                continue
+            try:
+                ts_dt = datetime.fromisoformat(str(r["snapshot_ts"]).replace("Z", "+00:00"))
+                if ts_dt.tzinfo is None:
+                    ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            tk = str(r["market_ticker"])
+            hist.setdefault(tk, []).append((ts_dt.astimezone(timezone.utc), 0.5 * (b + a)))
+
+    def _get_mid_window_bounds(self, ticker: str, now: datetime) -> tuple[float | None, float | None]:
+        """Return `(min_mid, max_mid)` over the rolling lookback window strictly <= `now`."""
+        lookback_min = int(getattr(self.settings, "mid_lookback_minutes", 30) or 0)
+        if lookback_min <= 0:
+            return None, None
+        hist = getattr(self, "_mid_history", None)
+        if not hist or ticker not in hist:
+            return None, None
+        cutoff = now - timedelta(minutes=lookback_min)
+        recent = [(ts, m) for ts, m in hist[ticker] if cutoff <= ts <= now]
+        hist[ticker] = recent
+        if not recent:
+            return None, None
+        mids = [m for _, m in recent]
+        return min(mids), max(mids)
+
+    def _record_mid_sample(self, ticker: str, now: datetime, mid: float) -> None:
+        lookback_min = int(getattr(self.settings, "mid_lookback_minutes", 30) or 0)
+        if lookback_min <= 0:
+            return
+        hist = getattr(self, "_mid_history", None)
+        if hist is None:
+            hist = {}
+            self._mid_history = hist
+        cutoff = now - timedelta(minutes=lookback_min)
+        samples = [(ts, m) for ts, m in hist.get(ticker, []) if cutoff <= ts <= now]
+        samples.append((now, mid))
+        hist[ticker] = samples
+
+    def _get_latest_station_obs_age_minutes(self, station_icao: str, as_of: datetime) -> float | None:
+        """Return age in minutes of the station's newest valid temperature observation <= `as_of`."""
+        as_of_utc = as_of.astimezone(timezone.utc)
+        as_of_iso = as_of_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            row = self.storage.conn.execute(
+                """
+                SELECT MAX(obs_time_utc) AS latest_ts
+                FROM nws_observations
+                WHERE station_icao = ? AND temp_f IS NOT NULL AND obs_time_utc <= ?
+                """,
+                (station_icao, as_of_iso),
+            ).fetchone()
+        except Exception:
+            return None
+        latest_ts = row["latest_ts"] if row is not None else None
+        if not latest_ts:
+            return None
+        try:
+            obs_dt = datetime.fromisoformat(str(latest_ts).replace("Z", "+00:00"))
+            if obs_dt.tzinfo is None:
+                obs_dt = obs_dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+        return max(0.0, (as_of_utc - obs_dt.astimezone(timezone.utc)).total_seconds() / 60.0)
+
+    def _is_ticker_in_autoexit_cooldown(self, ticker: str, now: datetime) -> bool:
+        """Return True if `ticker` had an AUTO-EXIT within `autoexit_cooldown_minutes` (restart-safe)."""
+        cooldown_min = int(getattr(self.settings, "autoexit_cooldown_minutes", 30) or 0)
+        if cooldown_min <= 0:
+            return False
+        now_utc = now.astimezone(timezone.utc)
+        mem = getattr(self, "_autoexit_cooldown_until", None) or {}
+        until = mem.get(ticker)
+        if until is not None and now_utc < until:
+            return True
+        cutoff_iso = (now_utc - timedelta(minutes=cooldown_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            row = self.storage.conn.execute(
+                """
+                SELECT created_at
+                FROM order_intents
+                WHERE trading_env = ?
+                  AND market_ticker = ?
+                  AND reduce_only = 1
+                  AND intent_key LIKE '%-autoexit'
+                  AND state != 'FAILED'
+                  AND created_at >= ?
+                  AND created_at <= ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (self._trading_env, ticker, cutoff_iso, now_iso),
+            ).fetchone()
+            return row is not None
+        except Exception:
+            return False
+
+    def _position_opened_recently(self, ticker: str, now: datetime, *, min_age_minutes: float = 5.0) -> bool:
+        """Return True if `ticker` received an opening fill within `min_age_minutes`."""
+        now_utc = now.astimezone(timezone.utc)
+        cutoff_iso = (now_utc - timedelta(minutes=min_age_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            row = self.storage.conn.execute(
+                """
+                SELECT f.created_time
+                FROM demo_fills f
+                LEFT JOIN order_intents i
+                  ON i.order_id = f.order_id AND i.trading_env = f.trading_env
+                WHERE f.trading_env = ?
+                  AND f.market_ticker = ?
+                  AND COALESCE(i.reduce_only, 0) = 0
+                  AND f.created_time >= ?
+                ORDER BY f.created_time DESC
+                LIMIT 1
+                """,
+                (self._trading_env, ticker, cutoff_iso),
+            ).fetchone()
+            return row is not None
+        except Exception:
+            return False
 
     def _load_fresh_prod_reference(
         self,
@@ -1979,9 +2191,62 @@ class DemoTrader:
         # Update 1m/5m/30m & settlement markouts across all live fills and persist
         self._sync_markouts_and_persist(quote_batches=quote_batches)
 
+        # Precompute Real-World event-normalized shrunk posteriors BEFORE Step B so exits and entries
+        # share a consistent probability model (preventing buy-on-shrunk / salvage-on-raw churn).
+        def _compute_rw_shrunk(records: list[dict[str, Any]]) -> tuple[dict[str, float], dict[str, float], dict[str, list[dict[str, Any]]]]:
+            shrunk_map: dict[str, float] = {}
+            mid_sum_map: dict[str, float] = {}
+            grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for rec in records:
+                grouped[rec["event_ticker"]].append(rec)
+            for evt_k, recs in grouped.items():
+                is_temp_evt = not str(recs[0]["series_ticker"]).startswith("KXRAIN")
+                entries = [
+                    (
+                        str(r["market"]["ticker"]),
+                        float(r["p_weather"]),
+                        parse_float(r["market"].get("yes_bid_dollars")),
+                        parse_float(r["market"].get("yes_ask_dollars")),
+                        bool(r["has_highres"]),
+                        bool(r["is_phys_locked"]),
+                    )
+                    for r in recs
+                ]
+                b_specs = (
+                    {
+                        str(r["market"]["ticker"]): BracketSpec(
+                            ticker=str(r["market"]["ticker"]),
+                            strike_type=str(r["market"]["strike_type"]),
+                            floor_strike=r["market"].get("floor_strike"),
+                            cap_strike=r["market"].get("cap_strike"),
+                        )
+                        for r in recs
+                        if r["market"].get("strike_type")
+                    }
+                    if is_temp_evt
+                    else None
+                )
+                evt_dsm = any(bool(r.get("is_dsm_confirmed", False)) for r in recs)
+                e_probs, e_mid_sum = shrink_event_probs_with_traded_books(
+                    entries,
+                    is_partition=is_temp_evt,
+                    bracket_specs=b_specs,
+                    obs_is_dsm_confirmed=evt_dsm,
+                    use_parametric_model=True,
+                )
+                shrunk_map.update(e_probs)
+                mid_sum_map[evt_k] = e_mid_sum
+            return shrunk_map, mid_sum_map, grouped
+
+        rw_shrunk_by_ticker: dict[str, float] = {}
+        event_mid_sum_by_evt: dict[str, float] = {}
+        by_evt_recs: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        if not use_prod_oracle:
+            rw_shrunk_by_ticker, event_mid_sum_by_evt, by_evt_recs = _compute_rw_shrunk(market_eval_records)
+
         # --- Step B: Automated Position Exits & $0-Fee Passive Closing Ladder (runs BEFORE new entries) ---
-        # In Real-World Mode (use_prod_oracle=False), all exits and passive TP/salvage prices are computed
-        # strictly from our pure physical weather model + live 0.1°C ASOS observations!
+        # In Real-World Mode (use_prod_oracle=False), exits require agreement between raw physical
+        # meteorology and the traded-book shrunk posterior to eliminate entry/exit model mismatch churn.
         exit_sent = False
         recycle_pool: list[dict[str, Any]] = []
         if not self.settlement_only and not self.dry_run and self.demo_client is not None and positions:
@@ -2074,9 +2339,36 @@ class DemoTrader:
                         limit_yes = round(exit_px, 2)
                         has_live_exit = True
 
-                salvage_edge = net_exit_val - hold_val
+                if use_prod_oracle:
+                    salvage_hold_val = hold_val
+                else:
+                    p_shrunk_exit = rw_shrunk_by_ticker.get(
+                        tk,
+                        shrink_prob_with_traded_book(
+                            p_weather=fair_yes,
+                            traded_bid=best_yes_bid,
+                            traded_ask=best_yes_ask,
+                            has_highres_nwp=has_highres_by_ticker.get(tk, False),
+                            obs_physically_locked=bool(phys_locked_by_ticker.get(tk)),
+                        ),
+                    )
+                    shrunk_hold_exit = p_shrunk_exit if qty > 0 else (1.0 - p_shrunk_exit)
+                    salvage_hold_val = max(hold_val, shrunk_hold_exit)
+
+                salvage_edge = net_exit_val - salvage_hold_val
+                raw_salvage_edge = net_exit_val - hold_val
                 profit_vs_cost = net_exit_val - avg_cost
-                is_salvage = has_live_exit and salvage_edge >= salvage_thresh
+                is_profitable_phys_salvage = (
+                    (not use_prod_oracle)
+                    and has_live_exit
+                    and profit_vs_cost >= 0.02
+                    and raw_salvage_edge >= 0.12
+                    and (
+                        bool(phys_locked_by_ticker.get(tk))
+                        or not self._position_opened_recently(tk, now, min_age_minutes=5.0)
+                    )
+                )
+                is_salvage = (has_live_exit and salvage_edge >= salvage_thresh) or is_profitable_phys_salvage
                 is_take_profit = has_live_exit and net_exit_val >= 0.96 and hold_val >= 0.95
                 # Empirically verified on 125k Production snapshots: truncating binary winners
                 # early at +4c while holding losers to settlement turns +8.2% ROI into -7.5% ROI.
@@ -2131,17 +2423,22 @@ class DemoTrader:
                         )
                         hourly_orders_used += 1
                         summary.orders_submitted += 1
+                        cooldown_min = int(getattr(self.settings, "autoexit_cooldown_minutes", 30) or 0)
+                        if cooldown_min > 0:
+                            self._autoexit_cooldown_until[tk] = now.astimezone(timezone.utc) + timedelta(
+                                minutes=cooldown_min
+                            )
                         fill_cnt = parse_float(resp.get("fill_count_fp") or resp.get("fill_count")) or 0.0
                         if fill_cnt > 0:
                             summary.orders_filled_immediately += 1
                             logger.info(
-                                "AUTO-EXIT (%s) %s %dx @ yes=$%.2f (estimated_net_exit=$%.2f vs model_hold=$%.2f, cost=$%.2f, edge=%+.2f, filled=%.0f)",
+                                "AUTO-EXIT (%s) %s %dx @ yes=$%.2f (estimated_net_exit=$%.2f vs model_hold=$%.2f, cost=$%.2f, edge=%+.2f, filled=%.2f)",
                                 exit_tag,
                                 tk,
                                 close_qty,
                                 limit_yes,
                                 net_exit_val,
-                                hold_val,
+                                salvage_hold_val,
                                 avg_cost,
                                 salvage_edge,
                                 fill_cnt,
@@ -2181,7 +2478,15 @@ class DemoTrader:
                         )
 
                 # Passive exits can outlive the position. Reserve their standalone risk.
-                existing_closes = resting_by_ticker.get(tk, [])
+                # Only treat resting orders on `tp_side` as closing orders; never cancel a
+                # partially-filled opening maker order on the opposite side!
+                tp_side = "ask" if qty > 0 else "bid"
+                all_resting_for_tk = resting_by_ticker.get(tk, [])
+                existing_closes = [
+                    ro
+                    for ro in all_resting_for_tk
+                    if str(ro.get("book_side") or ro.get("side") or "").lower() == tp_side
+                ]
                 tp_expiry = _passive_exit_expiry(
                     close_by_ticker.get(tk), self.settings.strategy.min_minutes_to_close
                 )
@@ -2190,7 +2495,6 @@ class DemoTrader:
                 tp_mode = ""
                 target_tp_yes = 0.0
                 valid_tp = False
-                tp_side = "ask" if qty > 0 else "bid"
 
                 if hold_val >= 0.95 and avg_cost <= 0.94:
                     tp_mode = "PASSIVE-TP-LOCKED"
@@ -2251,13 +2555,26 @@ class DemoTrader:
                     tp_mode = "PASSIVE-SALVAGE"
                     salvage_exit_val = round(min(0.94, max(0.06, hold_val + 0.05)), 2)
                     if qty > 0:
-                        target_tp_yes = salvage_exit_val
+                        if best_yes_bid is not None and salvage_exit_val <= best_yes_bid:
+                            if best_yes_ask is not None and best_yes_ask >= round(best_yes_bid + 0.02, 2):
+                                target_tp_yes = round(min(0.94, best_yes_ask - 0.01), 2)
+                            else:
+                                target_tp_yes = round(min(0.94, best_yes_bid + 0.01), 2)
+                        else:
+                            target_tp_yes = salvage_exit_val
                         valid_tp = (
                             0.06 <= target_tp_yes <= 0.94
                             and (best_yes_bid is None or target_tp_yes > best_yes_bid)
                         )
                     else:
-                        target_tp_yes = round(1.0 - salvage_exit_val, 2)
+                        raw_tp_yes = round(1.0 - salvage_exit_val, 2)
+                        if best_yes_ask is not None and raw_tp_yes >= best_yes_ask:
+                            if best_yes_bid is not None and best_yes_bid <= round(best_yes_ask - 0.02, 2):
+                                target_tp_yes = round(max(0.06, best_yes_bid + 0.01), 2)
+                            else:
+                                target_tp_yes = round(max(0.06, best_yes_ask - 0.01), 2)
+                        else:
+                            target_tp_yes = raw_tp_yes
                         valid_tp = (
                             0.06 <= target_tp_yes <= 0.94
                             and (best_yes_ask is None or target_tp_yes < best_yes_ask)
@@ -2265,7 +2582,7 @@ class DemoTrader:
 
                 # A cancel may race a fill. Reconcile quantity on the next cycle
                 # before placing any replacement, even on a successful cancel.
-                had_resting_order = bool(existing_closes)
+                had_resting_order = bool(all_resting_for_tk)
                 for ro in list(existing_closes):
                     roid = str(ro.get("order_id") or "")
                     ro_px = parse_float(ro.get("yes_price_dollars") or ro.get("price"))
@@ -2281,6 +2598,14 @@ class DemoTrader:
                             order_receipts.cancel_observed(self.demo_client, ro)
                             summary.orders_canceled += 1
                             existing_closes.remove(ro)
+                            logger.info(
+                                "Canceled stale passive exit %s on %s (side=%s px=%s rem=%.2f)",
+                                roid,
+                                tk,
+                                tp_side,
+                                ro_px,
+                                ro_rem,
+                            )
                         except Exception as exc:
                             logger.warning("Unconfirmed passive exit cancel on %s: %s", tk, exc)
                             return summary
@@ -2369,49 +2694,8 @@ class DemoTrader:
             # or taker trades across venues. Exits still manage actual demo inventory.
             market_eval_records = public_makers.entry_records(market_eval_records)
             now_iso = datetime.now(timezone.utc).isoformat()
-        rw_shrunk_by_ticker: dict[str, float] = {}
-        event_mid_sum_by_evt: dict[str, float] = {}
-        if not use_prod_oracle:
-            by_evt_recs: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for rec in market_eval_records:
-                by_evt_recs[rec["event_ticker"]].append(rec)
-            for evt_k, recs in by_evt_recs.items():
-                is_temp_evt = not str(recs[0]["series_ticker"]).startswith("KXRAIN")
-                entries = [
-                    (
-                        str(r["market"]["ticker"]),
-                        float(r["p_weather"]),
-                        parse_float(r["market"].get("yes_bid_dollars")),
-                        parse_float(r["market"].get("yes_ask_dollars")),
-                        bool(r["has_highres"]),
-                        bool(r["is_phys_locked"]),
-                    )
-                    for r in recs
-                ]
-                b_specs = (
-                    {
-                        str(r["market"]["ticker"]): BracketSpec(
-                            ticker=str(r["market"]["ticker"]),
-                            strike_type=str(r["market"]["strike_type"]),
-                            floor_strike=r["market"].get("floor_strike"),
-                            cap_strike=r["market"].get("cap_strike"),
-                        )
-                        for r in recs
-                        if r["market"].get("strike_type")
-                    }
-                    if is_temp_evt
-                    else None
-                )
-                evt_dsm = any(bool(r.get("is_dsm_confirmed", False)) for r in recs)
-                e_probs, e_mid_sum = shrink_event_probs_with_traded_books(
-                    entries,
-                    is_partition=is_temp_evt,
-                    bracket_specs=b_specs,
-                    obs_is_dsm_confirmed=evt_dsm,
-                    use_parametric_model=True,
-                )
-                rw_shrunk_by_ticker.update(e_probs)
-                event_mid_sum_by_evt[evt_k] = e_mid_sum
+            if not use_prod_oracle:
+                rw_shrunk_by_ticker, event_mid_sum_by_evt, by_evt_recs = _compute_rw_shrunk(market_eval_records)
 
         # Identify unfilled opening maker orders (strictly excluding $0-collateral closing/TP orders
         # on held positions) so high-EV immediate TAKER sweeps (>= +12c/ct) can reclaim collateral
@@ -2436,7 +2720,26 @@ class DemoTrader:
 
         all_proposals: list[TradeProposal] = []
         dv_by_ticker: dict[str, float] = {}
+        cur_vol_by_ticker: dict[str, float] = {}
+        decision_meta_by_ticker: dict[str, dict[str, Any]] = {}
         quarantined_stations = get_quarantined_stations(self.storage.conn)
+        use_rolling_mid = (
+            bool(getattr(self, "_enforce_rolling_mid_window", True))
+            and not mirror
+            and int(getattr(self.settings, "mid_lookback_minutes", 30) or 0) > 0
+        )
+        if use_rolling_mid:
+            self._hydrate_mid_history(now)
+        d0_max_obs_age: float | None = (
+            float(self.settings.d0_max_obs_age_minutes)
+            if (
+                bool(getattr(self, "_enforce_d0_obs_freshness", True))
+                and not mirror
+                and int(getattr(self.settings, "d0_max_obs_age_minutes", 0) or 0) > 0
+            )
+            else None
+        )
+        obs_age_by_station: dict[str, float | None] = {}
         for rec in market_eval_records:
             m = rec["market"]
             tk = str(m["ticker"])
@@ -2456,6 +2759,9 @@ class DemoTrader:
             y_bid_sz = parse_float(m.get("yes_bid_size_fp"))
             y_ask_sz = parse_float(m.get("yes_ask_size_fp"))
             prev_mid = self._prev_mids.get(tk)
+            win_min_mid, win_max_mid = (
+                self._get_mid_window_bounds(tk, now) if use_rolling_mid else (None, None)
+            )
             pref = prod_ref_map.get(tk) if use_prod_oracle else None
 
             if use_prod_oracle:
@@ -2476,54 +2782,108 @@ class DemoTrader:
                     ),
                 )
 
-            prop = evaluate_market_opportunity(
-                market_ticker=tk,
-                series_ticker=st,
-                event_ticker=evt,
-                station_icao=icao,
-                target_date_lst=rec["target_date_lst"],
-                model_prob_yes=p_fair,
-                yes_bid=y_bid,
-                yes_ask=y_ask,
-                close_time_iso=m.get("close_time"),
-                fee_type=rec["fee_type"],
-                fee_multiplier=rec["fee_mult"],
-                bankroll_dollars=account_equity,
-                current_region_exposure=exposure_by_region[reg],
-                current_total_exposure=eval_total_exposure,
-                max_open_exposure_dollars=effective_max_exposure,
-                max_contracts_per_order=self.settings.safety.max_contracts_per_order,
-                cfg=self.settings.strategy,
-                has_existing_position_or_order=(tk in resting_tickers or
-                    (mirror and (tk in resting_by_ticker or pos_qty_by_ticker.get(tk, 0) != 0))),
-                current_market_exposure=exposure_by_ticker[tk],
-                now=now,
-                tz_name=rec["tz_name"],
-                model_sample_count=rec["sample_count"],
-                prod_bid=pref[0] if pref else None,
-                prod_ask=pref[1] if pref else None,
-                obs_physically_locked=rec["is_phys_locked"],
-                event_mid_sum=event_mid_sum_by_evt.get(evt) if not use_prod_oracle else None,
-                raw_model_prob_yes=rec["p_weather"] if not use_prod_oracle else None,
-                yes_bid_size=y_bid_sz,
-                yes_ask_size=y_ask_sz,
-                prev_mid_price=prev_mid,
-                obs_is_dsm_confirmed=bool(rec.get("is_dsm_confirmed", False)),
-                max_clip_contracts=(
-                    self.settings.strategy.max_clip_contracts_per_level
-                    if self.settings.strategy.enable_scaled_channels or mirror
-                    else None
-                ),
-                allow_real_world_taker=self._allow_real_world_taker,
-            )
+            station_obs_age: float | None = None
+            if d0_max_obs_age is not None:
+                if icao not in obs_age_by_station:
+                    obs_age_by_station[icao] = self._get_latest_station_obs_age_minutes(icao, now)
+                station_obs_age = obs_age_by_station[icao]
+
+            if not mirror and self._is_ticker_in_autoexit_cooldown(tk, now):
+                prop = TradeProposal(
+                    market_ticker=tk,
+                    series_ticker=st,
+                    event_ticker=evt,
+                    station_icao=icao,
+                    region=reg,
+                    target_date_lst=rec["target_date_lst"],
+                    model_prob=round(p_fair, 5),
+                    yes_bid=y_bid,
+                    yes_ask=y_ask,
+                    action="SKIP",
+                    side=None,
+                    is_maker=True,
+                    limit_price=None,
+                    contracts=0,
+                    fair_edge=0.0,
+                    fee_estimate=0.0,
+                    net_ev_per_contract=0.0,
+                    max_loss_dollars=0.0,
+                    reason="Post-autoexit cooldown active (preventing re-entry whipsaw).",
+                )
+            else:
+                prop = evaluate_market_opportunity(
+                    market_ticker=tk,
+                    series_ticker=st,
+                    event_ticker=evt,
+                    station_icao=icao,
+                    target_date_lst=rec["target_date_lst"],
+                    model_prob_yes=p_fair,
+                    yes_bid=y_bid,
+                    yes_ask=y_ask,
+                    close_time_iso=m.get("close_time"),
+                    fee_type=rec["fee_type"],
+                    fee_multiplier=rec["fee_mult"],
+                    bankroll_dollars=account_equity,
+                    current_region_exposure=exposure_by_region[reg],
+                    current_total_exposure=eval_total_exposure,
+                    max_open_exposure_dollars=effective_max_exposure,
+                    max_contracts_per_order=self.settings.safety.max_contracts_per_order,
+                    cfg=self.settings.strategy,
+                    has_existing_position_or_order=(tk in resting_tickers or
+                        (mirror and (tk in resting_by_ticker or pos_qty_by_ticker.get(tk, 0) != 0))),
+                    current_market_exposure=exposure_by_ticker[tk],
+                    now=now,
+                    tz_name=rec["tz_name"],
+                    model_sample_count=rec["sample_count"],
+                    prod_bid=pref[0] if pref else None,
+                    prod_ask=pref[1] if pref else None,
+                    obs_physically_locked=rec["is_phys_locked"],
+                    event_mid_sum=event_mid_sum_by_evt.get(evt) if not use_prod_oracle else None,
+                    raw_model_prob_yes=rec["p_weather"] if not use_prod_oracle else None,
+                    yes_bid_size=y_bid_sz,
+                    yes_ask_size=y_ask_sz,
+                    prev_mid_price=prev_mid,
+                    window_min_mid_price=win_min_mid,
+                    window_max_mid_price=win_max_mid,
+                    obs_is_dsm_confirmed=bool(rec.get("is_dsm_confirmed", False)),
+                    max_clip_contracts=(
+                        self.settings.strategy.max_clip_contracts_per_level
+                        if self.settings.strategy.enable_scaled_channels or mirror
+                        else None
+                    ),
+                    allow_real_world_taker=self._allow_real_world_taker,
+                    latest_obs_age_minutes=station_obs_age,
+                    max_d0_obs_age_minutes=d0_max_obs_age,
+                )
             if y_bid is not None and y_ask is not None and 0.0 <= y_bid <= y_ask <= 1.0:
-                self._prev_mids[tk] = 0.5 * (y_bid + y_ask)
+                cur_mid_val = 0.5 * (y_bid + y_ask)
+                self._prev_mids[tk] = cur_mid_val
+                if use_rolling_mid and not (y_bid <= 0.0 and y_ask >= 1.0):
+                    self._record_mid_sample(tk, now, cur_mid_val)
             cur_vol = parse_float(m.get("volume_fp") or m.get("volume"))
             prev_vol = self._prev_vols.get(tk)
             if cur_vol is not None:
+                cur_vol_by_ticker[tk] = cur_vol
                 if prev_vol is not None:
                     dv_by_ticker[tk] = max(0.0, cur_vol - prev_vol)
                 self._prev_vols[tk] = cur_vol
+            if prop.action != "SKIP":
+                decision_meta_by_ticker[tk] = {
+                    "raw_model_prob": round(float(rec["p_weather"]), 5),
+                    "shrunk_model_prob": round(float(p_fair), 5),
+                    "event_mid_sum": round(float(event_mid_sum_by_evt[evt]), 4) if evt in event_mid_sum_by_evt else None,
+                    "obs_physically_locked": bool(rec["is_phys_locked"]),
+                    "obs_is_dsm_confirmed": bool(rec.get("is_dsm_confirmed", False)),
+                    "has_highres": bool(rec["has_highres"]),
+                    "latest_obs_age_minutes": round(float(station_obs_age), 2) if station_obs_age is not None else None,
+                    "yes_bid_size": y_bid_sz,
+                    "yes_ask_size": y_ask_sz,
+                    "prev_mid": round(float(prev_mid), 4) if prev_mid is not None else None,
+                    "window_min_mid": round(float(win_min_mid), 4) if win_min_mid is not None else None,
+                    "window_max_mid": round(float(win_max_mid), 4) if win_max_mid is not None else None,
+                    "dv_prev": round(float(dv_by_ticker.get(tk, 0.0)), 2),
+                    "cur_vol": round(float(cur_vol), 2) if cur_vol is not None else None,
+                }
             all_proposals.append(prop)
 
         # Rank actionable proposals: confirmed immediate TAKER fills FIRST by activity-weighted ROC,
@@ -2536,7 +2896,9 @@ class DemoTrader:
             cost_pc = px if p.side == "bid" else max(1.0 - px, 0.05)
             win_p = p.model_prob if p.side == "bid" else (1.0 - p.model_prob)
             roc = p.net_ev_per_contract / max(cost_pc, 0.05)
-            act_mult = 1.0 + min(3.0, math.log1p(dv_by_ticker.get(p.market_ticker, 0.0)))
+            dv_bonus = min(3.0, math.log1p(dv_by_ticker.get(p.market_ticker, 0.0)))
+            vol_bonus = min(2.0, 0.25 * math.log1p(cur_vol_by_ticker.get(p.market_ticker, 0.0)))
+            act_mult = 1.0 + max(dv_bonus, vol_bonus)
             return roc * (1.0 + 0.5 * win_p) * act_mult
 
         actionable.sort(key=lambda p: (1 if p.is_maker else 0, -_roc_score(p)))
@@ -2713,7 +3075,7 @@ class DemoTrader:
                     lvl_budget = (
                         budget
                         if (((is_cross or is_phys_locked) and eff_model_prob >= 0.85) or ev >= 0.15)
-                        else min(budget, max(prop.max_loss_dollars * 1.5, 6.0))
+                        else min(budget, prop.max_loss_dollars if not use_prod_oracle else max(prop.max_loss_dollars * 1.5, 6.0))
                     )
                     fee_1 = float(compute_fee(1, yes_ask, is_maker=False, fee_type=fee_type, fee_multiplier=fee_mult))
                     affordable = int(lvl_budget // (yes_ask + fee_1))
@@ -2766,7 +3128,7 @@ class DemoTrader:
                     lvl_budget = (
                         budget
                         if (((is_cross or is_phys_locked) and (1.0 - eff_model_prob) >= 0.85) or ev >= 0.15)
-                        else min(budget, max(prop.max_loss_dollars * 1.5, 6.0))
+                        else min(budget, prop.max_loss_dollars if not use_prod_oracle else max(prop.max_loss_dollars * 1.5, 6.0))
                     )
                     fee_1 = float(compute_fee(1, yes_bid, is_maker=False, fee_type=fee_type, fee_multiplier=fee_mult))
                     affordable = int(lvl_budget // (cost_pc + fee_1))
@@ -3308,12 +3670,47 @@ class DemoTrader:
                     )
                     break
             except Exception as exc:
-                final_action = "ERROR"
-                final_reason = f"Demo order submission error: {exc}"
-                logger.error("Order submission failed on %s: %s", p.market_ticker, exc)
-                if "503" in final_reason or "service_unavailable" in final_reason:
-                    logger.warning("Kalshi Demo exchange appears paused/503; deferring remaining submissions to next cycle.")
-                    break
+                resp_obj = getattr(exc, "response", None)
+                status_code = getattr(resp_obj, "status_code", None)
+                resp_body = str(getattr(resp_obj, "text", "") or "")
+                is_post_only_cross = (
+                    p.is_maker
+                    and status_code == 400
+                    and "post only cross" in f"{resp_body} {exc}".lower()
+                )
+                if is_post_only_cross:
+                    maker_submitted_this_cycle = max(0, maker_submitted_this_cycle - 1)
+                    final_action = "SKIP_POST_ONLY_CROSS"
+                    final_reason = f"Post-only maker rejected (book moved/crossed): {exc}"
+                    logger.info(
+                        "Post-only maker order on %s rejected as crossing moved book; continuing cycle.",
+                        p.market_ticker,
+                    )
+                else:
+                    final_action = "ERROR"
+                    final_reason = f"Demo order submission error: {exc}"
+                    logger.error("Order submission failed on %s: %s", p.market_ticker, exc)
+                    if "503" in final_reason or "service_unavailable" in final_reason:
+                        logger.warning("Kalshi Demo exchange appears paused/503; deferring remaining submissions to next cycle.")
+                        break
+
+            decision_inputs_json: str | None
+            if mirror_inputs:
+                decision_inputs_json = mirror_evidence.encode(
+                    mirror_inputs if self.dry_run else {"digest": mirror_evidence.digest(mirror_inputs),
+                                                       "version": mirror_inputs["version"]}
+                )
+            else:
+                meta = dict(decision_meta_by_ticker.get(p.market_ticker) or {})
+                meta.update(
+                    {
+                        "proposed_contracts": p.contracts,
+                        "submitted_contracts": eff_contracts,
+                        "submitted_limit_price": eff_limit,
+                        "submitted_max_loss": eff_max_loss,
+                    }
+                )
+                decision_inputs_json = json.dumps(meta, sort_keys=True)
 
             self.storage.insert_trade_decision(
                 {
@@ -3333,16 +3730,13 @@ class DemoTrader:
                     "action": final_action,
                     "side": p.side,
                     "is_maker": 1 if p.is_maker else 0,
-                    "limit_price": p.limit_price,
-                    "contracts": eff_contracts if mirror_inputs else p.contracts,
-                    "max_loss_dollars": eff_max_loss if mirror_inputs else p.max_loss_dollars,
+                    "limit_price": eff_limit,
+                    "contracts": eff_contracts,
+                    "max_loss_dollars": eff_max_loss,
                     "reason": final_reason,
                     "order_id": order_id,
                     "dry_run": 1 if self.dry_run else 0,
-                    "inputs_json": mirror_evidence.encode(
-                        mirror_inputs if self.dry_run else {"digest": mirror_evidence.digest(mirror_inputs),
-                                                           "version": mirror_inputs["version"]}
-                    ) if mirror_inputs else None,
+                    "inputs_json": decision_inputs_json,
                 }
             )
 

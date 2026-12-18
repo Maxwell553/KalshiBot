@@ -362,17 +362,25 @@ def parse_metar_precip_observed(raw_metar: str | None) -> tuple[bool, bool]:
     Checks `Pxxxx` (hourly precip in hundredths of an inch, `P0001` = 0.01") and `6xxxx`
     (3/6-hour precip in `RMK`, which per FMH-1 appears before `Tsnnnsnnn`, `60001` = 0.01").
     Trace (`P0000` / `60000`) returns False, matching Kalshi's rule that Trace counts as 0.00".
+    When the ASOS maintenance indicator (`$`) or snow-only remarks (`SN` without `RA`) are
+    present, require at least `0.02"` (`>= 2` hundredths) so a single noisy `0.01"` tipping-bucket
+    pulse (often downgraded to Trace on the official NWS CLI) cannot trigger a 99.5% lock-in.
     """
     if not raw_metar or "RMK" not in raw_metar:
         return False, False
-    rmk = raw_metar.split("RMK", 1)[1]
+    head, rmk = raw_metar.split("RMK", 1)
+    has_maint_flag = "$" in rmk
+    has_snow_only = bool(re.search(r"(?:^|\s)[+-]?SN|\bSN[BE]\d", raw_metar)) and not bool(
+        re.search(r"(?:^|\s)[+-]?RA|\bRA[BE]\d", head + " " + rmk)
+    )
+    min_hundredths = 2 if (has_maint_flag or has_snow_only) else 1
     has_1h = False
     has_6h = False
     m1 = METAR_1H_PRECIP_RE.search(rmk)
-    if m1 and int(m1.group(1)) >= 1:
+    if m1 and int(m1.group(1)) >= min_hundredths:
         has_1h = True
     m6 = METAR_6H_PRECIP_RE.search(rmk)
-    if m6 and int(m6.group(1)) >= 1:
+    if m6 and int(m6.group(1)) >= min_hundredths:
         has_6h = True
     return has_1h, has_6h
 
@@ -802,4 +810,133 @@ def fetch_live_nws_cli_reports(
     except Exception as exc:
         logger.debug("Live NWS CLI batch fetch failed: %s", exc)
         return []
+
+
+def fetch_live_nws_5min_observations(
+    icao_stations: list[str],
+    *,
+    limit: int = 6,
+    timeout_seconds: float = 8.0,
+    max_workers: int = 6,
+    max_retries: int = 1,
+    user_agent: str = "kalshi-weather-bot/1.0 (real-world-asos-5min)",
+    failures_out: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch latest 5-minute NWS ASOS observations across stations concurrently (~1-2s for 40 stations).
+
+    Closes the 30-55 minute blind spot between hourly `:53Z` METAR drops during peak afternoon
+    heating so the trader sees intra-hour temperature surges before quoting same-day highs.
+    Retries transient timeouts/429/5xx once per station, requests uncached GeoJSON (`limit=6` so
+    incomplete/null-temp rows never hide valid temperatures), and logs per-station or batch
+    failures at WARNING level rather than dropping them silently.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    clean = sorted({s.strip().upper() for s in icao_stations if s and s.strip().upper().startswith("K")})
+    if not clean:
+        return []
+
+    attempts_max = max(1, int(max_retries) + 1)
+
+    def _fetch_one(client: httpx.Client, icao: str) -> tuple[str, list[dict[str, Any]], str | None]:
+        last_err: str | None = None
+        data: dict[str, Any] | None = None
+        for attempt in range(1, attempts_max + 1):
+            try:
+                resp = client.get(
+                    f"{NWS_BASE_URL}/stations/{icao}/observations",
+                    params={"limit": max(1, int(limit))},
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    if isinstance(payload, dict):
+                        data = payload
+                        last_err = None
+                        break
+                    last_err = f"Unexpected JSON type {type(payload).__name__}"
+                elif resp.status_code in (429, 500, 502, 503, 504) and attempt < attempts_max:
+                    last_err = f"HTTP {resp.status_code}"
+                    time.sleep(0.4 * attempt)
+                    continue
+                else:
+                    last_err = f"HTTP {resp.status_code}"
+                    break
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+                if attempt < attempts_max:
+                    time.sleep(0.4 * attempt)
+                    continue
+                break
+
+        if data is None:
+            return icao, [], last_err or "empty response"
+
+        rows: list[dict[str, Any]] = []
+        for feat in data.get("features") or []:
+            props = feat.get("properties") or {}
+            obs_ts = props.get("timestamp")
+            if not obs_ts:
+                continue
+            try:
+                dt = datetime.fromisoformat(str(obs_ts).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    continue
+                obs_iso = dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                continue
+            temp_c = (props.get("temperature") or {}).get("value")
+            dew_c = (props.get("dewpoint") or {}).get("value")
+            p1h = (props.get("precipitationLastHour") or {}).get("value")
+            p6h = (props.get("precipitationLast6Hours") or {}).get("value")
+            wind = (props.get("windSpeed") or {}).get("value")
+            rows.append(
+                {
+                    "station_icao": icao,
+                    "obs_time_utc": obs_iso,
+                    "temp_c": float(temp_c) if temp_c is not None else None,
+                    "temp_f": c_to_f(float(temp_c)) if temp_c is not None else None,
+                    "dewpoint_c": float(dew_c) if dew_c is not None else None,
+                    "precip_last_hour_mm": float(p1h) if p1h is not None else None,
+                    "precip_6h_mm": float(p6h) if p6h is not None else None,
+                    "wind_speed_kmh": float(wind) if wind is not None else None,
+                    "raw_text": props.get("rawMessage") or props.get("textDescription"),
+                }
+            )
+        if not rows:
+            return icao, [], "no parseable observations returned"
+        return icao, rows, None
+
+    results: list[dict[str, Any]] = []
+    failed: dict[str, str] = {}
+    try:
+        with httpx.Client(
+            timeout=httpx.Timeout(timeout_seconds),
+            headers={
+                "User-Agent": user_agent,
+                "Accept": "application/geo+json",
+                "Cache-Control": "no-cache",
+            },
+        ) as client:
+            with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), len(clean)))) as pool:
+                for icao, batch, err in pool.map(lambda s: _fetch_one(client, s), clean):
+                    results.extend(batch)
+                    if err is not None:
+                        failed[icao] = err
+    except Exception as exc:
+        logger.warning("Live NWS 5-min ASOS batch fetch failed: %s", exc)
+        for icao in clean:
+            failed.setdefault(icao, f"{type(exc).__name__}: {exc}")
+    if failures_out is not None and failed:
+        failures_out.update(failed)
+    if failed:
+        sample = ", ".join(f"{k}({v})" for k, v in sorted(failed.items())[:5])
+        logger.warning(
+            "Live NWS 5-min ASOS partial/failed coverage: %d/%d stations failed [%s%s]",
+            len(failed),
+            len(clean),
+            sample,
+            ", ..." if len(failed) > 5 else "",
+        )
+    return results
 

@@ -33,7 +33,7 @@ The general form is `python -m kalshi_weather [--env-file PATH] COMMAND [OPTIONS
 | --- | --- |
 | `demo-trade` | Sends demo orders unless run with the dry-run option |
 | `cost-pilot --execute` | Starts the isolated real-money pilot after its checks pass |
-| `live-trade` | Separate general production runner with real-money execution (pass `--full-strategy` to opt into the full demo-equivalent strategy while retaining hard safety guards and risk caps) |
+| `live-trade` | Separate general production runner with real-money execution (pass `--full-strategy` to opt into the full maker strategy while retaining hard safety guards and risk caps; real-world taker entries stay disabled unless `--allow-real-world-taker` is also passed) |
 | `cancel-all` | Cancels resting orders on the configured account, including while the kill switch is engaged |
 
 For an isolated rehearsal, use [simulation](simulation.md). A dry run can still access private account data and persist local records. Never use the account-wide cancellation command as a connectivity test.
