@@ -787,7 +787,12 @@ class DemoTrader:
             tkey_f = build_target_key(st_f, {"ticker": tk_f})
             mp_f = self.storage.get_station_mapping_by_target(tkey_f)
             icao_f = str(mp_f["icao_station"]) if mp_f else ""
-            seg_f = classify_strategy_segment(series_ticker=st_f, side=m_side, limit_price=float(yp_f))
+            seg_f = classify_strategy_segment(
+                series_ticker=st_f,
+                side=m_side,
+                limit_price=float(yp_f),
+                is_taker=bool(nf.get("is_taker")),
+            )
             self.markout_monitor.record_fill(
                 market_ticker=tk_f,
                 segment=seg_f,
@@ -3351,14 +3356,31 @@ class DemoTrader:
             eff_max_loss = p.max_loss_dollars
             dispatch_probability = p.model_prob
 
-            # Live post-fill markout feedback loop: automatically shrink or disable negative-markout segments
+            # Live post-fill markout feedback loop: automatically shrink or disable negative-markout segments.
+            # Exclude historical taker fills (which cross spreads immediately) when evaluating passive maker segments.
             seg_name = classify_strategy_segment(
                 series_ticker=p.series_ticker,
                 side=str(p.side or "bid"),
                 limit_price=eff_limit,
                 obs_physically_locked=bool(phys_locked_by_ticker.get(p.market_ticker, False)),
+                is_taker=(not p.is_maker),
             )
-            seg_throttle = self.markout_monitor.get_segment_throttle(seg_name)
+            exclude_taker_ids: set[str] | None = None
+            if p.is_maker:
+                try:
+                    exclude_taker_ids = {
+                        str(r["fill_id"])
+                        for r in self.storage.conn.execute(
+                            "SELECT fill_id FROM demo_fills WHERE trading_env = ? AND is_taker = 1",
+                            (self._trading_env,),
+                        ).fetchall()
+                        if r["fill_id"]
+                    }
+                except Exception:
+                    exclude_taker_ids = None
+            seg_throttle = self.markout_monitor.get_segment_throttle(
+                seg_name, exclude_fill_ids=exclude_taker_ids
+            )
             if seg_throttle.status == "DISABLED" or seg_throttle.size_multiplier <= 0.0:
                 logger.warning(
                     "MARKOUT AUTO-DISABLE skipped %s (%s): rolling markout=$%.4f/ct across %d fills",

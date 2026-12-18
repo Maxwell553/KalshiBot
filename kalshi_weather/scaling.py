@@ -161,16 +161,19 @@ def classify_strategy_segment(
     limit_price: float,
     obs_is_dsm_confirmed: bool = False,
     obs_physically_locked: bool = False,
+    is_taker: bool = False,
 ) -> str:
     """Map a proposed trade into its canonical telemetry & markout segment."""
     st = (series_ticker or "").upper()
     if obs_is_dsm_confirmed and obs_physically_locked:
-        return "DSM_BOND"
-    if st == "KXRAIN":
-        return "KXRAIN_SELL" if side == "ask" else "KXRAIN_BUY"
-    if side == "bid":
-        return "TEMP_FAVORITE_BUY" if limit_price >= 0.65 else "TEMP_MID_BUY"
-    return "TEMP_LONGSHOT_SELL" if limit_price <= 0.30 else "TEMP_MID_SELL"
+        base = "DSM_BOND"
+    elif st == "KXRAIN":
+        base = "KXRAIN_SELL" if side == "ask" else "KXRAIN_BUY"
+    elif side == "bid":
+        base = "TEMP_FAVORITE_BUY" if limit_price >= 0.65 else "TEMP_MID_BUY"
+    else:
+        base = "TEMP_LONGSHOT_SELL" if limit_price <= 0.30 else "TEMP_MID_SELL"
+    return f"TAKER_{base}" if is_taker else base
 
 
 class MarkoutMonitor:
@@ -310,13 +313,21 @@ class MarkoutMonitor:
             rec.settlement_pnl_pc = mark
         return len(pending)
 
-    def get_segment_throttle(self, segment: str, *, window: int = 50) -> SegmentThrottle:
+    def get_segment_throttle(
+        self,
+        segment: str,
+        *,
+        window: int = 50,
+        exclude_fill_ids: set[str] | frozenset[str] | None = None,
+    ) -> SegmentThrottle:
         """Return size multiplier & extra margin based on rolling markout / realized PnL."""
         if type(window) is not int or window <= 0:
             raise ValueError("Invalid feedback window")
         observed = []
         for r in self._records:
             if r.segment != segment:
+                continue
+            if exclude_fill_ids and r.fill_id and r.fill_id in exclude_fill_ids:
                 continue
             v = next((x for x in (r.settlement_pnl_pc, r.markout_30m, r.markout_5m,
                                    r.markout_1m, r.fill_book_markout) if x is not None), None)

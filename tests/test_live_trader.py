@@ -965,3 +965,50 @@ def test_post_only_cross_400_classification_is_clean_non_fatal():
     status_code = getattr(getattr(exc, "response", None), "status_code", None)
     resp_body = str(getattr(getattr(exc, "response", None), "text", "") or "")
     assert status_code == 400 and "post only cross" in resp_body.lower()
+
+
+def test_taker_fills_do_not_contaminate_passive_maker_markout_throttle():
+    from kalshi_weather.scaling import MarkoutMonitor, ScalingProfile, classify_strategy_segment
+
+    assert classify_strategy_segment(
+        series_ticker="KXLOWTOKC", side="ask", limit_price=0.24, is_taker=False
+    ) == "TEMP_LONGSHOT_SELL"
+    assert classify_strategy_segment(
+        series_ticker="KXLOWTOKC", side="ask", limit_price=0.24, is_taker=True
+    ) == "TAKER_TEMP_LONGSHOT_SELL"
+
+    mon = MarkoutMonitor(profile=ScalingProfile(markout_min_samples=4, markout_disable_cents=-0.05))
+    # 3 healthy maker fills + 2 legacy taker fills mistakenly labeled TEMP_LONGSHOT_SELL
+    for i in range(3):
+        rec = mon.record_fill(
+            market_ticker=f"KXHIGHTDAL-26DEC18-B{i}",
+            segment="TEMP_LONGSHOT_SELL",
+            side="ask",
+            fill_price=0.18,
+            contracts=5.0,
+            model_prob=0.10,
+            fill_ts=f"2026-12-18T20:0{i}:00Z",
+            fill_id=f"maker-{i}",
+            fee_dollars=0.0,
+        )
+        rec.markout_30m = 0.05
+    for i in range(2):
+        rec = mon.record_fill(
+            market_ticker=f"KXLOWTOKC-26DEC19-B24.{i}",
+            segment="TEMP_LONGSHOT_SELL",
+            side="ask",
+            fill_price=0.24,
+            contracts=10.0,
+            model_prob=0.10,
+            fill_ts=f"2026-12-18T21:4{i}:00Z",
+            fill_id=f"taker-{i}",
+            fee_dollars=0.15,
+        )
+        rec.markout_5m = -0.15
+
+    # Without exclusion, taker fills push segment into DISABLED
+    contaminated = mon.get_segment_throttle("TEMP_LONGSHOT_SELL")
+    assert contaminated.status == "DISABLED"
+    # Excluding historical taker fill_ids keeps passive maker segment healthy without mutating DB rows
+    clean = mon.get_segment_throttle("TEMP_LONGSHOT_SELL", exclude_fill_ids={"taker-0", "taker-1"})
+    assert clean.status == "HEALTHY" and clean.sample_count == 3 and clean.size_multiplier == 1.0
