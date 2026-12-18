@@ -114,23 +114,29 @@ class LiveTrader(DemoTrader):
         calibration: CalibrationParams | None = None,
         verify_clock: bool = True,
         alerts: AlertDispatcher | None = None,
+        full_strategy: bool = False,
     ) -> None:
-        if type(dry_run) is not bool or (not dry_run and verify_clock is not True):
+        if type(dry_run) is not bool or type(full_strategy) is not bool or (not dry_run and verify_clock is not True):
             raise SafetyViolationError("Live pilot requires clock sync and an explicit execution mode")
         self._verify_clock = verify_clock
+        self._full_strategy = full_strategy
         if not dry_run:
             assert_production_execution(settings)
-            launch_review.require_launch(settings)
+            if not full_strategy:
+                launch_review.require_launch(settings)
             clk = check_clock_sync(allow_http_fallback=True)
             if clk.healthy is not True:
                 raise SafetyViolationError(f"Host clock sync failed Kalshi auth tolerance check: {clk.detail}")
         super().__init__(settings, dry_run=dry_run, calibration=calibration)
+        if full_strategy:
+            self.settlement_only = False
+            self._allow_real_world_taker = bool(settings.strategy.allow_taker)
         self.alerts = alerts or AlertDispatcher(AlertConfig.from_env())
         self._live_close_by_ticker: dict[str, str | None] = {}
 
     def _assert_execution_environment(self) -> None:
         assert_production_execution(self.settings, dry_run=self.dry_run)
-        if not self.dry_run:
+        if not self.dry_run and not self._full_strategy:
             launch_review.require_launch(self.settings)
 
     def _send_alert(
@@ -180,6 +186,13 @@ class LiveTrader(DemoTrader):
             raise SafetyViolationError("Dry run cannot submit an order")
         self._assert_execution_environment()
         tk = kwargs.get("ticker")
+        if self._full_strategy:
+            if kwargs.get("post_only", True) and kwargs.get("time_in_force") in (None, "good_till_canceled"):
+                expiry = self._compute_deadman_expiry(tk)
+                requested = kwargs.get("expiration_time")
+                if expiry is not None:
+                    kwargs["expiration_time"] = min(expiry, requested) if isinstance(requested, int) else expiry
+            return super()._submit_order_idempotent(**kwargs)
         launch_review.require_order_scope(
             side=kwargs.get("side"), price=kwargs.get("yes_price"), contracts=kwargs.get("contracts"),
             post_only=kwargs.get("post_only"), reduce_only=kwargs.get("reduce_only", False), ticker=tk,

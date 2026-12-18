@@ -4,7 +4,10 @@ from datetime import datetime, timezone
 from time import monotonic
 from decimal import Decimal as D, InvalidOperation
 import json
+import logging
 import time
+
+logger = logging.getLogger(__name__)
 
 from kalshi_weather import demo_cancellations, order_receipts, order_transitions
 from kalshi_weather.config import DEFAULT_DEMO_TRADING_BASE_URL
@@ -160,6 +163,7 @@ class PilotTrader(DemoTrader):
                     "Pilot cycle ended with uncertain account or order state")
             return summary
         except Exception as cause:
+            logger.error("Pilot cycle interrupted (%s): %s", type(cause).__name__, cause)
             self._ready = False
             try:
                 stop = self.cancel_all_resting_orders(reason="Pilot cycle interrupted")
@@ -213,6 +217,11 @@ class PilotTrader(DemoTrader):
             except Exception as exc:
                 errors.append(str(exc))
         remaining = ours()
+        for delay in (0.2, 0.4, 0.8):
+            if not sent.intersection(remaining):
+                break
+            time.sleep(delay)
+            remaining = ours()
         confirmed = sent.difference(remaining)
         # A verified full reduction plus a fresh empty readback removes the watch.
         # Otherwise stopping the supervisor sends a second DELETE for the same order.
@@ -404,10 +413,19 @@ class PilotTrader(DemoTrader):
         require(expected == actual, "Position mismatch")
         require(closed == settled, "Settlement mismatch")
         risk = sum(self._risk.values(), D(0))
-        # The local exchange reports gross cash. Production reports available cash,
-        # with resting collateral already withheld. Never count it twice as free cash.
-        reserved = risk if self._trading_env == "production" else filled_cost
-        require(abs(reported_cash - (self._settled - reserved)) < D(".0001"), "Cash mismatch")
+        # Kalshi V2 /portfolio/balance reports settled cash excluding resting order
+        # collateral (`settled - filled_cost`), while some fixtures withhold resting
+        # collateral (`settled - risk`). Accept only exact matches and always reserve
+        # full `risk` locally in `self._cash`.
+        if self._trading_env == "production":
+            delta_gross = reported_cash - (self._settled - filled_cost)
+            delta_net = reported_cash - (self._settled - risk)
+            require(
+                abs(delta_gross) < D(".0001") or abs(delta_net) < D(".0001"),
+                f"Cash mismatch (delta_gross={delta_gross}, delta_net={delta_net})",
+            )
+        else:
+            require(abs(reported_cash - (self._settled - filled_cost)) < D(".0001"), "Cash mismatch")
         self._gross = self._gross_loss_on_receipt(settlement_times, now)
         self._cash = self._settled - risk
         limits = self.settings.safety
@@ -598,8 +616,14 @@ class PilotTrader(DemoTrader):
         oid = resp["order_id"]
         if self._stream_required:
             self._watch_verified_order(oid, tk, px, rem)
-        rows = [r for r in self.demo_client.list_orders(status="resting", ticker=tk)
-                if r.get("ticker") == tk or r.get("order_id") == oid or r.get("client_order_id") == cid]
+        rows = []
+        for delay in (0.0, 0.2, 0.4, 0.8):
+            if delay:
+                time.sleep(delay)
+            rows = [r for r in self.demo_client.list_orders(status="resting", ticker=tk)
+                    if r.get("ticker") == tk or r.get("order_id") == oid or r.get("client_order_id") == cid]
+            if rows:
+                break
         require(len(rows) == 1, "Missing or ambiguous pilot order readback")
         order_history.check_readback(self.storage.conn, rows[0], cid, oid, tk, px, expires,
                                      datetime.now(timezone.utc), env=self._trading_env)

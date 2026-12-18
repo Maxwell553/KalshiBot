@@ -1,12 +1,15 @@
 """Isolated production cost measurement. No graduation, promotion or scaling authority."""
 
 import json
+import logging
 import signal
 import sqlite3
 import time
 from datetime import UTC, datetime
 from decimal import Decimal as D
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 from kalshi_weather import account_review, trial100
 from kalshi_weather.config import DEFAULT_PUBLIC_MARKET_DATA_BASE_URL as PRODUCTION
@@ -362,6 +365,7 @@ class CostPilotTrader(cost_evidence.VerifiedPricing, PilotTrader):
             self._guard()
             return super().run_cycle()
         except BaseException as exc:
+            logger.error("Cost pilot cycle halted (%s): %s (cause=%r)", type(exc).__name__, exc, exc.__cause__)
             self._ready = False
             trial100.record_halt(self.storage.conn, exc)
             raise

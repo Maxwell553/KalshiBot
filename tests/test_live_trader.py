@@ -483,3 +483,60 @@ def test_unprotected_shadow_cannot_promote_with_credentials(prod_settings, monke
         live_trader.LiveTrader(prod_settings)
     assert before == path.read_bytes()
     assert not prod_settings.db_path.exists()
+
+
+def test_full_strategy_opt_in_preserves_hard_safety_guards(prod_settings, monkeypatch):
+    from types import SimpleNamespace
+
+    assert live_trader.LiveTrader.settlement_only is True
+    # Still blocks bad clock sync even when full_strategy=True
+    bad_clock = SimpleNamespace(healthy=False, detail="skew")
+    monkeypatch.setattr(live_trader, "check_clock_sync", lambda **_kw: bad_clock)
+    with pytest.raises(SafetyViolationError, match="clock"):
+        live_trader.LiveTrader(prod_settings, full_strategy=True)
+
+    # Still blocks missing production confirmation even when full_strategy=True
+    good_clock = SimpleNamespace(healthy=True, detail="ok")
+    monkeypatch.setattr(live_trader, "check_clock_sync", lambda **_kw: good_clock)
+    unconfirmed = prod_settings.model_copy(
+        update={"safety": prod_settings.safety.model_copy(update={"live_production_confirmation": ""})}
+    )
+    with pytest.raises(SafetyViolationError, match="KALSHI_ALLOW_LIVE_PRODUCTION_TRADING"):
+        live_trader.LiveTrader(unconfirmed, full_strategy=True)
+
+    # With valid production locks + healthy clock, full_strategy=True initializes with active exits
+    with live_trader.LiveTrader(prod_settings, full_strategy=True) as trader:
+        assert trader._full_strategy is True
+        assert trader.settlement_only is False
+        assert trader._allow_real_world_taker is bool(prod_settings.strategy.allow_taker)
+        assert live_trader.LiveTrader.settlement_only is True
+
+    # Real-world taker stays off by default in evaluate_market_opportunity and only activates when opted in
+    from kalshi_weather.strategy import evaluate_market_opportunity
+    taker_cfg = prod_settings.strategy.model_copy(
+        update={"allow_taker": True, "taker_safety_margin": 0.03, "aggressive_longshot_maker": True}
+    )
+    common = dict(
+        market_ticker="KXLOWTCHI-26DEC19-B19.5",
+        series_ticker="KXLOWTCHI",
+        event_ticker="KXLOWTCHI-26DEC19",
+        station_icao="KMDW",
+        target_date_lst="2026-12-19",
+        model_prob_yes=0.35,
+        raw_model_prob_yes=0.35,
+        yes_bid=0.21,
+        yes_ask=0.28,
+        close_time_iso="2026-12-20T05:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=95.0,
+        max_contracts_per_order=60,
+        cfg=taker_cfg,
+    )
+    default_prop = evaluate_market_opportunity(**common)
+    assert default_prop.action != "PLACE_TAKER"
+    optin_prop = evaluate_market_opportunity(**common, allow_real_world_taker=True)
+    assert optin_prop.action == "PLACE_TAKER" and optin_prop.side == "bid" and optin_prop.contracts > 0

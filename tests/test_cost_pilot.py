@@ -522,3 +522,16 @@ def test_profile_keeps_explicit_operator_limits(setup):
     assert cp.profile(cfg).safety.max_open_exposure_dollars == 75
     cfg.safety.max_open_exposure_dollars = 101
     assert "invalid_max_open_exposure_dollars" in cp.issues(cp.profile(cfg))
+
+
+def test_production_reconcile_accepts_gross_balance_and_rejects_unexplained_debit(setup, monkeypatch):
+    _, ex, _ = setup
+    with boot(setup, monkeypatch) as t:
+        t._submit_order_idempotent(**proposal())
+        # Kalshi V2 /portfolio/balance reports gross settled cash without deducting resting orders.
+        ex.cash = "100"
+        t._reconcile_account()
+        assert t._risk[TK] == D("0.80") and t._cash == D("99.20")
+        ex.cash = "99.99"
+        with pytest.raises(Block, match="Cash mismatch"):
+            t._reconcile_account()

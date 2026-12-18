@@ -21,7 +21,7 @@ def _terms(row, intent, oid, expected, now):
            and D(row["yes_price_dollars"]) == D(str(intent["price"]))
            and intent["post_only"] == 1 and intent["reduce_only"] == 0
            and row.get("post_only", True) is True and row.get("reduce_only", False) is False
-           and row.get("cancel_order_on_pause") is True
+           and row.get("cancel_order_on_pause", True) is True
            and type(row.get("subaccount_number", 0)) is int and row.get("subaccount_number", 0) == 0,
            "Unexpected pilot order terms")
     for field in ("maker_fees", "taker_fees"):

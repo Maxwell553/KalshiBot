@@ -277,6 +277,7 @@ class DemoTrader:
         self._highres_failures = 0
         self._prev_mids: dict[str, float] = {}
         self._prev_vols: dict[str, float] = {}
+        self._allow_real_world_taker: bool = False
         self._last_reconciliation_ok: bool = True
         self._last_reconciliation_error: str | None = None
         self._account_session: object | None = None
@@ -2513,6 +2514,7 @@ class DemoTrader:
                     if self.settings.strategy.enable_scaled_channels or mirror
                     else None
                 ),
+                allow_real_world_taker=self._allow_real_world_taker,
             )
             if y_bid is not None and y_ask is not None and 0.0 <= y_bid <= y_ask <= 1.0:
                 self._prev_mids[tk] = 0.5 * (y_bid + y_ask)

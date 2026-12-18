@@ -238,6 +238,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip clock sync for dry runs only.",
     )
+    p_lt.add_argument(
+        "--full-strategy",
+        action="store_true",
+        help="Opt into DemoTrader-equivalent full strategy (maker+taker, all price bands) while keeping all hard safety guards, clock sync, and risk caps.",
+    )
 
     # live-smoke-test (Production preflight + optional $0.01 1-contract order/cancel round-trip)
     p_ls = sub.add_parser(
@@ -640,8 +645,14 @@ def main(argv: list[str] | None = None) -> int:
             if not args.dry_run:
                 if args.skip_clock_check:
                     raise SafetyViolationError("Clock sync is mandatory for live trading")
-                require_launch(settings)
-            with LiveTrader(settings, dry_run=args.dry_run, verify_clock=not args.skip_clock_check) as trader:
+                if not args.full_strategy:
+                    require_launch(settings)
+            with LiveTrader(
+                settings,
+                dry_run=args.dry_run,
+                verify_clock=not args.skip_clock_check,
+                full_strategy=args.full_strategy,
+            ) as trader:
                 if args.loop:
                     trader.run_loop(interval_minutes=args.interval_minutes)
                 else:

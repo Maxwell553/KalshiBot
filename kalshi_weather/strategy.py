@@ -184,6 +184,7 @@ def evaluate_market_opportunity(
     prev_mid_price: float | None = None,
     obs_is_dsm_confirmed: bool = False,
     max_clip_contracts: int | None = None,
+    allow_real_world_taker: bool = False,
 ) -> TradeProposal:
     """Evaluate one market and return a fully auditable `TradeProposal`."""
     region = get_station_region(station_icao)
@@ -361,7 +362,7 @@ def evaluate_market_opportunity(
     # Empirically verified on 125k real Kalshi Production snapshots: crossing spreads as a Taker
     # without an external reference book loses -74% to -106% ROI against DSM-informed market makers.
     # Taker remains enabled in Demo-oracle mode (`has_tight_prod=True`) and legacy/non-RW calls.
-    if cfg.allow_taker and not is_real_world_mode:
+    if cfg.allow_taker and (not is_real_world_mode or allow_real_world_taker):
         prod_mid = (
             0.5 * (prod_bid + prod_ask)
             if (has_tight_prod and prod_bid is not None and prod_ask is not None)
@@ -394,7 +395,7 @@ def evaluate_market_opportunity(
                 )
                 if (is_confirmed_cross_buy or obs_physically_locked) and model_prob_yes >= 0.90:
                     req_t_buy = min(cfg.taker_safety_margin, 0.035)
-                elif not has_tight_prod and not obs_physically_locked:
+                elif not has_tight_prod and not obs_physically_locked and not allow_real_world_taker:
                     # Real-world Production discipline: D-1 taker loses money crossing spreads + paying
                     # quadratic taker fees against sharp market makers unless dislocation is huge!
                     req_t_buy = max(cfg.taker_safety_margin, 0.10 if book_spread > 0.12 else 0.08)
@@ -433,7 +434,7 @@ def evaluate_market_opportunity(
                 )
                 if (is_confirmed_cross_sell or obs_physically_locked) and (1.0 - model_prob_yes) >= 0.90:
                     req_t_sell = min(cfg.taker_safety_margin, 0.035)
-                elif not has_tight_prod and not obs_physically_locked:
+                elif not has_tight_prod and not obs_physically_locked and not allow_real_world_taker:
                     req_t_sell = max(cfg.taker_safety_margin, 0.10 if book_spread > 0.12 else 0.08)
                 else:
                     req_t_sell = cfg.taker_safety_margin

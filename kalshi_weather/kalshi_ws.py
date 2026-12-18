@@ -434,7 +434,7 @@ class ToxicFlowWatcher:
             if w.side == "ask":
                 if md > self.max_adverse_mid_delta:
                     reason = f"Adverse upward mid move {md:+.3f} > +{self.max_adverse_mid_delta:.3f}"
-                elif imb > self.max_toxic_imbalance and md >= 0.0:
+                elif imb > self.max_toxic_imbalance and md > 0.005:
                     reason = f"Toxic bid-wall imbalance {imb:+.2f} > +{self.max_toxic_imbalance:.2f}"
                 elif b_bid is not None and b_bid >= w.limit_price - 0.005:
                     reason = f"Best YES bid ({b_bid:.2f}) reached resting ask ({w.limit_price:.2f})"
@@ -443,7 +443,7 @@ class ToxicFlowWatcher:
             else:
                 if md < -self.max_adverse_mid_delta:
                     reason = f"Adverse downward mid move {md:+.3f} < -{self.max_adverse_mid_delta:.3f}"
-                elif imb < -self.max_toxic_imbalance and md <= 0.0:
+                elif imb < -self.max_toxic_imbalance and md < -0.005:
                     reason = f"Toxic ask-wall imbalance {imb:+.2f} < -{self.max_toxic_imbalance:.2f}"
                 elif b_ask is not None and b_ask <= w.limit_price + 0.005:
                     reason = f"Best YES ask ({b_ask:.2f}) reached resting bid ({w.limit_price:.2f})"
@@ -1077,6 +1077,7 @@ class LiveExecutionSupervisor:
         try:
             if self._cancel_order_fn is None:
                 raise RuntimeError("No cancellation handler")
+            logger.info("WS cancel triggered for %s (%s): %s", oid, trig.market_ticker, trig.reason)
             ack = self._cancel_order_fn(oid, trig.market_ticker)
             order_receipts.require_engine_timestamp(ack)
             order_receipts.canceled(ack, order_id=oid, ticker=trig.market_ticker,

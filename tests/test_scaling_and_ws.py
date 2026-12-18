@@ -450,6 +450,34 @@ def test_live_orderbook_state_and_toxic_flow_watcher() -> None:
     assert len(ev_trigs) == 1
     assert ev_trigs[0].order_id == "oid-2"
 
+    # A small 1c-improved resting ask creates high top-of-book imbalance on a stationary
+    # book (md == 0.0) and must NOT self-cancel until actual upward mid pressure arrives.
+    small_book = LiveOrderbookState(market_ticker="KXHIGHTDC-26DEC18-B53.5")
+    small_book.apply_snapshot(
+        {"yes": [[8, 50]], "no": [[88, 3], [87, 40]]},
+        now_mono=200.0,
+    )
+    assert small_book.book_imbalance > 0.80
+    watcher.register(
+        RestingOrderWatch(
+            order_id="oid-small",
+            market_ticker="KXHIGHTDC-26DEC18-B53.5",
+            side="ask",
+            limit_price=0.12,
+            fair_prob_yes=0.05,
+            min_net_ev=0.02,
+        )
+    )
+    assert watcher.evaluate_book(small_book, now_mono=205.0) == []
+    # A single 1c bid tick (md = +0.005) does not false-trigger imbalance self-cancel,
+    # whereas a 2c upward bid move (md = +0.010 > 0.005) paired with high bid-wall imbalance DOES cancel.
+    small_book.apply_delta({"side": "yes", "price": 9, "delta": 50}, now_mono=208.0)
+    assert watcher.evaluate_book(small_book, now_mono=208.0) == []
+    small_book.apply_delta({"side": "yes", "price": 10, "delta": 50}, now_mono=210.0)
+    up_trigs = watcher.evaluate_book(small_book, now_mono=210.0)
+    assert len(up_trigs) == 1
+    assert up_trigs[0].order_id == "oid-small"
+
 
 def _encode_server_text_frame(payload: bytes) -> bytes:
     header = bytearray([0x81])

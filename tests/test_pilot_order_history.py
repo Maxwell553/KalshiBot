@@ -135,3 +135,36 @@ def test_history_fetch_time_counts_toward_dispatch_deadline(pilot, monkeypatch):
     with pytest.raises(SafetyViolationError, match="snapshot expired"):
         trader._check_opening_dispatch(proposal()["ticker"])
     assert not ex.requests
+
+
+def test_omitted_cancel_order_on_pause_passes_while_explicit_false_fails(pilot):
+    trader, ex = pilot
+    trader._submit_order_idempotent(**proposal())
+    ex.orders["shadow-1"].pop("cancel_order_on_pause", None)
+    trader._reconcile_account()
+    assert trader._ready
+    ex.orders["shadow-1"]["cancel_order_on_pause"] = False
+    with pytest.raises(SafetyViolationError):
+        trader._reconcile_account()
+    assert not trader._ready
+
+
+def test_post_readback_retries_brief_exchange_visibility_lag(pilot, monkeypatch):
+    from kalshi_weather.pilot100 import demo as pilot_demo
+    trader, ex = pilot
+    read = trader.demo_client.list_orders
+    calls = {"resting": 0}
+
+    def lagged(**kw):
+        if kw.get("status") == "resting" and kw.get("ticker"):
+            calls["resting"] += 1
+            if calls["resting"] < 3:
+                return []
+        return read(**kw)
+
+    monkeypatch.setattr(trader.demo_client, "list_orders", lagged)
+    monkeypatch.setattr(pilot_demo.time, "sleep", lambda _s: None)
+    resp = trader._submit_order_idempotent(**proposal())
+    assert resp["order_id"] == "shadow-1"
+    assert calls["resting"] == 3
+    assert trader._ready
