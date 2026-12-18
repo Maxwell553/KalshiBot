@@ -787,12 +787,16 @@ class DemoTrader:
             tkey_f = build_target_key(st_f, {"ticker": tk_f})
             mp_f = self.storage.get_station_mapping_by_target(tkey_f)
             icao_f = str(mp_f["icao_station"]) if mp_f else ""
-            seg_f = classify_strategy_segment(
-                series_ticker=st_f,
-                side=m_side,
-                limit_price=float(yp_f),
-                is_taker=bool(nf.get("is_taker")),
-            )
+            prior_rec = self.markout_monitor._by_fill.get(str(nf["fill_id"]))
+            if prior_rec is not None:
+                seg_f = prior_rec.segment
+            else:
+                seg_f = classify_strategy_segment(
+                    series_ticker=st_f,
+                    side=m_side,
+                    limit_price=float(yp_f),
+                    is_taker=bool(nf.get("is_taker")),
+                )
             self.markout_monitor.record_fill(
                 market_ticker=tk_f,
                 segment=seg_f,

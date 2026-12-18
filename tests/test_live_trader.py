@@ -1012,3 +1012,39 @@ def test_taker_fills_do_not_contaminate_passive_maker_markout_throttle():
     # Excluding historical taker fill_ids keeps passive maker segment healthy without mutating DB rows
     clean = mon.get_segment_throttle("TEMP_LONGSHOT_SELL", exclude_fill_ids={"taker-0", "taker-1"})
     assert clean.status == "HEALTHY" and clean.sample_count == 3 and clean.size_multiplier == 1.0
+
+
+def test_register_receipt_fills_preserves_hydrated_historical_segment(prod_settings):
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        # Simulate pre-existing legacy taker fill stored under TEMP_LONGSHOT_SELL in live_fill_markouts
+        trader.markout_monitor.record_fill(
+            market_ticker="KXLOWTOKC-26DEC19-B24.5",
+            segment="TEMP_LONGSHOT_SELL",
+            side="ask",
+            fill_price=0.24,
+            contracts=12.0,
+            model_prob=None,
+            fill_ts="2026-12-18T21:41:11Z",
+            fill_id="legacy-taker-1",
+            fee_dollars=0.15,
+        )
+        # Re-registering the same authenticated fill receipt with is_taker=True must preserve its stored segment
+        trader._register_receipt_fills(
+            [
+                {
+                    "fill_id": "legacy-taker-1",
+                    "order_id": "ord-1",
+                    "market_ticker": "KXLOWTOKC-26DEC19-B24.5",
+                    "side": "no",
+                    "action": "sell",
+                    "count": 12.0,
+                    "yes_price": 0.24,
+                    "no_price": 0.76,
+                    "fee_dollars": 0.15,
+                    "is_taker": True,
+                    "created_time": "2026-12-18T21:41:11Z",
+                    "raw": {"book_side": "ask", "side": "no", "action": "sell"},
+                }
+            ]
+        )
+        assert trader.markout_monitor._by_fill["legacy-taker-1"].segment == "TEMP_LONGSHOT_SELL"
