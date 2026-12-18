@@ -1280,7 +1280,8 @@ class DemoTrader:
                     obs_5m = fetch_live_nws_5min_observations(
                         icaos,
                         limit=6,
-                        timeout_seconds=8.0,
+                        timeout_seconds=4.0,
+                        max_workers=10,
                         user_agent=self.settings.nws_user_agent,
                         failures_out=failures_5m,
                     )
@@ -1934,6 +1935,54 @@ class DemoTrader:
         summary.fills_reconciled += self._post_submit_fills
         return summary
 
+    @staticmethod
+    def _event_exposure_key(
+        market_ticker: str,
+        event_ticker: str | None = None,
+        series_ticker: str | None = None,
+    ) -> str:
+        """Per-event exposure key: isolate KXRAIN cities by market_ticker instead of shared date event."""
+        tk = str(market_ticker or "").strip()
+        series = str(series_ticker or (tk.split("-")[0] if tk else "")).strip().upper()
+        if series == "KXRAIN" or tk.upper().startswith("KXRAIN-"):
+            return tk
+        if event_ticker:
+            return str(event_ticker).strip()
+        parts = tk.split("-")
+        return "-".join(parts[:2]) if len(parts) >= 2 else tk
+
+    @staticmethod
+    def _is_passive_tp_rw_within_book_band(
+        qty: float,
+        target_tp_yes: float,
+        best_yes_bid: float | None,
+        best_yes_ask: float | None,
+        *,
+        max_distance: float = 0.12,
+    ) -> bool:
+        """Require PASSIVE-TP-RW quotes to sit within `max_distance` of the current book touch."""
+        if qty > 0:
+            return best_yes_ask is None or target_tp_yes <= round(best_yes_ask + max_distance, 2) + 1e-9
+        return best_yes_bid is None or target_tp_yes >= round(best_yes_bid - max_distance, 2) - 1e-9
+
+    @staticmethod
+    def _resize_maker_for_budget(
+        eff_contracts: int,
+        cost_pc: float,
+        avail_budget: float,
+        *,
+        enable_diversified_maker: bool,
+    ) -> int:
+        """Resize a cap-clipped opening maker order; drop 1-contract / <$1.50 scraps under diversified maker."""
+        if avail_budget <= 0.0 or cost_pc <= 0.0:
+            return 0
+        resized_cts = min(int(eff_contracts), int(avail_budget / cost_pc))
+        if enable_diversified_maker and (
+            resized_cts < 2 or round(resized_cts * cost_pc, 4) < 1.50 - 1e-9
+        ):
+            return 0
+        return max(0, resized_cts)
+
     def _run_trading_cycle(self) -> DemoCycleSummary:
         self._assert_execution_environment()
         self.safety_guard.assert_venue(self.settings.trading_base_url)
@@ -1941,7 +1990,14 @@ class DemoTrader:
         if engaged:
             self.cancel_all_resting_orders(reason=f"Kill switch engaged: {ks_reason}")
         self.safety_guard.assert_startup_safe()
-        now = datetime.now(timezone.utc)
+
+        # Refresh weather feeds BEFORE `_reconcile_account()` so a slow NWS/Open-Meteo HTTP
+        # response never eats into the strict 60s account-snapshot dispatch TTL.
+        self._refresh_live_asos_metars()
+        self._refresh_highres_conus_forecasts()
+        self._refresh_live_mos_bulletins()
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         cycle_bucket = now.strftime("%Y%m%dT%H%M")
 
@@ -2056,11 +2112,12 @@ class DemoTrader:
 
         def _ticker_event_and_city_day(ticker: str) -> tuple[str, tuple[str, str] | None]:
             parts = ticker.split("-")
-            evt_tk = "-".join(parts[:2]) if len(parts) >= 2 else ticker
+            raw_evt = "-".join(parts[:2]) if len(parts) >= 2 else ticker
             series_part = parts[0] if parts else ticker
+            evt_tk = self._event_exposure_key(ticker, event_ticker=raw_evt, series_ticker=series_part)
             tkey = build_target_key(series_part, {"ticker": ticker})
             mp = self.storage.get_station_mapping_by_target(tkey)
-            td = parse_event_target_date(evt_tk)
+            td = parse_event_target_date(raw_evt)
             if mp and mp.get("icao_station") and td:
                 return evt_tk, (str(mp["icao_station"]).upper(), td)
             return evt_tk, None
@@ -2153,13 +2210,8 @@ class DemoTrader:
                 f"{reason}; max_daily_loss_dollars tripped and resting orders canceled."
             )
 
-        # Refresh live 0.1°C ASOS METARs (<0.4s) + hourly elite Open-Meteo models (<0.6s) + NOAA MOS (every 30m)
-        self._refresh_live_asos_metars()
-        self._refresh_highres_conus_forecasts()
-        self._refresh_live_mos_bulletins()
-
-        # Account snapshots and idempotency keys refer to cycle start. Decisions
-        # must not predate weather reads made during the refresh above.
+        # Account snapshots and idempotency keys refer to cycle start; weather feeds were
+        # refreshed immediately prior to `_reconcile_account()` above.
         now = datetime.now(timezone.utc).replace(microsecond=0)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -2620,12 +2672,18 @@ class DemoTrader:
                                 valid_tp = (
                                     0.10 <= target_tp_yes <= 0.96
                                     and (best_yes_bid is None or target_tp_yes > best_yes_bid)
+                                    and self._is_passive_tp_rw_within_book_band(
+                                        qty, target_tp_yes, best_yes_bid, best_yes_ask
+                                    )
                                 )
                             else:
                                 target_tp_yes = round(1.0 - target_exit_val, 2)
                                 valid_tp = (
                                     0.04 <= target_tp_yes <= 0.90
                                     and (best_yes_ask is None or target_tp_yes < best_yes_ask)
+                                    and self._is_passive_tp_rw_within_book_band(
+                                        qty, target_tp_yes, best_yes_bid, best_yes_ask
+                                    )
                                 )
                 elif hold_val < avg_cost - 0.03:
                     tp_mode = "PASSIVE-SALVAGE"
@@ -3254,6 +3312,11 @@ class DemoTrader:
             )
             rem_reg = eff_reg_cap - exposure_by_region[p.region]
             rem_tot = effective_max_exposure - total_exposure
+            p_evt_key = self._event_exposure_key(
+                p.market_ticker,
+                event_ticker=p.event_ticker,
+                series_ticker=p.series_ticker,
+            )
             p_city_day = (p.station_icao.upper(), p.target_date_lst) if (p.station_icao and p.target_date_lst) else None
             if self.settings.enable_diversified_maker and not is_phys_lock_bond:
                 max_evt_cap = round(
@@ -3262,7 +3325,7 @@ class DemoTrader:
                 max_cd_cap = round(
                     float(self.settings.diversified_max_city_day_exposure_pct) * account_equity, 2
                 )
-                rem_evt = max(0.0, max_evt_cap - exposure_by_event[p.event_ticker])
+                rem_evt = max(0.0, max_evt_cap - exposure_by_event[p_evt_key])
                 rem_cd = (
                     max(0.0, max_cd_cap - exposure_by_city_day[p_city_day])
                     if p_city_day is not None
@@ -3537,7 +3600,12 @@ class DemoTrader:
             avail_budget = min(rem_mkt, rem_reg, rem_tot, rem_evt, rem_cd, max(balance - cash_reserve, 0.0))
             if p.is_maker and eff_max_loss > avail_budget + 1e-6 and avail_budget > 0.0:
                 cost_pc = eff_limit if p.side == "bid" else max(1.0 - eff_limit, 0.01)
-                resized_cts = min(eff_contracts, int(avail_budget / cost_pc))
+                resized_cts = self._resize_maker_for_budget(
+                    eff_contracts,
+                    cost_pc,
+                    avail_budget,
+                    enable_diversified_maker=bool(self.settings.enable_diversified_maker),
+                )
                 if resized_cts >= 1:
                     eff_contracts = resized_cts
                     eff_max_loss = round(resized_cts * cost_pc, 4)
@@ -3684,7 +3752,7 @@ class DemoTrader:
                         total_exposure += actual_exp
                         exposure_by_ticker[p.market_ticker] += actual_exp
                         exposure_by_region[p.region] += actual_exp
-                        exposure_by_event[p.event_ticker] += actual_exp
+                        exposure_by_event[p_evt_key] += actual_exp
                         if p_city_day is not None:
                             exposure_by_city_day[p_city_day] += actual_exp
                         balance = max(0.0, balance - actual_exp - actual_fee)
@@ -3742,7 +3810,7 @@ class DemoTrader:
                             rem_evt_l = max(
                                 0.0,
                                 round(float(self.settings.diversified_max_event_exposure_pct) * account_equity, 2)
-                                - exposure_by_event[p.event_ticker],
+                                - exposure_by_event[p_evt_key],
                             )
                             rem_cd_l = (
                                 max(
@@ -3790,7 +3858,7 @@ class DemoTrader:
                             total_exposure += float(l_res["exposure_delta"])
                             exposure_by_ticker[p.market_ticker] += float(l_res["exposure_delta"])
                             exposure_by_region[p.region] += float(l_res["exposure_delta"])
-                            exposure_by_event[p.event_ticker] += float(l_res["exposure_delta"])
+                            exposure_by_event[p_evt_key] += float(l_res["exposure_delta"])
                             if p_city_day is not None:
                                 exposure_by_city_day[p_city_day] += float(l_res["exposure_delta"])
                             balance = max(0.0, balance - float(l_res["cash_delta"]))
@@ -3800,7 +3868,7 @@ class DemoTrader:
                     total_exposure += eff_max_loss
                     exposure_by_ticker[p.market_ticker] += eff_max_loss
                     exposure_by_region[p.region] += eff_max_loss
-                    exposure_by_event[p.event_ticker] += eff_max_loss
+                    exposure_by_event[p_evt_key] += eff_max_loss
                     if p_city_day is not None:
                         exposure_by_city_day[p_city_day] += eff_max_loss
                     if p.is_maker:

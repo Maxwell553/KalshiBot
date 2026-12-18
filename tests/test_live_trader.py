@@ -1192,3 +1192,83 @@ def test_refresh_highres_conus_skips_http_when_sqlite_is_fresh(prod_settings, mo
         assert trader._refresh_highres_conus_forecasts(db_fresh_minutes=45.0) == 0
         assert http_called is False
         assert trader._last_highres_refresh_monotonic > 0.0
+
+
+def test_weather_refreshes_run_before_reconcile_account_and_5min_defaults(prod_settings, monkeypatch):
+    """Weather refreshes must precede _reconcile_account so slow NWS/Open-Meteo HTTP never eats the 60s TTL."""
+    import inspect
+    from kalshi_weather import weather_nws
+
+    sig = inspect.signature(weather_nws.fetch_live_nws_5min_observations)
+    assert sig.parameters["timeout_seconds"].default == pytest.approx(4.0)
+    assert sig.parameters["max_workers"].default == 10
+
+    order: list[str] = []
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        monkeypatch.setattr(trader, "_refresh_live_asos_metars", lambda: order.append("asos") or 0)
+        monkeypatch.setattr(trader, "_refresh_highres_conus_forecasts", lambda: order.append("highres") or 0)
+        monkeypatch.setattr(trader, "_refresh_live_mos_bulletins", lambda: order.append("mos") or 0)
+
+        def _fake_reconcile():
+            order.append("reconcile")
+            trader._last_reconciliation_ok = False
+            trader._last_reconciliation_error = "stop-after-reconcile"
+            return (100.0, 0.0, [], [], 0, 0)
+
+        monkeypatch.setattr(trader, "_reconcile_account", _fake_reconcile)
+        trader._run_trading_cycle()
+    assert order == ["asos", "highres", "mos", "reconcile"]
+
+
+def test_kxrain_event_exposure_keys_by_market_ticker_not_shared_date_event():
+    """KXRAIN cities share event_ticker KXRAIN-26DEC18; DemoTrader must key KXRAIN by market_ticker."""
+    tpa_key = demo_trader.DemoTrader._event_exposure_key(
+        "KXRAIN-26DEC18-TPA", event_ticker="KXRAIN-26DEC18", series_ticker="KXRAIN"
+    )
+    pit_key = demo_trader.DemoTrader._event_exposure_key(
+        "KXRAIN-26DEC18-PIT", event_ticker="KXRAIN-26DEC18", series_ticker="KXRAIN"
+    )
+    # Also verify ticker-only invocation (used by `_ticker_event_and_city_day` on existing positions/orders)
+    assert demo_trader.DemoTrader._event_exposure_key("KXRAIN-26DEC18-TPA") == "KXRAIN-26DEC18-TPA"
+    assert tpa_key == "KXRAIN-26DEC18-TPA"
+    assert pit_key == "KXRAIN-26DEC18-PIT"
+    assert tpa_key != pit_key
+    # Temperature brackets in the same event still share event_ticker
+    assert (
+        demo_trader.DemoTrader._event_exposure_key(
+            "KXHIGHTORL-26DEC19-T62", event_ticker="KXHIGHTORL-26DEC19", series_ticker="KXHIGHTORL"
+        )
+        == "KXHIGHTORL-26DEC19"
+    )
+    assert (
+        demo_trader.DemoTrader._event_exposure_key("KXHIGHTORL-26DEC19-T69")
+        == "KXHIGHTORL-26DEC19"
+    )
+
+
+def test_passive_tp_rw_skips_far_otm_quotes_beyond_12c_from_touch():
+    """PASSIVE-TP-RW must skip long-YES asks >12c above best_yes_ask and short-YES bids >12c below best_yes_bid."""
+    check = demo_trader.DemoTrader._is_passive_tp_rw_within_book_band
+    # OKC long YES: target_tp_yes=0.42 vs best_yes_ask=0.20 (22c away) -> skipped
+    assert check(qty=5.0, target_tp_yes=0.42, best_yes_bid=0.18, best_yes_ask=0.20) is False
+    # Exact boundary (+12c above ask) -> allowed; +13c -> rejected
+    assert check(qty=5.0, target_tp_yes=0.32, best_yes_bid=0.18, best_yes_ask=0.20) is True
+    assert check(qty=5.0, target_tp_yes=0.33, best_yes_bid=0.18, best_yes_ask=0.20) is False
+    # Short YES: target_tp_yes=0.05 vs best_yes_bid=0.25 (20c away) -> skipped
+    assert check(qty=-5.0, target_tp_yes=0.05, best_yes_bid=0.25, best_yes_ask=0.28) is False
+    # Exact boundary (-12c below bid) -> allowed; -13c -> rejected
+    assert check(qty=-5.0, target_tp_yes=0.13, best_yes_bid=0.25, best_yes_ask=0.28) is True
+    assert check(qty=-5.0, target_tp_yes=0.12, best_yes_bid=0.25, best_yes_ask=0.28) is False
+
+
+def test_diversified_maker_skips_one_contract_scraps_after_cap_clipping():
+    """Leftover $1.77 -> 1x @ $0.11 ($0.89 risk) must be skipped under diversified maker, kept when disabled."""
+    resize = demo_trader.DemoTrader._resize_maker_for_budget
+    # KXHIGHTORL-26DEC19-T69: SELL YES @ $0.11 -> cost_pc=$0.89, avail_budget=$1.77 -> int(1.77/0.89)=1 -> dropped!
+    assert resize(10, 0.89, 1.77, enable_diversified_maker=True) == 0
+    # Tiny multi-contract scrap (<$1.50 notional, e.g., 2x @ $0.50 = $1.00) -> dropped under diversified maker
+    assert resize(10, 0.50, 1.20, enable_diversified_maker=True) == 0
+    # Legacy / pilot100 (enable_diversified_maker=False) keeps 1-contract behavior intact
+    assert resize(10, 0.89, 1.77, enable_diversified_maker=False) == 1
+    # Meaningful resize (5x @ $0.91 = $4.55 risk) stays intact under diversified maker
+    assert resize(15, 0.91, 4.60, enable_diversified_maker=True) == 5
