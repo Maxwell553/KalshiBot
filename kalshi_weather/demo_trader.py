@@ -2857,13 +2857,76 @@ class DemoTrader:
                     and passive_submitted_this_cycle < 3
                     and hourly_orders_used < passive_slot_cap
                 ):
-                    tp_risk = tp_qty * (target_tp_yes if tp_side == "bid" else 1-target_tp_yes)
+                    tp_cost_pc = target_tp_yes if tp_side == "bid" else (1.0 - target_tp_yes)
+                    tp_risk = tp_qty * tp_cost_pc
                     tp_region = _ticker_region(tk)
-                    if (tp_risk + total_exposure > effective_max_exposure + 1e-9
-                            or tp_risk + exposure_by_region[tp_region] > self.settings.strategy.max_region_exposure_dollars + 1e-9
-                            or tp_risk > self.settings.strategy.max_dollars_per_trade + 1e-9
-                            or balance - tp_risk < self.settings.safety.min_cash_reserve_dollars):
-                        continue
+                    tp_rem_total = effective_max_exposure - total_exposure
+                    tp_rem_reg = self.settings.strategy.max_region_exposure_dollars - exposure_by_region[tp_region]
+                    tp_rem_cash = balance - self.settings.safety.min_cash_reserve_dollars
+                    tp_rem_trade = self.settings.strategy.max_dollars_per_trade
+                    tp_avail = min(tp_rem_total, tp_rem_reg, tp_rem_cash, tp_rem_trade)
+
+                    # Urgent PASSIVE-SALVAGE on a held position must never be starved out by unfilled
+                    # opening makers on other markets: preempt one unfilled opening order to free room.
+                    if (
+                        tp_mode == "PASSIVE-SALVAGE"
+                        and tp_risk > tp_rem_total + 1e-9
+                        and tp_rem_reg >= tp_cost_pc
+                        and tp_rem_cash >= tp_cost_pc
+                        and active_resting
+                    ):
+                        held_tks_b = {
+                            str(p_b.get("ticker") or "")
+                            for p_b in positions
+                            if abs(parse_float(p_b.get("position_fp") or p_b.get("position")) or 0.0) >= 1.0
+                        }
+                        unfilled_open_b = [
+                            ro_b
+                            for ro_b in active_resting
+                            if str(ro_b.get("ticker") or ro_b.get("market_ticker") or "") not in held_tks_b
+                            and ro_b.get("order_id")
+                        ]
+                        if unfilled_open_b:
+                            # Cancel the largest-collateral unfilled opening order first so 1 cancel frees enough room
+                            victim = max(unfilled_open_b, key=lambda o_b: resting_principal(o_b))
+                            v_oid = str(victim.get("order_id") or "")
+                            v_tk = str(victim.get("ticker") or victim.get("market_ticker") or "")
+                            try:
+                                order_receipts.cancel_observed(self.demo_client, victim)
+                                summary.orders_canceled += 1
+                                self.storage.upsert_demo_order(
+                                    {
+                                        "order_id": v_oid,
+                                        "client_order_id": victim.get("client_order_id"),
+                                        "market_ticker": v_tk,
+                                        "side": str(victim.get("book_side") or victim.get("side") or "ask"),
+                                        "price": parse_float(victim.get("yes_price_dollars") or victim.get("price")) or 0.0,
+                                        "count": parse_float(victim.get("initial_count_fp") or victim.get("count")) or 0.0,
+                                        "fill_count": parse_float(victim.get("fill_count_fp") or victim.get("fill_count")) or 0.0,
+                                        "remaining_count": 0.0,
+                                        "status": "canceled",
+                                        "canceled_reason": f"Preempted for PASSIVE-SALVAGE on {tk}",
+                                    },
+                                    trading_env=self._trading_env,
+                                )
+                                logger.info(
+                                    "Preempted unfilled opening order %s on %s to free headroom for PASSIVE-SALVAGE on %s",
+                                    v_oid,
+                                    v_tk,
+                                    tk,
+                                )
+                            except Exception as exc:
+                                logger.warning("Unconfirmed salvage-preemption cancel on %s: %s", v_tk, exc)
+                            return summary
+
+                    # Resize passive exit cleanly if headroom fits a partial clip (e.g. position > max_dollars_per_trade)
+                    if tp_risk > tp_avail + 1e-9:
+                        fit_qty = int(tp_avail // max(tp_cost_pc, 0.01)) if tp_avail > 0.0 else 0
+                        if fit_qty >= 1 and (tp_mode == "PASSIVE-SALVAGE" or fit_qty >= 4 or (fit_qty * expected_exit_val) >= 3.00):
+                            tp_qty = fit_qty
+                            tp_risk = tp_qty * tp_cost_pc
+                        else:
+                            continue
                     tp_ctx = OrderSafetyContext(
                         contracts=tp_qty,
                         order_max_loss_dollars=tp_risk,

@@ -433,8 +433,16 @@ class ObservationIndex:
                 if track_audit:
                     self._record("nws_observations_blocked_by_ingestion_lag", (icao, obs_dt.isoformat()))
                 continue
-            if parse_metar_active_liquid_rain(raw_txt):
+            txt = str(raw_txt or "").strip()
+            if not txt:
+                continue
+            is_rain_now = parse_metar_active_liquid_rain(txt)
+            if is_rain_now:
                 rain_today = True
                 if obs_dt >= recent_cutoff:
                     rain_recent = True
+            elif obs_dt >= recent_cutoff and ("METAR" in txt or "SPECI" in txt or "RMK" in txt):
+                # A newer official METAR/SPECI with dry sky or RAE (rain ended) clears active-now status
+                # while preserving `rain_today = True`.
+                rain_recent = False
         return rain_today, rain_recent

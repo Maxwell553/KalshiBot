@@ -1491,3 +1491,49 @@ def test_opening_order_stale_or_toxic_reason_protects_ev_and_recycles_dead_quote
     # Drifted >=3c behind touch AFTER 6m: cancel to recycle dead collateral!
     assert check(side="ask", order_yes_price=0.11, fair_prob_yes=0.04, best_yes_bid=0.05, best_yes_ask=0.08, age_minutes=7.5) is not None
     assert check(side="bid", order_yes_price=0.70, fair_prob_yes=0.82, best_yes_bid=0.73, best_yes_ask=0.78, age_minutes=8.0) is not None
+
+
+def test_active_liquid_rain_recent_clears_when_newer_metar_reports_rain_ended(tmp_path: Path) -> None:
+    """Newer METAR with RAE / dry sky clears active_rain_recent while keeping active_rain_today=True."""
+    from kalshi_weather.observation_index import ObservationIndex
+    from kalshi_weather.storage import WeatherStorage
+
+    st = WeatherStorage(tmp_path / "rain_end.sqlite")
+    try:
+        st.conn.executemany(
+            """
+            INSERT INTO nws_observations
+                (station_icao, obs_time_utc, fetched_at, temp_c, temp_f, raw_text)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "KMCO",
+                    "2026-12-19T01:53:00Z",
+                    "2026-12-19T01:56:00Z",
+                    16.0,
+                    60.8,
+                    "METAR KMCO 190153Z 35008KT 10SM -RA OVC041 16/13 A3004 RMK RAB42",
+                ),
+                (
+                    "KMCO",
+                    "2026-12-19T02:53:00Z",
+                    "2026-12-19T02:56:00Z",
+                    16.0,
+                    60.8,
+                    "METAR KMCO 190253Z 01006KT 10SM FEW040 SCT065 A3001 RMK RAE02",
+                ),
+            ],
+        )
+        st.conn.commit()
+        idx = ObservationIndex(st.conn)
+        t_during = datetime(2026, 12, 19, 2, 10, 0, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 19, 3, 0, 0, tzinfo=timezone.utc)
+        assert idx.load_intraday_active_liquid_rain(
+            station_icao="KMCO", target_date_lst="2026-12-18", tz_name="America/New_York", as_of_dt=t_during
+        ) == (True, True)
+        assert idx.load_intraday_active_liquid_rain(
+            station_icao="KMCO", target_date_lst="2026-12-18", tz_name="America/New_York", as_of_dt=t_after
+        ) == (True, False)
+    finally:
+        st.close()
