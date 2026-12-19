@@ -1459,3 +1459,19 @@ def test_demo_trader_skips_celsius_and_snow_series_before_list_markets(prod_sett
         )
         trader._run_trading_cycle()
     assert fetched_series == ["KXHIGHNY", "KXLOWTCHI"]
+
+
+def test_normalize_nws_raw_text_prevents_metar_prefix_churn() -> None:
+    """NWS bare METAR rawMessage must normalize to canonical `METAR ...` matching AviationWeather."""
+    from kalshi_weather.weather_nws import _normalize_nws_raw_text
+
+    assert _normalize_nws_raw_text(
+        "KMCO 190153Z 35008KT 10SM -RA OVC041 16/13 A3004 RMK RAB42", "Light Rain"
+    ) == "METAR KMCO 190153Z 35008KT 10SM -RA OVC041 16/13 A3004 RMK RAB42"
+    assert _normalize_nws_raw_text(
+        "METAR KMCO 190153Z 35008KT 10SM -RA OVC041 16/13 A3004 RMK RAB42", "Light Rain"
+    ) == "METAR KMCO 190153Z 35008KT 10SM -RA OVC041 16/13 A3004 RMK RAB42"
+    assert _normalize_nws_raw_text(
+        "SPECI KPIT 190128Z 27005KT 9SM -SN 00/M03 RMK AO2", "Light Snow"
+    ) == "SPECI KPIT 190128Z 27005KT 9SM -SN 00/M03 RMK AO2"
+    assert _normalize_nws_raw_text("", "Clear") == "Clear"

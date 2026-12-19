@@ -280,7 +280,9 @@ class NWSClient:
                     "precip_last_hour_mm": float(p1h) if p1h is not None else None,
                     "precip_6h_mm": float(p6h) if p6h is not None else None,
                     "wind_speed_kmh": float(wind) if wind is not None else None,
-                    "raw_text": props.get("rawMessage") or props.get("textDescription"),
+                    "raw_text": _normalize_nws_raw_text(
+                        props.get("rawMessage"), props.get("textDescription")
+                    ),
                 }
             )
         return rows
@@ -389,6 +391,23 @@ METAR_ACTIVE_LIQUID_RAIN_RE = re.compile(
     r"(?:^|\s)(?:[+-]?(?:SH|TS|FZ)?RA|[+-]?DZ)(?:\s|$)|\bRAB\d{2}"
 )
 NWS_TEXT_LIQUID_RAIN_RE = re.compile(r"\b(?:rain|drizzle|showers|thunderstorm)\b", re.IGNORECASE)
+
+
+_METAR_BODY_RE = re.compile(r"^[A-Z0-9]{4}\s+\d{6}Z\b")
+
+
+def _normalize_nws_raw_text(raw_msg: Any, text_desc: Any) -> str | None:
+    """Normalize bare NWS METAR rawMessage (`KMCO 190153Z ...`) to canonical `METAR ...` format."""
+    if raw_msg is not None:
+        s = str(raw_msg).strip()
+        if s:
+            if _METAR_BODY_RE.match(s):
+                return f"METAR {s}"
+            return s
+    if text_desc is not None:
+        s = str(text_desc).strip()
+        return s or None
+    return None
 
 
 def parse_metar_active_liquid_rain(raw_text: str | None) -> bool:
@@ -922,7 +941,9 @@ def fetch_live_nws_5min_observations(
                     "precip_last_hour_mm": float(p1h) if p1h is not None else None,
                     "precip_6h_mm": float(p6h) if p6h is not None else None,
                     "wind_speed_kmh": float(wind) if wind is not None else None,
-                    "raw_text": props.get("rawMessage") or props.get("textDescription"),
+                    "raw_text": _normalize_nws_raw_text(
+                        props.get("rawMessage"), props.get("textDescription")
+                    ),
                 }
             )
         if not rows:

@@ -2555,14 +2555,16 @@ class DemoTrader:
                         )
                         hourly_orders_used += 1
                         summary.orders_submitted += 1
-                        cooldown_min = int(getattr(self.settings, "autoexit_cooldown_minutes", 30) or 0)
-                        if cooldown_min > 0:
-                            self._autoexit_cooldown_until[tk] = now.astimezone(timezone.utc) + timedelta(
-                                minutes=cooldown_min
-                            )
                         fill_cnt = parse_float(resp.get("fill_count_fp") or resp.get("fill_count")) or 0.0
+                        rem_cnt = parse_float(resp.get("remaining_count_fp") or resp.get("remaining_count")) or 0.0
+                        resp_status = str(resp.get("status") or "").lower()
                         if fill_cnt > 0:
                             summary.orders_filled_immediately += 1
+                            cooldown_min = int(getattr(self.settings, "autoexit_cooldown_minutes", 30) or 0)
+                            if cooldown_min > 0:
+                                self._autoexit_cooldown_until[tk] = now.astimezone(timezone.utc) + timedelta(
+                                    minutes=cooldown_min
+                                )
                             logger.info(
                                 "AUTO-EXIT (%s) %s %dx @ yes=$%.2f (estimated_net_exit=$%.2f vs model_hold=$%.2f, cost=$%.2f, edge=%+.2f, filled=%.2f)",
                                 exit_tag,
@@ -2575,12 +2577,22 @@ class DemoTrader:
                                 salvage_edge,
                                 fill_cnt,
                             )
+                            # Other exchange-enforced reductions can still protect the account.
+                            # No passive orders or entries until actual cash and fees are known.
+                            exit_sent = True
+                        elif rem_cnt > 0 or resp_status != "canceled":
+                            exit_sent = True
+                        else:
+                            logger.info(
+                                "AUTO-EXIT (%s) %s %dx @ yes=$%.2f filled=0 (IOC canceled cleanly); continuing cycle.",
+                                exit_tag,
+                                tk,
+                                close_qty,
+                                limit_yes,
+                            )
                     except Exception as exc:
                         logger.warning("Auto-exit failed for %s: %s", tk, exc)
                         return summary
-                    # Other exchange-enforced reductions can still protect the account.
-                    # No passive orders or entries until actual cash and fees are known.
-                    exit_sent = True
                     continue
 
                 if exit_sent:
