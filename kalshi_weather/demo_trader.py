@@ -1985,6 +1985,58 @@ class DemoTrader:
             return 0
         return max(0, resized_cts)
 
+    @staticmethod
+    def _opening_order_stale_or_toxic_reason(
+        *,
+        side: str,
+        order_yes_price: float | None,
+        fair_prob_yes: float | None,
+        best_yes_bid: float | None,
+        best_yes_ask: float | None,
+        age_minutes: float,
+        min_reprice_age_minutes: float = 6.0,
+        max_behind_touch_dollars: float = 0.03,
+    ) -> str | None:
+        """Return cancel reason if a resting opening maker turned toxic (-EV) or drifted far behind touch."""
+        if order_yes_price is None:
+            return None
+        s = side.lower()
+        if fair_prob_yes is not None:
+            if s == "ask" and (order_yes_price - fair_prob_yes) < 0.005:
+                return (
+                    f"Toxic opening ASK @ ${order_yes_price:.2f} vs fair=${fair_prob_yes:.3f} "
+                    f"(edge={order_yes_price - fair_prob_yes:+.3f})"
+                )
+            if s == "bid" and (fair_prob_yes - order_yes_price) < 0.005:
+                return (
+                    f"Toxic opening BID @ ${order_yes_price:.2f} vs fair=${fair_prob_yes:.3f} "
+                    f"(edge={fair_prob_yes - order_yes_price:+.3f})"
+                )
+        if age_minutes >= min_reprice_age_minutes:
+            if (
+                s == "ask"
+                and best_yes_ask is not None
+                and 0.0 < best_yes_ask < 1.0
+                and (order_yes_price - best_yes_ask) >= max_behind_touch_dollars - 1e-9
+            ):
+                return (
+                    f"Opening ASK @ ${order_yes_price:.2f} drifted "
+                    f"{(order_yes_price - best_yes_ask) * 100:.0f}c behind touch ${best_yes_ask:.2f} "
+                    f"(age={age_minutes:.1f}m)"
+                )
+            if (
+                s == "bid"
+                and best_yes_bid is not None
+                and 0.0 < best_yes_bid < 1.0
+                and (best_yes_bid - order_yes_price) >= max_behind_touch_dollars - 1e-9
+            ):
+                return (
+                    f"Opening BID @ ${order_yes_price:.2f} drifted "
+                    f"{(best_yes_bid - order_yes_price) * 100:.0f}c behind touch ${best_yes_bid:.2f} "
+                    f"(age={age_minutes:.1f}m)"
+                )
+        return None
+
     def _run_trading_cycle(self) -> DemoCycleSummary:
         self._assert_execution_environment()
         self.safety_guard.assert_venue(self.settings.trading_base_url)
@@ -2891,6 +2943,69 @@ class DemoTrader:
             for pos in positions
             if abs(parse_float(pos.get("position_fp") or pos.get("position")) or 0.0) >= 1.0
         }
+
+        # Real-World active resting-order hygiene: immediately cancel unfilled opening makers that
+        # turned toxic (<+0.5c EV against fresh shrunk fair value) or drifted >=3c behind touch
+        # after 6m, freeing dead collateral while preserving FIFO priority for live top-of-book orders.
+        if (
+            not self.dry_run
+            and not mirror
+            and not use_prod_oracle
+            and not self.settlement_only
+            and self.demo_client is not None
+            and active_resting
+        ):
+            opening_canceled = False
+            for ro in list(active_resting):
+                rtk = str(ro.get("ticker") or ro.get("market_ticker") or "")
+                roid = str(ro.get("order_id") or "")
+                if not rtk or not roid or rtk in held_pos_tickers:
+                    continue
+                ro_side = str(ro.get("book_side") or ro.get("side") or "").lower()
+                if ro_side not in ("bid", "ask"):
+                    continue
+                ro_px = parse_float(ro.get("yes_price_dollars") or ro.get("price"))
+                mkt_cur = demo_market_by_ticker.get(rtk) or {}
+                cur_bid = parse_float(mkt_cur.get("yes_bid_dollars"))
+                cur_ask = parse_float(mkt_cur.get("yes_ask_dollars"))
+                age_m = _order_age_minutes(ro.get("created_time"), now)
+                cancel_why = self._opening_order_stale_or_toxic_reason(
+                    side=ro_side,
+                    order_yes_price=ro_px,
+                    fair_prob_yes=rw_shrunk_by_ticker.get(rtk),
+                    best_yes_bid=cur_bid,
+                    best_yes_ask=cur_ask,
+                    age_minutes=age_m,
+                )
+                if not cancel_why:
+                    continue
+                try:
+                    order_receipts.cancel_observed(self.demo_client, ro)
+                    summary.orders_canceled += 1
+                    opening_canceled = True
+                    self.storage.upsert_demo_order(
+                        {
+                            "order_id": roid,
+                            "client_order_id": ro.get("client_order_id"),
+                            "market_ticker": rtk,
+                            "side": ro_side,
+                            "price": ro_px or 0.0,
+                            "count": parse_float(ro.get("initial_count_fp") or ro.get("count")) or 0.0,
+                            "fill_count": parse_float(ro.get("fill_count_fp") or ro.get("fill_count")) or 0.0,
+                            "remaining_count": 0.0,
+                            "status": "canceled",
+                            "canceled_reason": cancel_why,
+                        },
+                        trading_env=self._trading_env,
+                    )
+                    logger.info("Canceled stale/toxic opening order %s on %s: %s", roid, rtk, cancel_why)
+                except Exception as exc:
+                    logger.warning("Unconfirmed stale/toxic opening cancel on %s: %s", rtk, exc)
+                    return summary
+            if opening_canceled:
+                # Reconcile exact released collateral and fills before deploying freed capital.
+                return summary
+
         unfilled_opening_orders: list[tuple[dict[str, Any], float, str, str]] = []
         reclaimable_maker_exposure = 0.0
         for ro in active_resting:

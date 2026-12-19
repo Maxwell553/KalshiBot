@@ -1475,3 +1475,19 @@ def test_normalize_nws_raw_text_prevents_metar_prefix_churn() -> None:
         "SPECI KPIT 190128Z 27005KT 9SM -SN 00/M03 RMK AO2", "Light Snow"
     ) == "SPECI KPIT 190128Z 27005KT 9SM -SN 00/M03 RMK AO2"
     assert _normalize_nws_raw_text("", "Clear") == "Clear"
+
+
+def test_opening_order_stale_or_toxic_reason_protects_ev_and_recycles_dead_quotes() -> None:
+    """Cancel toxic (<+0.5c EV) opening orders immediately and >=3c behind-touch quotes after 6m, preserving FIFO otherwise."""
+    check = demo_trader.DemoTrader._opening_order_stale_or_toxic_reason
+    # Toxic ASK (fair jumped above ask): cancel even at age=0
+    assert check(side="ask", order_yes_price=0.09, fair_prob_yes=0.11, best_yes_bid=0.06, best_yes_ask=0.09, age_minutes=0.5) is not None
+    # Toxic BID (fair dropped below bid): cancel even at age=0
+    assert check(side="bid", order_yes_price=0.75, fair_prob_yes=0.74, best_yes_bid=0.75, best_yes_ask=0.80, age_minutes=1.0) is not None
+    # Live +EV ASK sitting at or 1-2c behind touch: preserve FIFO queue priority!
+    assert check(side="ask", order_yes_price=0.10, fair_prob_yes=0.04, best_yes_bid=0.05, best_yes_ask=0.08, age_minutes=20.0) is None
+    # Drifted >=3c behind touch BEFORE 6m: wait briefly before churning
+    assert check(side="ask", order_yes_price=0.11, fair_prob_yes=0.04, best_yes_bid=0.05, best_yes_ask=0.08, age_minutes=3.0) is None
+    # Drifted >=3c behind touch AFTER 6m: cancel to recycle dead collateral!
+    assert check(side="ask", order_yes_price=0.11, fair_prob_yes=0.04, best_yes_bid=0.05, best_yes_ask=0.08, age_minutes=7.5) is not None
+    assert check(side="bid", order_yes_price=0.70, fair_prob_yes=0.82, best_yes_bid=0.73, best_yes_ask=0.78, age_minutes=8.0) is not None
