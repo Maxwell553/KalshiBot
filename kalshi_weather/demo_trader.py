@@ -1901,6 +1901,8 @@ class DemoTrader:
                             is_same_day=rain_g.is_same_day,
                             hours_to_day_end=rain_g.hours_to_day_end,
                             use_logit_blend=True,
+                            active_rain_today=rain_g.active_rain_today,
+                            active_rain_recent=rain_g.active_rain_recent,
                         )
                         is_post_cut = self._is_past_intraday_cutoff(st, target_date, tz_name, now)
                         pure_model_prob_by_ticker[tk] = p_rain
@@ -2047,6 +2049,8 @@ class DemoTrader:
         quote_batches = []
         close_by_ticker: dict[str, str | None] = {}
         for st in series_tickers:
+            if is_celsius_contract(st) or st == "KXSNOW":
+                continue
             if st == "KXRAIN" and not self.settings.strategy.trade_rain_markets:
                 continue
             try:
@@ -2624,15 +2628,45 @@ class DemoTrader:
                 target_tp_yes = 0.0
                 valid_tp = False
 
-                if hold_val >= 0.95 and avg_cost <= 0.94:
+                p_shrunk_tp = (
+                    fair_yes
+                    if use_prod_oracle
+                    else rw_shrunk_by_ticker.get(
+                        tk,
+                        shrink_prob_with_traded_book(
+                            p_weather=fair_yes,
+                            traded_bid=best_yes_bid,
+                            traded_ask=best_yes_ask,
+                            obs_physically_locked=bool(phys_locked_by_ticker.get(tk)),
+                        ),
+                    )
+                )
+                shrunk_hold = p_shrunk_tp if qty > 0 else (1.0 - p_shrunk_tp)
+                locked_target_yes = 0.98 if qty > 0 else 0.02
+                locked_tp_ok = (
+                    hold_val >= 0.95
+                    and avg_cost <= 0.94
+                    and (
+                        use_prod_oracle
+                        or (
+                            shrunk_hold >= 0.90
+                            and self._is_passive_tp_rw_within_book_band(
+                                qty, locked_target_yes, best_yes_bid, best_yes_ask, max_distance=0.15
+                            )
+                        )
+                        or (bool(phys_locked_by_ticker.get(tk)) and shrunk_hold >= 0.85)
+                    )
+                )
+
+                if locked_tp_ok:
                     tp_mode = "PASSIVE-TP-LOCKED"
-                    target_tp_yes = 0.98 if qty > 0 else 0.02
+                    target_tp_yes = locked_target_yes
                     valid_tp = (
                         (best_yes_bid is None or target_tp_yes > best_yes_bid)
                         if qty > 0
                         else (best_yes_ask is None or target_tp_yes < best_yes_ask)
                     )
-                elif hold_val >= avg_cost + 0.03 and hold_val < 0.95:
+                elif hold_val >= avg_cost + 0.03:
                     if use_prod_oracle:
                         tp_mode = "PASSIVE-TP"
                         if qty > 0:
@@ -2653,13 +2687,6 @@ class DemoTrader:
                         # Model-priced passive exit
                         # Require >= +6c above BOTH physical model AND market-shrunk posterior,
                         # and >= +8c above average cost basis so any fill strictly beats holding.
-                        p_shrunk_tp = shrink_prob_with_traded_book(
-                            p_weather=fair_yes,
-                            traded_bid=best_yes_bid,
-                            traded_ask=best_yes_ask,
-                            obs_physically_locked=bool(phys_locked_by_ticker.get(tk)),
-                        )
-                        shrunk_hold = p_shrunk_tp if qty > 0 else (1.0 - p_shrunk_tp)
                         safe_hold_floor = max(hold_val, shrunk_hold)
                         target_exit_val = round(
                             min(0.96, max(safe_hold_floor + 0.06, avg_cost + 0.08)),
@@ -3825,9 +3852,13 @@ class DemoTrader:
                             capped_rungs = []
                             for r_l in deeper_rungs:
                                 cost_l = r_l.limit_price if r_l.side == "bid" else max(1.0 - r_l.limit_price, 0.01)
-                                max_cts_l = int(cap_l // cost_l) if cap_l > 0.0 else 0
-                                if max_cts_l >= 1:
-                                    use_cts_l = min(r_l.contracts, max_cts_l)
+                                use_cts_l = self._resize_maker_for_budget(
+                                    r_l.contracts,
+                                    cost_l,
+                                    cap_l,
+                                    enable_diversified_maker=True,
+                                )
+                                if use_cts_l >= 1:
                                     capped_rungs.append(replace(r_l, contracts=use_cts_l))
                                     cap_l = max(0.0, cap_l - use_cts_l * cost_l)
                             deeper_rungs = capped_rungs

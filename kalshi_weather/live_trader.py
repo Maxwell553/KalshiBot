@@ -171,11 +171,14 @@ class LiveTrader(DemoTrader):
         except Exception as exc:
             logger.debug("Alert dispatch suppressed error: %s", exc)
 
-    def _compute_deadman_expiry(self, ticker: str) -> int | None:
+    def _compute_deadman_expiry(self, ticker: str, *, is_closing: bool = False) -> int | None:
         """Compute a conservative exchange-enforced GTC expiry as a dead-man's-switch backup.
 
         Normal stale-order management cancels orderly orders via `_cancel_stale_orders`;
         this backup ensures orders cannot linger indefinitely if the host loses power/network.
+        In `full_strategy` mode, opening makers use a 65m backup (5m past DemoTrader's 60m
+        FIFO stale cutoff) and passive closing orders use up to 4h so Kalshi never races
+        local cancellation with 15m auto-expirations. Isolated `cost-pilot` stays at 15m.
         """
         close_iso = self._live_close_by_ticker.get(ticker)
         if not close_iso:
@@ -188,7 +191,14 @@ class LiveTrader(DemoTrader):
             return None
         now_ts = int(time.time())
         cfg = self.settings.strategy
-        ttl_sec = min(LIMITS.ttl_seconds, int(cfg.stale_order_minutes * 60))
+        if self._full_strategy:
+            if is_closing:
+                ttl_sec = 4 * 3600
+            else:
+                opening_stale_s = int(max(float(cfg.stale_order_minutes), 60.0) * 60)
+                ttl_sec = opening_stale_s + 300
+        else:
+            ttl_sec = min(LIMITS.ttl_seconds, int(cfg.stale_order_minutes * 60))
         close_cutoff = int(close_dt.timestamp()) - int(cfg.min_minutes_to_close * 60)
         expiry = min(now_ts + ttl_sec, close_cutoff)
         return expiry if expiry > now_ts + 30 else None
@@ -200,7 +210,10 @@ class LiveTrader(DemoTrader):
         tk = kwargs.get("ticker")
         if self._full_strategy:
             if kwargs.get("post_only", True) and kwargs.get("time_in_force") in (None, "good_till_canceled"):
-                expiry = self._compute_deadman_expiry(tk)
+                is_closing = bool(kwargs.get("reduce_only", False)) or str(
+                    kwargs.get("cycle_bucket") or ""
+                ).endswith("-passivetp")
+                expiry = self._compute_deadman_expiry(tk, is_closing=is_closing)
                 requested = kwargs.get("expiration_time")
                 if expiry is not None:
                     kwargs["expiration_time"] = min(expiry, requested) if isinstance(requested, int) else expiry

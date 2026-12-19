@@ -385,6 +385,28 @@ def parse_metar_precip_observed(raw_metar: str | None) -> tuple[bool, bool]:
     return has_1h, has_6h
 
 
+METAR_ACTIVE_LIQUID_RAIN_RE = re.compile(
+    r"(?:^|\s)(?:[+-]?(?:SH|TS|FZ)?RA|[+-]?DZ)(?:\s|$)|\bRAB\d{2}"
+)
+NWS_TEXT_LIQUID_RAIN_RE = re.compile(r"\b(?:rain|drizzle|showers|thunderstorm)\b", re.IGNORECASE)
+
+
+def parse_metar_active_liquid_rain(raw_text: str | None) -> bool:
+    """Return True when a METAR or NWS station obs reports active liquid rain/drizzle.
+
+    Captures `-RA`, `RA`, `+RA`, `SHRA`, `TSRA`, `FZRA`, `DZ`, `RABxx` remarks, or plain
+    NWS text descriptions like `Light Rain`, while explicitly ignoring snow-only reports (`-SN`).
+    """
+    if not raw_text:
+        return False
+    text = str(raw_text).strip()
+    if not text:
+        return False
+    if "METAR" in text or "SPECI" in text or "RMK" in text:
+        return bool(METAR_ACTIVE_LIQUID_RAIN_RE.search(text))
+    return bool(NWS_TEXT_LIQUID_RAIN_RE.search(text))
+
+
 _METAR_DDHHMMZ_RE = re.compile(r"\b(\d{2})(\d{2})(\d{2})Z\b")
 
 

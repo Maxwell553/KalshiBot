@@ -1053,7 +1053,21 @@ class _AsOfDataIndex(ObservationIndex):
                 already_rained=True,
                 is_same_day=is_same_day,
                 hours_to_day_end=hrs_rem,
+                active_rain_today=True,
+                active_rain_recent=True,
             )
+
+        active_rain_today, active_rain_recent = (
+            self.load_intraday_active_liquid_rain(
+                station_icao=icao,
+                target_date_lst=target_date_lst,
+                tz_name=tz_name,
+                as_of_dt=as_of_dt,
+                track_audit=track_audit,
+            )
+            if is_same_day
+            else (False, False)
+        )
 
         nws_rem_pop_pct: float | None = None
         latest_hourly = self._latest_nws_issued(icao, "hourly", as_of_dt, track_audit=track_audit)
@@ -1112,6 +1126,8 @@ class _AsOfDataIndex(ObservationIndex):
             already_rained=False,
             is_same_day=is_same_day,
             hours_to_day_end=hrs_rem,
+            active_rain_today=active_rain_today,
+            active_rain_recent=active_rain_recent,
         )
 
     def _eligible_calibration_settlements(
@@ -2598,6 +2614,8 @@ def _price_snapshot_events(
                     is_same_day=rain_g.is_same_day,
                     hours_to_day_end=rain_g.hours_to_day_end,
                     use_logit_blend=True,
+                    active_rain_today=rain_g.active_rain_today,
+                    active_rain_recent=rain_g.active_rain_recent,
                 )
                 probs = {tk: p_rain for tk in tickers}
                 raw_cache[ck] = (probs, has_hr, phys_locked, len(ens["precip_in"]))

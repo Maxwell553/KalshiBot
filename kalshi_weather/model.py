@@ -378,11 +378,13 @@ def build_temp_distribution(
         # When the daily peak/trough is STILL ahead and substantial day remains (>6h),
         # blend smoothly with our sharper calibrated multi-model full-day `target_mean`
         # (NBM + HRRR + NWS + ECMWF + full station bias) rather than discarding it completely.
-        # Once past peak/trough or late in the day (<=6h), stays 100% pure hourly physical lock-in.
+        # Check BOTH `rem_adj_f` and `target_mean` against `observed_constraint_f` so a cold-biased
+        # hourly nowcast before afternoon solar peak never falsely concludes the high is locked.
+        peak_ahead = False
         if observed_constraint_f is not None and (hours_to_day_end or 0.0) > 6.0:
             peak_ahead = (
-                (metric == "high" and rem_adj_f > float(observed_constraint_f))
-                or (metric == "low" and rem_adj_f < float(observed_constraint_f))
+                (metric == "high" and max(rem_adj_f, target_mean) > float(observed_constraint_f))
+                or (metric == "low" and min(rem_adj_f, target_mean) < float(observed_constraint_f))
             )
             if peak_ahead:
                 w_full = min(max(((hours_to_day_end or 0.0) - 6.0) / 10.0, 0.0), 1.0) * 0.65
@@ -390,7 +392,8 @@ def build_temp_distribution(
         rem_adj_f = round(rem_adj_f, 3)
         # Remaining-hours uncertainty shrinks cleanly as hours_to_day_end -> 0
         h_frac = min(max((hours_to_day_end or 12.0) / 16.0, 0.25), 1.0)
-        rem_sigma_f = round(max(1.1, target_std * (0.45 + 0.55 * h_frac)), 3)
+        sigma_floor = 1.4 if (peak_ahead and (hours_to_day_end or 0.0) > 7.5) else 1.1
+        rem_sigma_f = round(max(sigma_floor, target_std * (0.45 + 0.55 * h_frac)), 3)
 
     return TempForecastDistribution(
         station_icao=station_icao,
@@ -574,6 +577,8 @@ class RemainingRainGuidance:
     already_rained: bool = False
     is_same_day: bool = False
     hours_to_day_end: float | None = None
+    active_rain_today: bool = False
+    active_rain_recent: bool = False
 
 
 def price_rain_probability(
@@ -589,6 +594,8 @@ def price_rain_probability(
     is_same_day: bool = False,
     hours_to_day_end: float | None = None,
     use_logit_blend: bool = False,
+    active_rain_today: bool = False,
+    active_rain_recent: bool = False,
 ) -> float:
     """Estimate `P(daily precip > 0.00")` from ensemble precip + NWS PoP + NOAA NBS/GFS MOS PoP.
 
@@ -600,8 +607,18 @@ def price_rain_probability(
     if already_rained:
         return 0.995
 
+    def _apply_active_rain_floor(prob: float) -> float:
+        # Empirical 389-market KXRAIN evidence: dry METAR settles YES 0.5% (1/219), whereas
+        # active liquid rain (`-RA`/`RA`/`TSRA`/`DZ`/`RAB`) settles YES 68.2% overall and
+        # 14.5% (8/55) even when hourly P0001+ never prints.
+        if active_rain_recent:
+            return max(prob, 0.35)
+        if active_rain_today:
+            return max(prob, 0.14)
+        return prob
+
     if is_same_day and hours_to_day_end is not None and hours_to_day_end <= 0.25:
-        return 0.008
+        return _apply_active_rain_floor(0.008)
 
     cal = calibration or CalibrationParams()
 
@@ -646,14 +663,14 @@ def price_rain_probability(
 
         if parts_logit:
             z = sum(_logit(v) * w for v, w in parts_logit) / sum(w for _, w in parts_logit)
-            return min(max(_sigmoid(z), 0.005), 0.995)
+            return _apply_active_rain_floor(min(max(_sigmoid(z), 0.005), 0.995))
 
     if not member_precips_in:
         if nbs_pop is not None:
-            return min(max(float(nbs_pop), 0.005), 0.995)
+            return _apply_active_rain_floor(min(max(float(nbs_pop), 0.005), 0.995))
         if nws_pop_pct is not None:
-            return min(max(nws_pop_pct / 100.0, 0.01), 0.99)
-        return 0.5
+            return _apply_active_rain_floor(min(max(nws_pop_pct / 100.0, 0.01), 0.99))
+        return _apply_active_rain_floor(0.5)
 
     hits = sum(1 for p in member_precips_in if p >= cal.rain_threshold_in)
     n = len(member_precips_in)
@@ -676,7 +693,7 @@ def price_rain_probability(
     else:
         p = p_base
 
-    return min(max(p, 0.005), 0.995)
+    return _apply_active_rain_floor(min(max(p, 0.005), 0.995))
 
 
 def fit_calibration_from_errors(

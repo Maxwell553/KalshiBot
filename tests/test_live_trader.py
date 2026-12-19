@@ -1369,3 +1369,93 @@ def test_collector_skips_highres_open_meteo_http_when_sqlite_is_fresh(prod_setti
 
         monkeypatch.setattr(col.open_meteo, "fetch_highres_conus_batch", _forbid_highres)
         assert col.collect_open_meteo_ensembles() == 0
+
+
+def test_live_trader_full_strategy_deadman_expiry_preserves_fifo_queue(prod_settings: BotSettings) -> None:
+    """In full_strategy mode, opening makers get 65m backup (past 60m stale cutoff) and closing TPs get 4h; pilot stays 15m."""
+    far_close = (datetime.now(timezone.utc) + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    soon_close = (datetime.now(timezone.utc) + timedelta(minutes=110)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        trader._live_close_by_ticker = {"FAR": far_close, "SOON": soon_close}
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        exp_open = trader._compute_deadman_expiry("FAR", is_closing=False)
+        exp_close = trader._compute_deadman_expiry("FAR", is_closing=True)
+        exp_soon = trader._compute_deadman_expiry("SOON", is_closing=True)
+        assert exp_open is not None and 3890 <= exp_open - now_ts <= 3905
+        assert exp_close is not None and 14390 <= exp_close - now_ts <= 14405
+        soon_dt = datetime.fromisoformat(soon_close.replace("Z", "+00:00"))
+        assert exp_soon == int(soon_dt.timestamp()) - 90 * 60
+
+
+def test_parse_metar_active_liquid_rain_and_rain_prob_floor() -> None:
+    """Active liquid rain METARs (`-RA`/`RAB42`) lift rain probability; snow-only (`-SN`) does not."""
+    from kalshi_weather.model import price_rain_probability
+    from kalshi_weather.weather_nws import parse_metar_active_liquid_rain
+
+    assert parse_metar_active_liquid_rain(
+        "METAR KMCO 190153Z 35008KT 10SM -RA OVC041 16/13 A3004 RMK RAB42"
+    ) is True
+    assert parse_metar_active_liquid_rain("Light Rain") is True
+    assert parse_metar_active_liquid_rain(
+        "METAR KPIT 190151Z 26007KT 10SM -SN OVC050 00/M03 A3008 RMK AO2 SNE49 P0000 $"
+    ) is False
+    assert parse_metar_active_liquid_rain("Light Snow") is False
+    assert parse_metar_active_liquid_rain("Clear") is False
+
+    p_dry = price_rain_probability(
+        member_precips_in=[0.0] * 30, nws_pop_pct=5.0, nbs_pop=0.04, is_same_day=True, hours_to_day_end=3.0, use_logit_blend=True
+    )
+    p_today = price_rain_probability(
+        member_precips_in=[0.0] * 30, nws_pop_pct=5.0, nbs_pop=0.04, is_same_day=True, hours_to_day_end=3.0, use_logit_blend=True,
+        active_rain_today=True, active_rain_recent=False,
+    )
+    p_recent = price_rain_probability(
+        member_precips_in=[0.0] * 30, nws_pop_pct=5.0, nbs_pop=0.04, is_same_day=True, hours_to_day_end=3.0, use_logit_blend=True,
+        active_rain_today=True, active_rain_recent=True,
+    )
+    assert p_dry < 0.08
+    assert p_today >= 0.14
+    assert p_recent >= 0.35
+
+
+def test_build_temp_distribution_pre_peak_uses_target_mean_when_nowcast_colder_than_obs() -> None:
+    """When >7.5h remain and target_mean > obs_max, a cold hourly nowcast must not lock out afternoon warming."""
+    from kalshi_weather.model import build_temp_distribution
+
+    dist = build_temp_distribution(
+        station_icao="KAUS",
+        target_date_lst="2026-12-18",
+        metric="high",
+        raw_members_f=[67.0, 68.0, 69.0, 67.5, 68.5] * 6,
+        nws_point_f=68.5,
+        observed_constraint_f=66.0,
+        obs_is_exact_asos=True,
+        remaining_extreme_f=65.6,
+        hours_to_day_end=9.2,
+    )
+    assert dist.remaining_extreme_f is not None and dist.remaining_extreme_f > 66.0
+    assert dist.remaining_sigma_f is not None and dist.remaining_sigma_f >= 1.4
+
+
+def test_demo_trader_skips_celsius_and_snow_series_before_list_markets(prod_settings: BotSettings, monkeypatch) -> None:
+    """Trading cycle must filter Celsius and KXSNOW series before hitting Kalshi GET /markets."""
+    fetched_series: list[str] = []
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        monkeypatch.setattr(trader, "_refresh_live_asos_metars", lambda: None)
+        monkeypatch.setattr(trader, "_refresh_highres_conus_forecasts", lambda: None)
+        monkeypatch.setattr(trader, "_refresh_live_mos_bulletins", lambda: None)
+        monkeypatch.setattr(trader, "_reconcile_account", lambda: (100.0, 0.0, [], [], 0, 0))
+        trader._last_reconciliation_ok = True
+        monkeypatch.setattr(
+            trader.storage,
+            "get_active_series_tickers",
+            lambda: ["KXHIGHNY", "KXLOWTCHI", "KXHIGHCEGLL", "KXLOWCEHAM", "KXSNOW", "KXRAIN"],
+        )
+        monkeypatch.setattr(
+            trader.demo_public,
+            "list_markets",
+            lambda *, series_ticker, **_kw: fetched_series.append(series_ticker) or [],
+        )
+        trader._run_trading_cycle()
+    assert fetched_series == ["KXHIGHNY", "KXLOWTCHI"]

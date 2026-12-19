@@ -10,7 +10,11 @@ import statistics
 from typing import Any
 
 from kalshi_weather.stations import lst_day_utc_bounds
-from kalshi_weather.weather_nws import parse_metar_exact_temps_f, parse_metar_precip_observed
+from kalshi_weather.weather_nws import (
+    parse_metar_active_liquid_rain,
+    parse_metar_exact_temps_f,
+    parse_metar_precip_observed,
+)
 
 
 def _parse_utc_dt(value: Any) -> datetime | None:
@@ -398,3 +402,39 @@ class ObservationIndex:
                 latest_obs_f = tf
                 break
         return latest_obs_f
+
+    def load_intraday_active_liquid_rain(
+        self,
+        *,
+        station_icao: str,
+        target_date_lst: str,
+        tz_name: str,
+        as_of_dt: datetime,
+        recent_minutes: int = 90,
+        track_audit: bool = True,
+    ) -> tuple[bool, bool]:
+        """Return `(active_rain_today, active_rain_recent)` from strictly as-of METAR/ASOS obs."""
+        icao = station_icao.upper()
+        d = date.fromisoformat(target_date_lst)
+        start_dt, end_dt = lst_day_utc_bounds(d, tz_name)
+        obs_avail_dt = min(end_dt, as_of_dt - timedelta(minutes=2))
+        if obs_avail_dt < start_dt:
+            return False, False
+        recent_cutoff = as_of_dt - timedelta(minutes=max(1, int(recent_minutes)))
+        obs_dts, obs_rows = self._get_station_observations(icao)
+        lo_i = bisect_left(obs_dts, start_dt)
+        hi_i = min(bisect_right(obs_dts, obs_avail_dt), bisect_left(obs_dts, end_dt))
+        rain_today = False
+        rain_recent = False
+        for obs_dt, f_dt, _, _, raw_txt, until in obs_rows[lo_i:hi_i]:
+            if until is not None and as_of_dt >= until:
+                continue
+            if f_dt > as_of_dt:
+                if track_audit:
+                    self._record("nws_observations_blocked_by_ingestion_lag", (icao, obs_dt.isoformat()))
+                continue
+            if parse_metar_active_liquid_rain(raw_txt):
+                rain_today = True
+                if obs_dt >= recent_cutoff:
+                    rain_recent = True
+        return rain_today, rain_recent
