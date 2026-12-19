@@ -11,6 +11,7 @@ Run research modules from the repository root. They are source-checkout tools an
 | Was the quote available when an order could arrive? | [Arrival study](arrival_study.py), [arrival timing](arrival_causality.py), [dispatch delay](dispatch_gap.py) |
 | How much size was actually available? | [Quote capacity](quote_capacity.py), [liquid quotes](liquid_quotes.py), [inventory replay](inventory_replay.py) |
 | Can the same decisions be reproduced? | [Frozen observer](frozen_observer.py), [forward signals](forward_signal.py), [receipt replay](receipt_replay.py) |
+| Which live-informed maker rules improve the $100 tape replay? | [Live alpha search](live_alpha_search.py), [round-2 live search](live_alpha_search_round2.py) |
 
 ## Recording a study
 

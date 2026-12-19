@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.kalshi.live-chart</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/maxingargiola/Desktop/LockIn/Kalshi/.venv/bin/python</string>
+    <string>-m</string>
+    <string>live_chart</string>
+    <string>--db</string>
+    <string>/Users/maxingargiola/Desktop/LockIn/Kalshi/data/live_prod/ledger.sqlite</string>
+    <string>--env-file</string>
+    <string>/Users/maxingargiola/Desktop/LockIn/Kalshi/.env.live</string>
+    <string>--port</string>
+    <string>8765</string>
+    <string>--kalshi-poll-seconds</string>
+    <string>5</string>
+    <string>--no-open</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/maxingargiola/Desktop/LockIn/Kalshi</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/maxingargiola/Desktop/LockIn/Kalshi/live_chart/logs/stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/maxingargiola/Desktop/LockIn/Kalshi/live_chart/logs/stderr.log</string>
+</dict>
+</plist>

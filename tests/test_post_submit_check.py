@@ -596,6 +596,7 @@ def _configure_austin_demo_trader(
     for fn in (
         "_refresh_live_asos_metars",
         "_refresh_highres_conus_forecasts",
+        "_refresh_live_nws_forecasts",
         "_refresh_live_mos_bulletins",
     ):
         monkeypatch.setattr(trader, fn, lambda: 0)

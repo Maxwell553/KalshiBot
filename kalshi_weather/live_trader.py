@@ -150,7 +150,7 @@ class LiveTrader(DemoTrader):
             if settings.strategy.enable_live_informed_alpha:
                 logger.info(
                     "Live-Informed Alpha strategy ENABLED (post-only maker, KXHIGH/KXLOWT fav buy 55-96c, "
-                    "late-D0 temp sell guard >=14h LST, KXRAIN gamma=1.18 / 4c raw hurdle, max_per_trade=$%.2f).",
+                    "DSM-locked temp asks only, 24% favorite clip, 1-rung maker, KXRAIN gamma=1.18 / 4c raw hurdle, max_per_trade=$%.2f).",
                     settings.strategy.max_dollars_per_trade,
                 )
         self.alerts = alerts or AlertDispatcher(AlertConfig.from_env())

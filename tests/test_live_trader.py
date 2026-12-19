@@ -722,6 +722,7 @@ def test_refresh_5min_obs_warns_and_does_not_advance_throttle_on_low_coverage(
         monkeypatch.setattr(demo_trader, "fetch_live_asos_metars", lambda *_a, **_kw: [])
         monkeypatch.setattr(demo_trader, "fetch_live_nws_dsm_reports", lambda *_a, **_kw: [])
         monkeypatch.setattr(demo_trader, "fetch_live_nws_cli_reports", lambda *_a, **_kw: [])
+        monkeypatch.setattr(demo_trader.time, "sleep", lambda *_a, **_kw: None)
 
         def _failing_5m(icaos, *, failures_out=None, **_kw):
             if failures_out is not None:
@@ -734,6 +735,97 @@ def test_refresh_5min_obs_warns_and_does_not_advance_throttle_on_low_coverage(
             trader._refresh_live_asos_metars()
         assert trader._last_5min_obs_refresh_monotonic == 0.0
         assert any("returned 0 observations" in rec.message for rec in caplog.records)
+        assert any("METAR refresh returned 0 observations" in rec.message for rec in caplog.records)
+        assert any("DSM refresh returned 0 bulletins" in rec.message for rec in caplog.records)
+
+
+def test_refresh_retries_empty_metar_and_dsm_once(prod_settings, monkeypatch, caplog):
+    import logging
+
+    from kalshi_weather.stations import StationMapping
+
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        trader.storage.upsert_station_mapping(
+            StationMapping(
+                target_key="KXHIGHTSATX",
+                series_ticker="KXHIGHTSATX",
+                city_name="San Antonio",
+                cli_code="SAT",
+                icao_station="KSAT",
+                station_name="San Antonio",
+                latitude=29.53,
+                longitude=-98.47,
+                timezone="America/Chicago",
+                settlement_source="NWS CLI",
+                rules_excerpt="test",
+                is_non_obvious_station=False,
+                non_obvious_reason=None,
+                dst_lst_note="LST",
+            )
+        )
+        metar_calls = {"n": 0}
+        dsm_calls = {"n": 0}
+
+        def _metars(*_a, **_kw):
+            metar_calls["n"] += 1
+            if metar_calls["n"] == 1:
+                return []
+            return [
+                {
+                    "station_icao": "KSAT",
+                    "obs_time_utc": "2026-12-19T21:51:00Z",
+                    "temp_c": 10.0,
+                    "temp_f": 50.0,
+                }
+            ]
+
+        def _dsm(*_a, **_kw):
+            dsm_calls["n"] += 1
+            if dsm_calls["n"] == 1:
+                return []
+            return [
+                {
+                    "station_icao": "KSAT",
+                    "target_date_lst": "2026-12-19",
+                    "as_of_lst_hhmm": "1600",
+                    "max_temp_f": 61.0,
+                    "min_temp_f": 40.0,
+                }
+            ]
+
+        monkeypatch.setattr(demo_trader, "fetch_live_asos_metars", _metars)
+        monkeypatch.setattr(demo_trader, "fetch_live_nws_dsm_reports", _dsm)
+        monkeypatch.setattr(
+            demo_trader,
+            "fetch_live_nws_cli_reports",
+            lambda *_a, **_kw: [
+                {
+                    "station_icao": "KSAT",
+                    "target_date_lst": "2026-12-19",
+                    "as_of_lst_hhmm": "1600",
+                    "max_temp_f": 61.0,
+                    "min_temp_f": 40.0,
+                    "raw_text": "CLI:SAT",
+                }
+            ],
+        )
+        monkeypatch.setattr(demo_trader, "fetch_live_nws_5min_observations", lambda *_a, **_kw: [])
+        monkeypatch.setattr(demo_trader.time, "sleep", lambda *_a, **_kw: None)
+        with caplog.at_level(logging.WARNING, logger="kalshi_weather.demo_trader"):
+            stored = trader._refresh_live_asos_metars()
+        assert stored == 1
+        assert metar_calls["n"] == 2
+        assert dsm_calls["n"] == 2
+        obs = trader.storage.conn.execute(
+            "SELECT temp_f FROM nws_observations WHERE station_icao='KSAT'"
+        ).fetchone()
+        assert obs is not None and float(obs["temp_f"]) == 50.0
+        dsm = trader.storage.conn.execute(
+            "SELECT min_temp_f FROM nws_dsm_reports WHERE station_icao='KSAT' AND as_of_lst_hhmm='1600'"
+        ).fetchone()
+        assert dsm is not None and float(dsm["min_temp_f"]) == 40.0
+        assert any("METAR refresh returned 0 observations" in rec.message and "retrying once" in rec.message for rec in caplog.records)
+        assert any("DSM refresh returned 0 bulletins; retrying once" in rec.message for rec in caplog.records)
 
 
 def test_d0_stale_asos_observation_blocks_passive_d0_temperature_entry():
@@ -1191,7 +1283,177 @@ def test_refresh_highres_conus_skips_http_when_sqlite_is_fresh(prod_settings, mo
         monkeypatch.setattr(demo_trader, "OpenMeteoEnsembleClient", _forbid_http)
         assert trader._refresh_highres_conus_forecasts(db_fresh_minutes=45.0) == 0
         assert http_called is False
-        assert trader._last_highres_refresh_monotonic > 0.0
+        assert trader._last_highres_refresh_monotonic == 0.0
+
+
+def test_refresh_highres_conus_retries_promptly_after_fresh_skip_goes_stale(prod_settings, monkeypatch):
+    """A freshness skip must not start the 30m HTTP throttle before SQLite actually ages out."""
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        fresh_iso = (datetime.now(timezone.utc) - timedelta(minutes=44)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        trader.storage.conn.execute(
+            """
+            INSERT INTO open_meteo_runs
+                (station_icao, model_id, init_time_utc, availability_time_utc, fetched_at,
+                 latitude, longitude, member_count, forecast_days, hourly_json)
+            VALUES ('KNYC', 'gfs_hrrr', ?, ?, ?, 40.78, -73.97, 1, 3, '{}')
+            """,
+            (fresh_iso, fresh_iso, fresh_iso),
+        )
+        trader.storage.conn.execute(
+            """
+            INSERT INTO station_mappings(
+                target_key, series_ticker, city_name, icao_station, latitude, longitude,
+                timezone, settlement_source, rules_excerpt, is_non_obvious_station, dst_lst_note, verified_at
+            ) VALUES ('KNYC', 'KXHIGHNY', 'New York', 'KNYC', 40.78, -73.97, 'America/New_York',
+                      'NWS', 'rules', 0, 'LST', ?)
+            """,
+            (fresh_iso,),
+        )
+        trader.storage.conn.commit()
+
+        http_calls = {"n": 0}
+
+        class _FakeHttp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        class _FakeOM:
+            def __init__(self, *_a, **_k):
+                http_calls["n"] += 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def fetch_highres_conus_batch(self, **_k):
+                return {}
+
+        monkeypatch.setattr(demo_trader, "RateLimitedHttpClient", lambda **_k: _FakeHttp())
+        monkeypatch.setattr(demo_trader, "OpenMeteoEnsembleClient", _FakeOM)
+
+        assert trader._refresh_highres_conus_forecasts(db_fresh_minutes=45.0) == 0
+        assert http_calls["n"] == 0
+        assert trader._last_highres_refresh_monotonic == 0.0
+
+        stale_iso = (datetime.now(timezone.utc) - timedelta(minutes=50)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        trader.storage.conn.execute(
+            "UPDATE open_meteo_runs SET fetched_at=? WHERE model_id='gfs_hrrr'",
+            (stale_iso,),
+        )
+        trader.storage.conn.commit()
+        assert trader._refresh_highres_conus_forecasts(db_fresh_minutes=45.0) == 0
+        assert http_calls["n"] == 1
+
+
+def test_refresh_live_nws_forecasts_skips_http_when_sqlite_is_fresh(prod_settings, monkeypatch):
+    """When SQLite hourly NWS forecasts were fetched <20m ago, skip redundant HTTP."""
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        fresh_iso = (datetime.now(timezone.utc) - timedelta(minutes=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        trader.storage.conn.execute(
+            """
+            INSERT INTO nws_forecasts(
+                station_icao, forecast_type, issued_at, generated_at, fetched_at, valid_start, temp_f
+            ) VALUES ('KNYC', 'hourly', ?, ?, ?, '2026-12-19T18:00:00Z', 36.0)
+            """,
+            (fresh_iso, fresh_iso, fresh_iso),
+        )
+        trader.storage.conn.commit()
+
+        def _forbid_http(*_a, **_k):
+            raise AssertionError("Should not invoke NWS HTTP when SQLite hourly forecasts are fresh")
+
+        monkeypatch.setattr(demo_trader, "NWSClient", _forbid_http)
+        assert trader._refresh_live_nws_forecasts(db_fresh_minutes=20.0) == 0
+        assert trader._last_nws_forecast_refresh_monotonic == 0.0
+
+
+def test_refresh_live_nws_forecasts_retries_promptly_after_fresh_skip_goes_stale(prod_settings, monkeypatch):
+    """A freshness skip must not start the 20m HTTP throttle before SQLite hourly rows age out."""
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        fresh_iso = (datetime.now(timezone.utc) - timedelta(minutes=19)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        trader.storage.conn.execute(
+            """
+            INSERT INTO nws_forecasts(
+                station_icao, forecast_type, issued_at, generated_at, fetched_at, valid_start, temp_f
+            ) VALUES ('KDFW', 'hourly', ?, ?, ?, '2026-12-19T21:00:00Z', 60.0)
+            """,
+            (fresh_iso, fresh_iso, fresh_iso),
+        )
+        trader.storage.conn.execute(
+            """
+            INSERT INTO station_mappings(
+                target_key, series_ticker, city_name, icao_station, latitude, longitude,
+                timezone, settlement_source, rules_excerpt, is_non_obvious_station, dst_lst_note,
+                nws_forecast_url, nws_forecast_hourly_url, verified_at
+            ) VALUES ('KDFW', 'KXHIGHTDAL', 'Dallas', 'KDFW', 32.90, -97.04, 'America/Chicago',
+                      'NWS', 'rules', 0, 'LST', 'https://example.test/daily', 'https://example.test/hourly', ?)
+            """,
+            (fresh_iso,),
+        )
+        trader.storage.conn.commit()
+
+        http_calls = {"n": 0}
+
+        class _FakeHttp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        class _FakeNWS:
+            def __init__(self, *_a, **_k):
+                http_calls["n"] += 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def get_forecast_periods(self, url, *, forecast_type):
+                return {
+                    "forecast_type": forecast_type,
+                    "issued_at": "2026-12-19T17:41:21+00:00",
+                    "generated_at": "2026-12-19T18:14:09+00:00",
+                    "periods": [
+                        {
+                            "valid_start": "2026-12-19T15:00:00-06:00",
+                            "valid_end": "2026-12-19T16:00:00-06:00",
+                            "period_name": "",
+                            "is_daytime": True,
+                            "temp_f": 60.0,
+                            "precip_prob_pct": 0.0,
+                            "short_forecast": "Sunny",
+                        }
+                    ],
+                }
+
+        monkeypatch.setattr(demo_trader, "RateLimitedHttpClient", lambda **_k: _FakeHttp())
+        monkeypatch.setattr(demo_trader, "NWSClient", _FakeNWS)
+
+        assert trader._refresh_live_nws_forecasts(db_fresh_minutes=20.0) == 0
+        assert http_calls["n"] == 0
+        assert trader._last_nws_forecast_refresh_monotonic == 0.0
+
+        stale_iso = (datetime.now(timezone.utc) - timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        trader.storage.conn.execute("UPDATE nws_forecasts SET fetched_at=?", (stale_iso,))
+        trader.storage.conn.commit()
+        stored = trader._refresh_live_nws_forecasts(db_fresh_minutes=20.0)
+        assert http_calls["n"] == 1
+        assert stored == 2
+        issued = {
+            row[0]
+            for row in trader.storage.conn.execute(
+                "SELECT issued_at FROM nws_forecasts WHERE station_icao='KDFW' AND forecast_type='hourly'"
+            )
+        }
+        assert "2026-12-19T17:41:21+00:00" in issued
 
 
 def test_weather_refreshes_run_before_reconcile_account_and_5min_defaults(prod_settings, monkeypatch):
@@ -1207,6 +1469,7 @@ def test_weather_refreshes_run_before_reconcile_account_and_5min_defaults(prod_s
     with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
         monkeypatch.setattr(trader, "_refresh_live_asos_metars", lambda: order.append("asos") or 0)
         monkeypatch.setattr(trader, "_refresh_highres_conus_forecasts", lambda: order.append("highres") or 0)
+        monkeypatch.setattr(trader, "_refresh_live_nws_forecasts", lambda: order.append("nws_fc") or 0)
         monkeypatch.setattr(trader, "_refresh_live_mos_bulletins", lambda: order.append("mos") or 0)
 
         def _fake_reconcile():
@@ -1217,7 +1480,7 @@ def test_weather_refreshes_run_before_reconcile_account_and_5min_defaults(prod_s
 
         monkeypatch.setattr(trader, "_reconcile_account", _fake_reconcile)
         trader._run_trading_cycle()
-    assert order == ["asos", "highres", "mos", "reconcile"]
+    assert order == ["asos", "highres", "nws_fc", "mos", "reconcile"]
 
 
 def test_kxrain_event_exposure_keys_by_market_ticker_not_shared_date_event():
@@ -1444,6 +1707,7 @@ def test_demo_trader_skips_celsius_and_snow_series_before_list_markets(prod_sett
     with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
         monkeypatch.setattr(trader, "_refresh_live_asos_metars", lambda: None)
         monkeypatch.setattr(trader, "_refresh_highres_conus_forecasts", lambda: None)
+        monkeypatch.setattr(trader, "_refresh_live_nws_forecasts", lambda: None)
         monkeypatch.setattr(trader, "_refresh_live_mos_bulletins", lambda: None)
         monkeypatch.setattr(trader, "_reconcile_account", lambda: (100.0, 0.0, [], [], 0, 0))
         trader._last_reconciliation_ok = True
@@ -1775,6 +2039,85 @@ def test_passive_salvage_caps_spread_leap_to_2c_ahead_of_touch() -> None:
     assert fn(qty=10.0, eff_salvage_hold=0.50, best_yes_bid=0.50, best_yes_ask=0.80) == pytest.approx(0.78)
     # Long YES (+15), KXLOWTCHI-26DEC18-T23 book 0.73/0.88, hold=0.64 -> offers 0.87 (1c inside ask!)
     assert fn(qty=15.0, eff_salvage_hold=0.64, best_yes_bid=0.73, best_yes_ask=0.88) == pytest.approx(0.87)
+    # Live HOU B64.5: hold=0.75 would quote 0.80 while the offer is 0.78; improve 1c inside.
+    assert fn(qty=9.0, eff_salvage_hold=0.75, best_yes_bid=0.74, best_yes_ask=0.78) == pytest.approx(0.77)
+    # Short YES cover behind a rising bid improves 1c through rather than resting behind it.
+    assert fn(qty=-11.0, eff_salvage_hold=0.85, best_yes_bid=0.20, best_yes_ask=0.26) == pytest.approx(0.21)
+
+
+def test_salvage_quote_behind_touch_is_stale() -> None:
+    """A salvage quote sitting on or behind the touch must cancel so it can improve 1c inside."""
+    behind = demo_trader.DemoTrader._salvage_quote_is_behind_touch
+    assert behind(9.0, 0.80, 0.74, 0.78) is True
+    assert behind(9.0, 0.78, 0.74, 0.78) is True
+    assert behind(9.0, 0.77, 0.74, 0.78) is False
+    assert behind(9.0, 0.79, 0.74, 0.78) is True
+    assert behind(-11.0, 0.08, 0.12, 0.18) is True
+    assert behind(-11.0, 0.12, 0.12, 0.18) is True
+    assert behind(-11.0, 0.13, 0.12, 0.18) is False
+
+
+def test_passive_salvage_is_exempt_from_take_profit_slot_cap() -> None:
+    """After a restart, restoring three take-profits must not starve same-cycle salvage."""
+    available = demo_trader.DemoTrader._passive_exit_slot_available
+    assert available(tp_mode="PASSIVE-TP-RW", passive_submitted_this_cycle=2) is True
+    assert available(tp_mode="PASSIVE-TP-RW", passive_submitted_this_cycle=3) is False
+    assert available(tp_mode="PASSIVE-SALVAGE", passive_submitted_this_cycle=3) is True
+    assert available(tp_mode="PASSIVE-SALVAGE", passive_submitted_this_cycle=5) is True
+
+
+def test_passive_salvage_quotes_partial_remainder_below_take_profit_floor() -> None:
+    """A leftover HOU salvage clip of 2 YES (~$1.50) must still rest after a partial fill."""
+    worth = demo_trader.DemoTrader._passive_exit_worth_quoting
+    assert worth(tp_mode="PASSIVE-SALVAGE", tp_qty=2, expected_exit_val=0.73) is True
+    assert worth(tp_mode="PASSIVE-SALVAGE", tp_qty=1, expected_exit_val=0.73) is True
+    assert worth(tp_mode="PASSIVE-SALVAGE", tp_qty=0, expected_exit_val=0.73) is False
+    assert worth(tp_mode="PASSIVE-TP-RW", tp_qty=2, expected_exit_val=0.73) is False
+    assert worth(tp_mode="PASSIVE-TP-RW", tp_qty=4, expected_exit_val=0.73) is True
+    assert worth(tp_mode="PASSIVE-TP-LOCKED", tp_qty=3, expected_exit_val=1.10) is True
+
+
+def test_salvage_preemption_releases_canceled_opening_exposure() -> None:
+    """Confirmed salvage preemption must free reserved principal so the same cycle can exit."""
+    victim = {
+        "order_id": "open-1",
+        "ticker": "KXHIGHTTTN-26DEC20-B44.5",
+        "book_side": "bid",
+        "yes_price_dollars": 0.59,
+        "remaining_count_fp": 5.0,
+    }
+    keeper = {
+        "order_id": "tp-1",
+        "ticker": "KXLOWTNYC-26DEC19-B33.5",
+        "book_side": "ask",
+        "yes_price_dollars": 0.74,
+        "remaining_count_fp": 19.0,
+    }
+    active = [victim, keeper]
+    by_ticker = {
+        "KXHIGHTTTN-26DEC20-B44.5": [victim],
+        "KXLOWTNYC-26DEC19-B33.5": [keeper],
+    }
+    tickers = set(by_ticker)
+    released = demo_trader.DemoTrader._release_canceled_resting_exposure(
+        victim,
+        active_resting=active,
+        resting_by_ticker=by_ticker,
+        resting_tickers=tickers,
+        total_exposure=12.00,
+        exposure_by_ticker={"KXHIGHTTTN-26DEC20-B44.5": 2.95, "KXHIGHTDAL-26DEC19-B61.5": 8.20},
+        exposure_by_region={"south": 2.95, "northeast": 8.20},
+        exposure_by_event={"KXHIGHTTTN-26DEC20": 2.95},
+        exposure_by_city_day={("KTTN", "2026-12-20"): 2.95},
+        ticker_region="south",
+        event_key="KXHIGHTTTN-26DEC20",
+        city_day_key=("KTTN", "2026-12-20"),
+    )
+    assert released == pytest.approx(9.05)
+    assert [row["order_id"] for row in active] == ["tp-1"]
+    assert "KXHIGHTTTN-26DEC20-B44.5" not in by_ticker
+    assert "KXHIGHTTTN-26DEC20-B44.5" not in tickers
+    assert by_ticker["KXLOWTNYC-26DEC19-B33.5"] == [keeper]
 
 
 def test_is_closing_order_for_position_distinguishes_partially_filled_openings() -> None:
@@ -1815,6 +2158,83 @@ def test_ladder_single_market_cap_respects_per_trade_and_alpha_tier_limits() -> 
     assert cap_fn(hard_single_market_cap=25.0, max_dollars_per_trade=11.0, alpha_tier_budget=7.4) == pytest.approx(7.4)
     # Without alpha tier, falls back to min(hard_single_market_cap, max_dollars_per_trade)
     assert cap_fn(hard_single_market_cap=25.0, max_dollars_per_trade=11.0, alpha_tier_budget=None) == pytest.approx(11.0)
+
+
+def test_confirmed_post_only_cross_is_detected_for_passive_exits() -> None:
+    """A 400 post-only cross is a confirmed reject, so the cycle can keep managing other exits."""
+    req = httpx.Request("POST", f"{PROD}/portfolio/events/orders")
+    resp = httpx.Response(
+        400,
+        json={"error": {"code": "invalid_order", "message": "invalid order", "details": "post only cross"}},
+        request=req,
+    )
+    exc = httpx.HTTPStatusError("400 Bad Request", request=req, response=resp)
+    assert demo_trader.DemoTrader._is_confirmed_post_only_cross(exc) is True
+    other = httpx.HTTPStatusError(
+        "400 Bad Request",
+        request=req,
+        response=httpx.Response(400, json={"error": {"details": "insufficient balance"}}, request=req),
+    )
+    assert demo_trader.DemoTrader._is_confirmed_post_only_cross(other) is False
+    assert demo_trader.DemoTrader._is_confirmed_post_only_cross(RuntimeError("timeout")) is False
+
+
+def test_real_world_take_profit_uses_shrunk_hold_when_physics_dips() -> None:
+    """NYC B33.5 must still quote take-profit when raw dips but the book-shrunk hold stays rich."""
+    hold = demo_trader.DemoTrader._real_world_exit_hold
+    # Live NYC: cost=$0.57, raw slipped under the +5c TP gate, shrunk still ~0.73.
+    assert hold(hold_val=0.60, shrunk_hold=0.73, use_prod_oracle=False) == pytest.approx(0.73)
+    assert hold(hold_val=0.60, shrunk_hold=0.73, use_prod_oracle=False) >= 0.57 + 0.05
+    assert hold(hold_val=0.64, shrunk_hold=0.72, use_prod_oracle=True) == pytest.approx(0.64)
+
+
+def test_exit_dead_zone_keeps_profitable_resting_nyc_take_profit() -> None:
+    """If neither TP nor salvage recomputes, keep a resting NYC ask that still beats cost."""
+    keep = demo_trader.DemoTrader._keep_resting_close_in_exit_dead_zone
+    assert keep(
+        tp_mode="",
+        qty=19.0,
+        avg_cost=0.57,
+        quote_yes=0.78,
+        best_yes_bid=0.67,
+        best_yes_ask=0.73,
+    ) is True
+    # Crossing or below-cost quotes must still cancel.
+    assert keep(
+        tp_mode="",
+        qty=19.0,
+        avg_cost=0.57,
+        quote_yes=0.67,
+        best_yes_bid=0.67,
+        best_yes_ask=0.73,
+    ) is False
+    assert keep(
+        tp_mode="PASSIVE-TP-RW",
+        qty=19.0,
+        avg_cost=0.57,
+        quote_yes=0.78,
+        best_yes_bid=0.67,
+        best_yes_ask=0.73,
+    ) is False
+
+
+def test_confirmed_exit_cancel_can_replace_same_cycle_when_inventory_holds() -> None:
+    """A confirmed stale-exit cancel may reprice immediately if live qty did not shrink."""
+    live_qty = demo_trader.DemoTrader._live_position_qty_for_ticker
+    replace_qty = demo_trader.DemoTrader._replacement_qty_after_confirmed_exit_cancel
+    positions = [
+        {"ticker": "KXHIGHTHOU-26DEC19-B64.5", "position_fp": "2.16"},
+        {"ticker": "KXLOWTNYC-26DEC19-B33.5", "position_fp": "19"},
+    ]
+    assert live_qty(positions, "KXHIGHTHOU-26DEC19-B64.5") == pytest.approx(2.16)
+    assert live_qty(positions, "KXHIGHTSATX-26DEC19-B67.5") == pytest.approx(0.0)
+    assert live_qty(None, "KXHIGHTHOU-26DEC19-B64.5") is None
+    assert replace_qty(prior_qty=2.16, refreshed_qty=2.16, exit_sent=False) == pytest.approx(2.16)
+    # A raced fill shrinks inventory: wait for the next cycle instead of overselling.
+    assert replace_qty(prior_qty=2.16, refreshed_qty=0.16, exit_sent=False) is None
+    assert replace_qty(prior_qty=2.16, refreshed_qty=2.16, exit_sent=True) is None
+    assert replace_qty(prior_qty=-11.0, refreshed_qty=-11.0, exit_sent=False) == pytest.approx(-11.0)
+    assert replace_qty(prior_qty=-11.0, refreshed_qty=-5.0, exit_sent=False) is None
 
 
 def test_http_get_text_with_deadline_aborts_slow_chunked_stream(monkeypatch) -> None:

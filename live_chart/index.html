@@ -1,0 +1,1648 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Kalshi Weather Bot · Live Balance</title>
+<style>
+  :root {
+    --bg: #080c14;
+    --surface: #0f1623;
+    --surface-2: #151f30;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.26);
+    --text: #eef2f8;
+    --muted: #8b9bb4;
+    --dim: #5c6c84;
+    --green: #10b981;
+    --green-bright: #34d399;
+    --red: #f43f5e;
+    --red-bright: #fb7185;
+    --cyan: #38bdf8;
+    --amber: #f59e0b;
+    --violet: #a78bfa;
+    --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  .app {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 16px 22px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+
+  /* Header */
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .title {
+    font-size: 18px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+
+  .live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.34);
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--green-bright);
+    letter-spacing: 0.03em;
+  }
+
+  .live-pill.stale {
+    background: rgba(245, 158, 11, 0.12);
+    border-color: rgba(245, 158, 11, 0.35);
+    color: var(--amber);
+  }
+
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 0 0 0 0 currentColor;
+    animation: livePulse 1.6s ease-out infinite;
+  }
+
+  @keyframes livePulse {
+    0%   { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.7); }
+    70%  { box-shadow: 0 0 0 8px rgba(52, 211, 153, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+  }
+
+  .env-tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .btn-group {
+    display: inline-flex;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  button {
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 550;
+    color: var(--muted);
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 5px 10px;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+    white-space: nowrap;
+  }
+
+  button:hover {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  button.active {
+    color: var(--text);
+    background: var(--surface-2);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+
+  button.live-btn {
+    color: #062116;
+    background: var(--green-bright);
+    font-weight: 650;
+  }
+
+  button.live-btn:hover {
+    background: #6ee7b7;
+  }
+
+  /* KPI strip */
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+    gap: 10px;
+  }
+
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 11px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    transition: border-color 0.25s ease;
+  }
+
+  .kpi.hero {
+    border-color: var(--border-strong);
+  }
+
+  .kpi.flash-up {
+    border-color: rgba(52, 211, 153, 0.7);
+  }
+
+  .kpi.flash-down {
+    border-color: rgba(251, 113, 133, 0.7);
+  }
+
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+
+  .kpi-value {
+    font-family: var(--mono);
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+
+  .kpi-sub {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pos { color: var(--green-bright); }
+  .neg { color: var(--red-bright); }
+  .cyan { color: var(--cyan); }
+  .amber { color: var(--amber); }
+
+  /* Chart Panel */
+  .chart-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    position: relative;
+  }
+
+  .chart-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 13px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .swatch {
+    width: 12px;
+    height: 3px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+
+  .swatch-dash {
+    width: 14px;
+    height: 0;
+    border-top: 2px dashed;
+    display: inline-block;
+  }
+
+  .marker-dot {
+    width: 9px;
+    height: 9px;
+    display: inline-block;
+    border-radius: 50%;
+  }
+
+  .marker-buy-taker { background: var(--cyan); }
+  .marker-buy-maker { border: 2px solid var(--cyan); background: var(--bg); }
+  .marker-sell-taker { background: var(--amber); border-radius: 2px; transform: rotate(45deg); width: 8px; height: 8px; }
+  .marker-sell-maker { border: 2px solid var(--amber); background: var(--bg); border-radius: 2px; transform: rotate(45deg); width: 8px; height: 8px; }
+
+  .canvas-wrap {
+    position: relative;
+    width: 100%;
+    height: 480px;
+    user-select: none;
+  }
+
+  @media (max-width: 720px) {
+    .canvas-wrap { height: 340px; }
+  }
+
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: crosshair;
+  }
+
+  /* Floating tooltip */
+  .tooltip {
+    position: absolute;
+    pointer-events: none;
+    z-index: 20;
+    min-width: 245px;
+    max-width: 335px;
+    background: rgba(11, 17, 29, 0.96);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text);
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 0.1s ease, transform 0.1s ease;
+    backdrop-filter: blur(8px);
+  }
+
+  .tooltip.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .tt-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 5px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+
+  .tt-badge {
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+  }
+
+  .tt-badge.buy { background: rgba(56, 189, 248, 0.18); color: var(--cyan); }
+  .tt-badge.sell { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
+
+  .tt-ticker {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--text);
+    margin-bottom: 2px;
+  }
+
+  .tt-title {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 7px;
+  }
+
+  .tt-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 10px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+
+  .tt-k { color: var(--dim); }
+  .tt-v { color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
+
+  /* Timeline scrubber */
+  .scrubber-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding-top: 2px;
+  }
+
+  .scrub-label {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    min-width: 112px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .scrub-label.right {
+    text-align: right;
+  }
+
+  input[type="range"] {
+    flex: 1;
+    accent-color: var(--green-bright);
+    height: 4px;
+    cursor: pointer;
+  }
+
+  /* Trade tape */
+  .tape-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tape-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .tape-title {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  .tape-meta {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .tape-scroll {
+    max-height: 220px;
+    overflow-y: auto;
+    border-top: 1px solid var(--border);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  th {
+    position: sticky;
+    top: 0;
+    background: var(--surface);
+    color: var(--dim);
+    text-align: left;
+    font-weight: 600;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  th.num, td.num { text-align: right; }
+
+  td {
+    padding: 6px 8px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.07);
+    color: var(--text);
+    white-space: nowrap;
+  }
+
+  tbody tr {
+    cursor: pointer;
+    transition: background 0.1s ease;
+  }
+
+  tbody tr:hover, tbody tr.selected {
+    background: rgba(56, 189, 248, 0.09);
+  }
+
+  .pill-side {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+
+  .pill-side.buy { background: rgba(56, 189, 248, 0.15); color: var(--cyan); }
+  .pill-side.sell { background: rgba(245, 158, 11, 0.15); color: var(--amber); }
+
+  .pill-liq {
+    font-size: 10px;
+    color: var(--muted);
+    margin-left: 4px;
+  }
+
+  .footer {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--dim);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="header">
+    <div class="brand">
+      <div class="title">Live Balance · $100 Start</div>
+      <div id="livePill" class="live-pill"><span class="live-dot"></span><span id="liveStatusText">CONNECTING</span></div>
+      <div id="envTag" class="env-tag">PRODUCTION</div>
+    </div>
+    <div class="controls">
+      <div class="btn-group">
+        <button id="btnLive" class="live-btn" title="Jump directly to real-time live edge">LIVE</button>
+        <button id="btnReplay" title="Replay animation from $100 start">Replay from $100</button>
+        <button id="btnPlayPause" title="Pause or resume replay">Pause</button>
+      </div>
+      <div class="btn-group" id="speedGroup">
+        <button data-speed="1" class="active">1×</button>
+        <button data-speed="2">2×</button>
+        <button data-speed="4">4×</button>
+      </div>
+      <div class="btn-group" id="rangeGroup">
+        <button data-range="all" class="active">All</button>
+        <button data-range="6h">6H</button>
+        <button data-range="2h">2H</button>
+        <button data-range="30m">30M</button>
+      </div>
+      <div class="btn-group" id="markerGroup">
+        <button data-mode="fills" class="active">Every Fill</button>
+        <button data-mode="orders">By Order</button>
+      </div>
+      <div class="btn-group" id="overlayGroup">
+        <button id="togCash">+ Cash</button>
+        <button id="togPort">+ Positions</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="kpis">
+    <div id="heroKpi" class="kpi hero">
+      <div class="kpi-label">Live Balance (Total Equity)</div>
+      <div id="kpiEquity" class="kpi-value">$100.00</div>
+      <div id="kpiPnl" class="kpi-sub">+$0.00 (+0.00%) vs $100 start</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Available Cash</div>
+      <div id="kpiCash" class="kpi-value cyan">$100.00</div>
+      <div id="kpiCashSub" class="kpi-sub">100.0% liquid</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Open Positions</div>
+      <div id="kpiPort" class="kpi-value amber">$0.00</div>
+      <div id="kpiPortSub" class="kpi-sub">0 open · 0 resting</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Trades Executed</div>
+      <div id="kpiTrades" class="kpi-value">0</div>
+      <div id="kpiTradesSub" class="kpi-sub">0 maker · 0 taker</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Session Range &amp; Fees</div>
+      <div id="kpiRange" class="kpi-value">$100.00</div>
+      <div id="kpiRangeSub" class="kpi-sub">Fees $0.00 · DD $0.00</div>
+    </div>
+  </div>
+
+  <div class="chart-card">
+    <div class="chart-top">
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background:var(--green-bright)"></span>Equity ≥ $100</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--red-bright)"></span>Equity &lt; $100</span>
+        <span class="legend-item"><span class="swatch-dash" style="border-color:rgba(238,242,248,0.5)"></span>$100 Start</span>
+        <span class="legend-item"><span class="swatch-dash" style="border-color:var(--cyan)"></span>Cash</span>
+        <span class="legend-item"><span class="swatch-dash" style="border-color:var(--amber)"></span>Positions</span>
+        <span class="legend-item"><span class="marker-dot marker-buy-taker"></span>Buy YES (Taker)</span>
+        <span class="legend-item"><span class="marker-dot marker-buy-maker"></span>Buy YES (Maker)</span>
+        <span class="legend-item"><span class="marker-dot marker-sell-taker"></span>Sell YES (Taker)</span>
+        <span class="legend-item"><span class="marker-dot marker-sell-maker"></span>Sell YES (Maker)</span>
+      </div>
+      <div id="cursorBadge" class="tape-meta">Connecting to live stream...</div>
+    </div>
+
+    <div class="canvas-wrap" id="canvasWrap">
+      <canvas id="chartCanvas"></canvas>
+      <div id="tooltip" class="tooltip"></div>
+    </div>
+
+    <div class="scrubber-row">
+      <div id="scrubStart" class="scrub-label">--</div>
+      <input id="scrubber" type="range" min="0" max="1000" value="1000" />
+      <div id="scrubEnd" class="scrub-label right">LIVE</div>
+    </div>
+  </div>
+
+  <div class="tape-card">
+    <div class="tape-head">
+      <div class="tape-title">Trade Markers Tape <span id="tapeCount" class="tape-meta"></span></div>
+      <div class="tape-meta">Click any row to spotlight its marker on the graph</div>
+    </div>
+    <div class="tape-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Time</th>
+            <th>Side</th>
+            <th>Market</th>
+            <th class="num">Qty</th>
+            <th class="num">YES</th>
+            <th class="num">Fee</th>
+            <th class="num">Balance @ Trade</th>
+          </tr>
+        </thead>
+        <tbody id="tapeBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="footer">
+    <div id="footerLeft">Source: live Kalshi stream + read-only SQLite ledger</div>
+    <div id="footerRight">Last update: --</div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const FALLBACK_POLL_MS = __POLL_MS__;
+  const BASE_REPLAY_DURATION_MS = 6000;
+
+  const canvas = document.getElementById("chartCanvas");
+  const ctx = canvas.getContext("2d");
+  const wrap = document.getElementById("canvasWrap");
+  const tooltip = document.getElementById("tooltip");
+
+  const state = {
+    payload: null,
+    sseConnected: false,
+    lastSyncMs: 0,
+    lastEquity: null,
+    knownFillIds: new Set(),
+    seenDuringAnim: new Set(),
+    ripples: [],
+
+    // Opens DIRECTLY at LIVE (no forced intro replay)
+    progress: 1.0,
+    playing: true,
+    isLivePinned: true,
+    speed: 1,
+    lastFrameTs: 0,
+
+    // Smooth real-time glide of the live tip & Y-axis
+    displayEquity: null,
+    displayCash: null,
+    displayPort: null,
+    smoothYMin: null,
+    smoothYMax: null,
+
+    // View options
+    range: "all",
+    markerMode: "fills",
+    showCash: false,
+    showPort: false,
+
+    // Pointer interaction
+    hoverX: null,
+    hoverY: null,
+    hoveredTrade: null,
+    selectedTradeId: null,
+    renderedMarkers: [],
+    plotRect: { left: 64, right: 78, top: 24, bottom: 36, w: 100, h: 100 },
+  };
+
+  const fmtMoney = (v) => "$" + Number(v || 0).toFixed(2);
+  const fmtSignedMoney = (v) => (v >= 0 ? "+" : "-") + "$" + Math.abs(v).toFixed(2);
+  const fmtSignedPct = (v) => (v >= 0 ? "+" : "-") + Math.abs(v).toFixed(2) + "%";
+  const fmtCents = (p) => Math.round(Number(p || 0) * 100) + "¢";
+  const fmtTimeShort = (ms) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const fmtTimeExact = (ms) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
+  const fmtDateTime = (ms) =>
+    new Date(ms).toLocaleDateString([], { month: "short", day: "numeric" }) + " " + fmtTimeExact(ms);
+
+  function getVisibleData() {
+    if (!state.payload) return null;
+    const allSnaps = state.payload.snapshots || [];
+    const allTrades = state.markerMode === "fills"
+      ? (state.payload.fills || [])
+      : (state.payload.orders || []);
+    const allSettlements = state.payload.settlements || [];
+    if (!allSnaps.length) return null;
+
+    const latestSnapMs = allSnaps[allSnaps.length - 1].ts_ms;
+    const latestTradeMs = allTrades.length ? allTrades[allTrades.length - 1].ts_ms : latestSnapMs;
+    const latestSettleMs = allSettlements.length ? allSettlements[allSettlements.length - 1].ts_ms : latestSnapMs;
+    const latestMs = Math.max(latestSnapMs, latestTradeMs, latestSettleMs);
+
+    let minMs = allSnaps[0].ts_ms;
+    if (state.range === "6h") minMs = Math.max(minMs, latestMs - 6 * 3600 * 1000);
+    else if (state.range === "2h") minMs = Math.max(minMs, latestMs - 2 * 3600 * 1000);
+    else if (state.range === "30m") minMs = Math.max(minMs, latestMs - 30 * 60 * 1000);
+
+    let snaps = allSnaps.filter((s) => s.ts_ms >= minMs);
+    if (snaps.length < 2) snaps = allSnaps.slice(-Math.min(allSnaps.length, 2));
+    if (latestMs > snaps[snaps.length - 1].ts_ms) {
+      const last = snaps[snaps.length - 1];
+      snaps = snaps.concat([{ ...last, ts_ms: latestMs, synthetic: true }]);
+    }
+
+    const t0 = snaps[0].ts_ms;
+    const t1 = Math.max(snaps[snaps.length - 1].ts_ms, t0 + 1000);
+    const trades = allTrades.filter((t) => t.ts_ms >= t0 && t.ts_ms <= t1);
+    const settlements = allSettlements.filter((s) => s.ts_ms >= t0 && s.ts_ms <= t1);
+    return { snaps, trades, settlements, t0, t1, startBal: state.payload.summary.start_balance };
+  }
+
+  function interpSnapAt(snaps, tsMs) {
+    if (!snaps.length) return { equity: 100, cash: 100, portfolio: 0, ts_ms: tsMs };
+    if (tsMs <= snaps[0].ts_ms) return snaps[0];
+    if (tsMs >= snaps[snaps.length - 1].ts_ms) return snaps[snaps.length - 1];
+    let lo = 0, hi = snaps.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (snaps[mid].ts_ms <= tsMs) lo = mid;
+      else hi = mid;
+    }
+    const a = snaps[lo], b = snaps[hi];
+    const span = b.ts_ms - a.ts_ms;
+    const r = span > 0 ? (tsMs - a.ts_ms) / span : 1;
+    return {
+      ts_ms: tsMs,
+      equity: a.equity + r * (b.equity - a.equity),
+      cash: a.cash + r * (b.cash - a.cash),
+      portfolio: a.portfolio + r * (b.portfolio - a.portfolio),
+      open_positions: a.open_positions,
+      resting_orders: a.resting_orders,
+    };
+  }
+
+  function flashHeroKpi(direction) {
+    const el = document.getElementById("heroKpi");
+    el.classList.remove("flash-up", "flash-down");
+    void el.offsetWidth;
+    el.classList.add(direction >= 0 ? "flash-up" : "flash-down");
+    setTimeout(() => el.classList.remove("flash-up", "flash-down"), 650);
+  }
+
+  function applyIncomingPayload(data) {
+    const firstLoad = !state.payload;
+    const prevIds = state.knownFillIds;
+    const nextIds = new Set((data.fills || []).map((f) => f.fill_id));
+    const now = performance.now();
+
+    if (!firstLoad) {
+      // Animate expanding ripple rings for newly arrived live fills
+      for (const f of data.fills || []) {
+        if (!prevIds.has(f.fill_id)) {
+          state.ripples.push({
+            id: f.fill_id,
+            ts_ms: f.ts_ms,
+            equity: f.equity_at_trade,
+            color: f.book_side === "bid" ? "#38bdf8" : "#f59e0b",
+            born: now,
+            duration: 2000,
+          });
+        }
+      }
+      // Ripple & subtle flash on live balance tick change
+      const prevEq = state.lastEquity;
+      const nextEq = data.summary.current_equity;
+      if (prevEq !== null && Math.abs(nextEq - prevEq) >= 0.005) {
+        const delta = nextEq - prevEq;
+        flashHeroKpi(delta);
+        state.ripples.push({
+          id: "live-tick-" + now,
+          ts_ms: data.summary.latest_ts_ms,
+          equity: nextEq,
+          color: delta >= 0 ? "#34d399" : "#fb7185",
+          born: now,
+          duration: 1200,
+        });
+      }
+    } else {
+      // On initial load, jump directly to LIVE with smooth current values initialized
+      state.progress = 1.0;
+      state.isLivePinned = true;
+      state.displayEquity = data.summary.current_equity;
+      state.displayCash = data.summary.current_cash;
+      state.displayPort = data.summary.current_portfolio;
+      document.getElementById("scrubber").value = "1000";
+    }
+
+    state.knownFillIds = nextIds;
+    state.lastEquity = data.summary.current_equity;
+    state.payload = data;
+    state.lastSyncMs = Date.now();
+
+    renderTape();
+    updateLiveStatus();
+  }
+
+  function updateKPIs(cursorSnap, visibleTradesCount) {
+    if (!state.payload) return;
+    const s = state.payload.summary;
+    const startBal = s.start_balance;
+    const eq = cursorSnap ? cursorSnap.equity : (state.displayEquity ?? s.current_equity);
+    const cash = cursorSnap ? cursorSnap.cash : (state.displayCash ?? s.current_cash);
+    const port = cursorSnap ? cursorSnap.portfolio : (state.displayPort ?? s.current_portfolio);
+    const pnl = eq - startBal;
+    const pnlPct = startBal > 0 ? (pnl / startBal) * 100 : 0;
+
+    const eqEl = document.getElementById("kpiEquity");
+    eqEl.textContent = fmtMoney(eq);
+    eqEl.className = "kpi-value " + (pnl >= 0 ? "pos" : "neg");
+
+    const pnlEl = document.getElementById("kpiPnl");
+    pnlEl.textContent = `${fmtSignedMoney(pnl)} (${fmtSignedPct(pnlPct)}) vs ${fmtMoney(startBal)} start`;
+    pnlEl.className = "kpi-sub " + (pnl >= 0 ? "pos" : "neg");
+
+    document.getElementById("kpiCash").textContent = fmtMoney(cash);
+    const liqPct = eq > 0 ? (cash / eq) * 100 : 0;
+    document.getElementById("kpiCashSub").textContent = `${liqPct.toFixed(1)}% of equity liquid`;
+
+    document.getElementById("kpiPort").textContent = fmtMoney(port);
+    document.getElementById("kpiPortSub").textContent =
+      `${s.open_positions} open · ${s.resting_orders} resting`;
+
+    document.getElementById("kpiTrades").textContent =
+      state.isLivePinned ? `${s.total_fills}` : `${visibleTradesCount} / ${s.total_fills}`;
+    document.getElementById("kpiTradesSub").textContent =
+      `${s.total_orders} orders · ${s.maker_fills} maker · ${s.taker_fills} taker`;
+
+    document.getElementById("kpiRange").textContent =
+      `${fmtMoney(s.low_water_equity)} – ${fmtMoney(s.high_water_equity)}`;
+    document.getElementById("kpiRangeSub").textContent =
+      `Fees ${fmtMoney(s.total_fees)} · Max DD ${fmtMoney(s.max_drawdown_dollars)}`;
+
+    document.getElementById("envTag").textContent = (s.trading_env || "production").toUpperCase();
+    const feedMode = s.live_api_active
+      ? "Kalshi real-time GET stream + read-only SQLite"
+      : `${s.db_name} (read-only WAL)`;
+    document.getElementById("footerLeft").textContent =
+      `Feed: ${feedMode} · ${s.real_snapshot_count} points · ${state.sseConnected ? "SSE Push Connected" : "Polling"}`;
+  }
+
+  function renderTape() {
+    if (!state.payload) return;
+    const trades = state.markerMode === "fills" ? state.payload.fills : state.payload.orders;
+    document.getElementById("tapeCount").textContent =
+      `(${trades.length} ${state.markerMode === "fills" ? "fills" : "orders"})`;
+    const body = document.getElementById("tapeBody");
+    const rows = trades.slice().reverse().map((t) => {
+      const sideCls = t.book_side === "bid" ? "buy" : "sell";
+      const selCls = state.selectedTradeId === t.fill_id ? "selected" : "";
+      const pnlCls = t.pnl_at_trade >= 0 ? "pos" : "neg";
+      const orderTag = t.fill_count_in_order > 1 ? ` (${t.fill_count_in_order} fills)` : "";
+      return `
+        <tr data-id="${t.fill_id}" class="${selCls}">
+          <td>#${t.index}</td>
+          <td>${fmtTimeExact(t.ts_ms)}</td>
+          <td><span class="pill-side ${sideCls}">${t.display_action}</span><span class="pill-liq">${t.liquidity}</span></td>
+          <td title="${(t.market_title || "").replace(/"/g, "&quot;")}">${t.market_ticker}${orderTag}</td>
+          <td class="num">${Number(t.count).toFixed(t.count % 1 ? 2 : 0)}</td>
+          <td class="num">${fmtCents(t.yes_price)}</td>
+          <td class="num">${fmtMoney(t.fee_dollars)}</td>
+          <td class="num ${pnlCls}">${fmtMoney(t.equity_at_trade)}</td>
+        </tr>`;
+    });
+    body.innerHTML = rows.join("");
+    body.querySelectorAll("tr").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        const id = tr.getAttribute("data-id");
+        state.selectedTradeId = state.selectedTradeId === id ? null : id;
+        renderTape();
+        const found = trades.find((x) => x.fill_id === state.selectedTradeId);
+        if (found) {
+          state.ripples.push({
+            id: found.fill_id,
+            ts_ms: found.ts_ms,
+            equity: found.equity_at_trade,
+            color: found.book_side === "bid" ? "#38bdf8" : "#f59e0b",
+            born: performance.now(),
+            duration: 1100,
+          });
+        }
+      });
+    });
+  }
+
+  function updateLiveStatus() {
+    if (!state.payload) return;
+    const s = state.payload.summary;
+    const refMs = s.live_api_active && s.live_api_last_poll_ms ? s.live_api_last_poll_ms : s.latest_ts_ms;
+    const ageSec = Math.max(0, Math.round((Date.now() - refMs) / 1000));
+    const pill = document.getElementById("livePill");
+    const txt = document.getElementById("liveStatusText");
+    const staleThreshold = s.live_api_active ? 45 : 480;
+    if (ageSec > staleThreshold) {
+      pill.classList.add("stale");
+      txt.textContent = ageSec < 120 ? `SYNCING · ${ageSec}s AGO` : `SYNCED · ${Math.round(ageSec / 60)}m AGO`;
+    } else {
+      pill.classList.remove("stale");
+      const prefix = s.live_api_active ? "LIVE KALSHI" : "LIVE";
+      txt.textContent = ageSec < 60
+        ? `${prefix} · ${ageSec}s AGO`
+        : `${prefix} · ${Math.floor(ageSec / 60)}m ${ageSec % 60}s AGO`;
+    }
+    document.getElementById("footerRight").textContent =
+      `Last update: ${fmtTimeExact(state.lastSyncMs)} · Latest balance point: ${fmtDateTime(s.latest_ts_ms)}`;
+  }
+
+  function jumpToLive() {
+    state.progress = 1.0;
+    state.isLivePinned = true;
+    state.playing = true;
+    document.getElementById("scrubber").value = "1000";
+    document.getElementById("btnLive").classList.add("live-btn");
+    document.getElementById("btnPlayPause").textContent = "Pause";
+  }
+
+  function startReplay() {
+    state.progress = 0;
+    state.playing = true;
+    state.isLivePinned = false;
+    state.seenDuringAnim.clear();
+    state.ripples = [];
+    document.getElementById("btnLive").classList.remove("live-btn");
+    document.getElementById("btnPlayPause").textContent = "Pause";
+    document.getElementById("scrubber").value = "0";
+  }
+
+  function resizeCanvas() {
+    const rect = wrap.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(300, Math.floor(rect.width));
+    const h = Math.max(240, Math.floor(rect.height));
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { w, h };
+  }
+
+  function drawChart(now) {
+    const { w, h } = resizeCanvas();
+    ctx.clearRect(0, 0, w, h);
+
+    const vis = getVisibleData();
+    if (!vis) {
+      ctx.fillStyle = "#8b9bb4";
+      ctx.font = "13px -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("Connecting to live Kalshi balance feed...", w / 2, h / 2);
+      return;
+    }
+
+    const { snaps, trades, settlements, t0, t1, startBal } = vis;
+
+    // Advance replay only if user explicitly triggered Replay
+    if (state.lastFrameTs > 0 && state.playing && !state.isLivePinned) {
+      const dt = Math.min(100, now - state.lastFrameTs);
+      const step = dt / (BASE_REPLAY_DURATION_MS / state.speed);
+      state.progress = Math.min(1, state.progress + step);
+      if (state.progress >= 1) {
+        jumpToLive();
+      }
+    }
+    state.lastFrameTs = now;
+
+    const cursorTs = state.isLivePinned ? t1 : t0 + state.progress * (t1 - t0);
+    const rawCursorSnap = state.isLivePinned ? snaps[snaps.length - 1] : interpSnapAt(snaps, cursorTs);
+
+    // Smooth real-time glide of the live right-edge point
+    if (state.displayEquity === null) {
+      state.displayEquity = rawCursorSnap.equity;
+      state.displayCash = rawCursorSnap.cash;
+      state.displayPort = rawCursorSnap.portfolio;
+    } else {
+      const alpha = state.isLivePinned ? 0.16 : 0.45;
+      state.displayEquity += (rawCursorSnap.equity - state.displayEquity) * alpha;
+      state.displayCash += (rawCursorSnap.cash - state.displayCash) * alpha;
+      state.displayPort += (rawCursorSnap.portfolio - state.displayPort) * alpha;
+    }
+
+    const cursorSnap = state.isLivePinned
+      ? {
+          ...rawCursorSnap,
+          equity: state.displayEquity,
+          cash: state.displayCash,
+          portfolio: state.displayPort,
+        }
+      : rawCursorSnap;
+
+    const scrub = document.getElementById("scrubber");
+    if (document.activeElement !== scrub) {
+      scrub.value = String(Math.round((state.isLivePinned ? 1 : state.progress) * 1000));
+    }
+    document.getElementById("scrubStart").textContent = fmtTimeShort(t0);
+    document.getElementById("scrubEnd").textContent = state.isLivePinned ? "LIVE" : fmtTimeExact(cursorTs);
+
+    // Target Y domain (snug on equity + $100 start, glides smoothly on live ticks)
+    let targetYMin = startBal;
+    let targetYMax = startBal;
+    for (const s of snaps) {
+      if (s.equity < targetYMin) targetYMin = s.equity;
+      if (s.equity > targetYMax) targetYMax = s.equity;
+      if (state.showCash) {
+        if (s.cash < targetYMin) targetYMin = s.cash;
+        if (s.cash > targetYMax) targetYMax = s.cash;
+      }
+      if (state.showPort) {
+        if (s.portfolio < targetYMin) targetYMin = s.portfolio;
+        if (s.portfolio > targetYMax) targetYMax = s.portfolio;
+      }
+    }
+    const rawSpan = Math.max(4.0, targetYMax - targetYMin);
+    const yPad = rawSpan * 0.14;
+    targetYMin = Math.floor((targetYMin - yPad) * 2) / 2;
+    targetYMax = Math.ceil((targetYMax + yPad) * 2) / 2;
+    if (targetYMin < 0 && !state.showPort) targetYMin = 0;
+
+    if (state.smoothYMin === null || Math.abs(targetYMax - state.smoothYMax) > 30) {
+      state.smoothYMin = targetYMin;
+      state.smoothYMax = targetYMax;
+    } else {
+      state.smoothYMin += (targetYMin - state.smoothYMin) * 0.15;
+      state.smoothYMax += (targetYMax - state.smoothYMax) * 0.15;
+    }
+    const yMin = state.smoothYMin;
+    const yMax = state.smoothYMax;
+
+    const padL = 64, padR = 78, padT = 22, padB = 34;
+    const plotW = Math.max(60, w - padL - padR);
+    const plotH = Math.max(60, h - padT - padB);
+    state.plotRect = { left: padL, right: padR, top: padT, bottom: padB, w: plotW, h: plotH };
+
+    const xOf = (ts) => padL + ((ts - t0) / (t1 - t0)) * plotW;
+    const yOf = (val) => padT + (1 - (val - yMin) / (yMax - yMin)) * plotH;
+
+    // Horizontal gridlines
+    const yTicks = computeNiceTicks(yMin, yMax, 6);
+    ctx.save();
+    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (const tick of yTicks) {
+      const y = yOf(tick);
+      if (y < padT - 4 || y > padT + plotH + 4) continue;
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.09)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + plotW, y);
+      ctx.stroke();
+
+      ctx.fillStyle = "#6e809b";
+      ctx.fillText("$" + tick.toFixed(tick % 1 === 0 ? 0 : 2), padL - 10, y);
+    }
+
+    // Vertical time gridlines
+    const xTickCount = Math.min(8, Math.max(4, Math.floor(plotW / 130)));
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    for (let i = 0; i <= xTickCount; i++) {
+      const frac = i / xTickCount;
+      const ts = t0 + frac * (t1 - t0);
+      const x = padL + frac * plotW;
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.06)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x, padT);
+      ctx.lineTo(x, padT + plotH);
+      ctx.stroke();
+
+      ctx.fillStyle = "#6e809b";
+      ctx.fillText(fmtTimeShort(ts), x, padT + plotH + 10);
+    }
+    ctx.restore();
+
+    // $100 Start baseline reference line
+    const yStart = yOf(startBal);
+    ctx.save();
+    ctx.setLineDash([6, 5]);
+    ctx.strokeStyle = "rgba(238, 242, 248, 0.35)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(padL, yStart);
+    ctx.lineTo(padL + plotW, yStart);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const startLabel = `START ${fmtMoney(startBal)}`;
+    ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const startPillW = Math.ceil(ctx.measureText(startLabel).width) + 14;
+    ctx.fillStyle = "rgba(15, 22, 35, 0.92)";
+    ctx.strokeStyle = "rgba(238, 242, 248, 0.25)";
+    ctx.lineWidth = 1;
+    roundRect(ctx, padL + 8, yStart - 23, startPillW, 19, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#dbe4f3";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(startLabel, padL + 15, yStart - 13.5);
+    ctx.restore();
+
+    // Build visible polyline points up to cursorTs
+    const visPts = [];
+    for (let i = 0; i < snaps.length; i++) {
+      const s = snaps[i];
+      if (state.isLivePinned && i === snaps.length - 1) {
+        visPts.push(cursorSnap);
+      } else if (s.ts_ms <= cursorTs) {
+        visPts.push(s);
+      } else {
+        break;
+      }
+    }
+    if (!visPts.length || visPts[visPts.length - 1].ts_ms < cursorTs) {
+      visPts.push(cursorSnap);
+    }
+
+    // Secondary curves (Cash & Positions)
+    if (state.showCash && visPts.length > 1) {
+      drawDashedSeries(ctx, visPts, xOf, yOf, "cash", "rgba(56, 189, 248, 0.55)", [4, 4], 1.5);
+    }
+    if (state.showPort && visPts.length > 1) {
+      drawDashedSeries(ctx, visPts, xOf, yOf, "portfolio", "rgba(245, 158, 11, 0.55)", [3, 4], 1.5);
+    }
+
+    // Area fill relative to $100 start baseline
+    if (visPts.length > 1) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, padT, plotW, Math.max(0, yStart - padT));
+      ctx.clip();
+      const gradPos = ctx.createLinearGradient(0, padT, 0, yStart);
+      gradPos.addColorStop(0, "rgba(16, 185, 129, 0.24)");
+      gradPos.addColorStop(1, "rgba(16, 185, 129, 0.02)");
+      fillAreaToBaseline(ctx, visPts, xOf, yOf, yStart, gradPos);
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, yStart, plotW, Math.max(0, padT + plotH - yStart));
+      ctx.clip();
+      const gradNeg = ctx.createLinearGradient(0, yStart, 0, padT + plotH);
+      gradNeg.addColorStop(0, "rgba(244, 63, 94, 0.04)");
+      gradNeg.addColorStop(1, "rgba(244, 63, 94, 0.24)");
+      fillAreaToBaseline(ctx, visPts, xOf, yOf, yStart, gradNeg);
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, padT - 4, plotW, Math.max(0, yStart - padT + 4));
+      ctx.clip();
+      strokeEquityLine(ctx, visPts, xOf, yOf, "#34d399", 2.6);
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, yStart, plotW, Math.max(0, padT + plotH - yStart + 4));
+      ctx.clip();
+      strokeEquityLine(ctx, visPts, xOf, yOf, "#fb7185", 2.6);
+      ctx.restore();
+
+      // Continuous traveling ambient pulse along the equity line
+      const pulseFrac = (now * 0.00024) % 1.3;
+      if (pulseFrac <= 1.0) {
+        const pulseTs = t0 + pulseFrac * (cursorTs - t0);
+        const pSnap = interpSnapAt(snaps, pulseTs);
+        const px = xOf(pulseTs);
+        const py = yOf(pSnap.equity);
+        const pCol = pSnap.equity >= startBal ? "rgba(52, 211, 153, 0.78)" : "rgba(251, 113, 133, 0.78)";
+        const rg = ctx.createRadialGradient(px, py, 0, px, py, 14);
+        rg.addColorStop(0, pCol);
+        rg.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.arc(px, py, 14, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Start anchor dot ($100.00)
+    ctx.fillStyle = "#eef2f8";
+    ctx.beginPath();
+    ctx.arc(xOf(snaps[0].ts_ms), yOf(snaps[0].equity), 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Trade markers OVER EVERY TRADE
+    const visibleTrades = trades.filter((t) => t.ts_ms <= cursorTs);
+    state.renderedMarkers = [];
+
+    for (const tr of visibleTrades) {
+      if (!state.isLivePinned && !state.seenDuringAnim.has(tr.fill_id)) {
+        state.seenDuringAnim.add(tr.fill_id);
+        state.ripples.push({
+          id: tr.fill_id,
+          ts_ms: tr.ts_ms,
+          equity: tr.equity_at_trade,
+          color: tr.book_side === "bid" ? "#38bdf8" : "#f59e0b",
+          born: now,
+          duration: 650,
+        });
+      }
+
+      const baseX = xOf(tr.ts_ms);
+      const baseY = yOf(tr.equity_at_trade);
+      const stackOffset =
+        tr.stack_size > 1
+          ? (tr.stack_index - (tr.stack_size - 1) / 2) * 9.5
+          : 0;
+      const mx = baseX;
+      const my = Math.max(padT + 8, Math.min(padT + plotH - 8, baseY - stackOffset));
+
+      if (Math.abs(stackOffset) > 1) {
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(baseX, baseY);
+        ctx.lineTo(mx, my);
+        ctx.stroke();
+      }
+
+      const isHovered = state.hoveredTrade && state.hoveredTrade.fill_id === tr.fill_id;
+      const isSelected = state.selectedTradeId === tr.fill_id;
+      const color = tr.book_side === "bid" ? "#38bdf8" : "#f59e0b";
+      const radius = isHovered || isSelected ? 6.5 : 4.6;
+
+      ctx.save();
+      if (isHovered || isSelected) {
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(mx, my, radius + 3.5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      if (tr.book_side === "bid") {
+        ctx.beginPath();
+        ctx.arc(mx, my, radius, 0, Math.PI * 2);
+        if (tr.is_taker) {
+          ctx.fillStyle = color;
+          ctx.fill();
+          ctx.strokeStyle = "#080c14";
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = "#080c14";
+          ctx.fill();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+      } else {
+        ctx.translate(mx, my);
+        ctx.rotate(Math.PI / 4);
+        const s = radius * 1.55;
+        if (tr.is_taker) {
+          ctx.fillStyle = color;
+          ctx.fillRect(-s / 2, -s / 2, s, s);
+          ctx.strokeStyle = "#080c14";
+          ctx.lineWidth = 1.3;
+          ctx.strokeRect(-s / 2, -s / 2, s, s);
+        } else {
+          ctx.fillStyle = "#080c14";
+          ctx.fillRect(-s / 2, -s / 2, s, s);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.9;
+          ctx.strokeRect(-s / 2, -s / 2, s, s);
+        }
+      }
+      ctx.restore();
+
+      state.renderedMarkers.push({ x: mx, y: my, r: radius + 4, trade: tr });
+    }
+
+    // Settlements
+    for (const st of settlements) {
+      if (st.ts_ms > cursorTs) continue;
+      const sx = xOf(st.ts_ms);
+      const sy = yOf(st.equity_at_settlement);
+      ctx.save();
+      ctx.fillStyle = st.net_pnl_dollars >= 0 ? "#34d399" : "#fb7185";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Expanding trade/tick ripples
+    state.ripples = state.ripples.filter((rp) => now - rp.born < rp.duration);
+    for (const rp of state.ripples) {
+      const p = (now - rp.born) / rp.duration;
+      const rx = xOf(rp.ts_ms);
+      const ry = yOf(rp.equity);
+      const rad = 5 + p * 24;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, (1 - p) * 0.8);
+      ctx.strokeStyle = rp.color;
+      ctx.lineWidth = 2 * (1 - p * 0.6);
+      ctx.beginPath();
+      ctx.arc(rx, ry, rad, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Live right-edge radar beacon + price tag
+    const tipX = xOf(cursorSnap.ts_ms);
+    const tipY = yOf(cursorSnap.equity);
+    const tipColor = cursorSnap.equity >= startBal ? "#34d399" : "#fb7185";
+
+    const breath = (now % 1600) / 1600;
+    ctx.save();
+    ctx.globalAlpha = (1 - breath) * 0.6;
+    ctx.strokeStyle = tipColor;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(tipX, tipY, 5 + breath * 18, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.save();
+    ctx.fillStyle = tipColor;
+    ctx.strokeStyle = "#080c14";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(tipX, tipY, 5.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    const tagX = padL + plotW + 6;
+    const tagY = Math.max(padT + 10, Math.min(padT + plotH - 10, tipY));
+    ctx.fillStyle = tipColor;
+    roundRect(ctx, tagX, tagY - 11, 66, 22, 5);
+    ctx.fill();
+    ctx.fillStyle = "#06110c";
+    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(fmtMoney(cursorSnap.equity), tagX + 33, tagY);
+    ctx.restore();
+
+    // Hover crosshair
+    if (state.hoverX !== null && state.hoverX >= padL && state.hoverX <= padL + plotW) {
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = "rgba(238, 242, 248, 0.25)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(state.hoverX, padT);
+      ctx.lineTo(state.hoverX, padT + plotH);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const badge = document.getElementById("cursorBadge");
+    if (state.isLivePinned) {
+      badge.textContent = `LIVE · ${visibleTrades.length} trade markers plotted`;
+      updateKPIs(null, visibleTrades.length);
+    } else {
+      badge.textContent = `Replaying ${fmtTimeExact(cursorTs)} · ${visibleTrades.length} / ${trades.length} trades`;
+      updateKPIs(cursorSnap, visibleTrades.length);
+    }
+  }
+
+  function strokeEquityLine(ctx, pts, xOf, yOf, color, width) {
+    ctx.beginPath();
+    ctx.moveTo(xOf(pts[0].ts_ms), yOf(pts[0].equity));
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(xOf(pts[i].ts_ms), yOf(pts[i].equity));
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.stroke();
+  }
+
+  function drawDashedSeries(ctx, pts, xOf, yOf, key, color, dash, width) {
+    ctx.save();
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    ctx.moveTo(xOf(pts[0].ts_ms), yOf(pts[0][key]));
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(xOf(pts[i].ts_ms), yOf(pts[i][key]));
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function fillAreaToBaseline(ctx, pts, xOf, yOf, yBase, fillStyle) {
+    ctx.beginPath();
+    ctx.moveTo(xOf(pts[0].ts_ms), yBase);
+    for (let i = 0; i < pts.length; i++) {
+      ctx.lineTo(xOf(pts[i].ts_ms), yOf(pts[i].equity));
+    }
+    ctx.lineTo(xOf(pts[pts.length - 1].ts_ms), yBase);
+    ctx.closePath();
+    ctx.fillStyle = fillStyle;
+    ctx.fill();
+  }
+
+  function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function computeNiceTicks(minVal, maxVal, approxCount) {
+    const range = maxVal - minVal;
+    if (range <= 0) return [minVal];
+    const rough = range / approxCount;
+    const pow10 = Math.pow(10, Math.floor(Math.log10(rough)));
+    const mult = rough / pow10;
+    const step = mult <= 1.5 ? 1 * pow10 : mult <= 3.5 ? 2 * pow10 : mult <= 7.5 ? 5 * pow10 : 10 * pow10;
+    const start = Math.ceil(minVal / step) * step;
+    const ticks = [];
+    for (let v = start; v <= maxVal + step * 0.001; v += step) {
+      ticks.push(Math.round(v * 10000) / 10000);
+    }
+    return ticks;
+  }
+
+  // Pointer & tooltip
+  function handlePointerMove(ev) {
+    const rect = canvas.getBoundingClientRect();
+    const x = ev.clientX - rect.left;
+    const y = ev.clientY - rect.top;
+    state.hoverX = x;
+    state.hoverY = y;
+
+    const vis = getVisibleData();
+    if (!vis) return;
+
+    let best = null;
+    let bestDist = 18;
+    for (const m of state.renderedMarkers) {
+      const d = Math.hypot(x - m.x, y - m.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = m;
+      }
+    }
+    state.hoveredTrade = best ? best.trade : null;
+
+    if (best) {
+      const t = best.trade;
+      const sideCls = t.book_side === "bid" ? "buy" : "sell";
+      const pnlCls = t.pnl_at_trade >= 0 ? "pos" : "neg";
+      const extraOrder = t.fill_count_in_order > 1 ? ` · ${t.fill_count_in_order} fills` : "";
+      tooltip.innerHTML = `
+        <div class="tt-head">
+          <span class="tt-badge ${sideCls}">#${t.index} ${t.display_action} · ${t.liquidity}${extraOrder}</span>
+          <span style="color:var(--muted)">${fmtTimeExact(t.ts_ms)}</span>
+        </div>
+        <div class="tt-ticker">${t.market_ticker}</div>
+        <div class="tt-title">${t.market_title || t.yes_sub_title || "Weather contract"}</div>
+        <div class="tt-grid">
+          <span class="tt-k">Contracts</span><span class="tt-v">${Number(t.count).toFixed(t.count % 1 ? 2 : 0)}</span>
+          <span class="tt-k">Price (YES / NO)</span><span class="tt-v">${fmtCents(t.yes_price)} / ${fmtCents(t.no_price)}</span>
+          <span class="tt-k">Notional / Fee</span><span class="tt-v">${fmtMoney(t.notional_dollars)} / ${fmtMoney(t.fee_dollars)}</span>
+          <span class="tt-k">Balance @ Trade</span><span class="tt-v ${pnlCls}">${fmtMoney(t.equity_at_trade)} (${fmtSignedMoney(t.pnl_at_trade)})</span>
+        </div>
+      `;
+      positionTooltip(best.x, best.y, rect.width, rect.height);
+      tooltip.classList.add("visible");
+      return;
+    }
+
+    const pr = state.plotRect;
+    if (x >= pr.left && x <= pr.left + pr.w && y >= pr.top && y <= pr.top + pr.h) {
+      const frac = (x - pr.left) / pr.w;
+      const ts = vis.t0 + frac * (vis.t1 - vis.t0);
+      const snap = interpSnapAt(vis.snaps, ts);
+      const pnl = snap.equity - vis.startBal;
+      const pnlCls = pnl >= 0 ? "pos" : "neg";
+      tooltip.innerHTML = `
+        <div class="tt-head">
+          <span style="color:var(--text);font-weight:650">Balance Snapshot</span>
+          <span style="color:var(--muted)">${fmtDateTime(ts)}</span>
+        </div>
+        <div class="tt-grid">
+          <span class="tt-k">Total Equity</span><span class="tt-v ${pnlCls}">${fmtMoney(snap.equity)}</span>
+          <span class="tt-k">P&amp;L vs $100</span><span class="tt-v ${pnlCls}">${fmtSignedMoney(pnl)}</span>
+          <span class="tt-k">Cash Balance</span><span class="tt-v cyan">${fmtMoney(snap.cash)}</span>
+          <span class="tt-k">Positions Value</span><span class="tt-v amber">${fmtMoney(snap.portfolio)}</span>
+        </div>
+      `;
+      positionTooltip(x, y, rect.width, rect.height);
+      tooltip.classList.add("visible");
+    } else {
+      tooltip.classList.remove("visible");
+    }
+  }
+
+  function positionTooltip(x, y, w, h) {
+    const tw = tooltip.offsetWidth || 260;
+    const th = tooltip.offsetHeight || 130;
+    let left = x + 16;
+    if (left + tw > w - 12) left = x - tw - 16;
+    left = Math.max(10, left);
+    let top = y - th / 2;
+    top = Math.max(10, Math.min(h - th - 10, top));
+    tooltip.style.left = left + "px";
+    tooltip.style.top = top + "px";
+  }
+
+  canvas.addEventListener("mousemove", handlePointerMove);
+  canvas.addEventListener("mouseleave", () => {
+    state.hoverX = null;
+    state.hoverY = null;
+    state.hoveredTrade = null;
+    tooltip.classList.remove("visible");
+  });
+  canvas.addEventListener("click", () => {
+    if (state.hoveredTrade) {
+      state.selectedTradeId =
+        state.selectedTradeId === state.hoveredTrade.fill_id ? null : state.hoveredTrade.fill_id;
+      renderTape();
+    }
+  });
+
+  // Controls
+  document.getElementById("btnLive").addEventListener("click", jumpToLive);
+  document.getElementById("btnReplay").addEventListener("click", startReplay);
+
+  document.getElementById("btnPlayPause").addEventListener("click", (e) => {
+    if (state.isLivePinned) {
+      startReplay();
+      return;
+    }
+    state.playing = !state.playing;
+    e.target.textContent = state.playing ? "Pause" : "Resume";
+  });
+
+  document.querySelectorAll("#speedGroup button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.speed = Number(btn.dataset.speed || 1);
+      document.querySelectorAll("#speedGroup button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+    });
+  });
+
+  document.querySelectorAll("#rangeGroup button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.range = btn.dataset.range || "all";
+      document.querySelectorAll("#rangeGroup button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      jumpToLive();
+    });
+  });
+
+  document.querySelectorAll("#markerGroup button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.markerMode = btn.dataset.mode || "fills";
+      document.querySelectorAll("#markerGroup button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      renderTape();
+    });
+  });
+
+  document.getElementById("togCash").addEventListener("click", (e) => {
+    state.showCash = !state.showCash;
+    e.target.classList.toggle("active", state.showCash);
+  });
+
+  document.getElementById("togPort").addEventListener("click", (e) => {
+    state.showPort = !state.showPort;
+    e.target.classList.toggle("active", state.showPort);
+  });
+
+  document.getElementById("scrubber").addEventListener("input", (e) => {
+    const val = Number(e.target.value) / 1000;
+    state.progress = Math.max(0, Math.min(1, val));
+    state.isLivePinned = state.progress >= 0.999;
+    state.playing = state.isLivePinned;
+    document.getElementById("btnLive").classList.toggle("live-btn", state.isLivePinned);
+    document.getElementById("btnPlayPause").textContent = state.playing ? "Pause" : "Resume";
+  });
+
+  // Real-time Server-Sent Events stream with automatic reconnect + fallback polling
+  async function fetchOnce() {
+    try {
+      const resp = await fetch("/api/data", { cache: "no-store" });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const data = await resp.json();
+      applyIncomingPayload(data);
+    } catch (_err) {
+      document.getElementById("livePill").classList.add("stale");
+      document.getElementById("liveStatusText").textContent = "RECONNECTING";
+    }
+  }
+
+  function connectSSE() {
+    if (typeof EventSource === "undefined") {
+      fetchOnce();
+      setInterval(fetchOnce, FALLBACK_POLL_MS);
+      return;
+    }
+    const es = new EventSource("/api/stream");
+    es.addEventListener("open", () => {
+      state.sseConnected = true;
+    });
+    es.addEventListener("update", (ev) => {
+      state.sseConnected = true;
+      try {
+        applyIncomingPayload(JSON.parse(ev.data));
+      } catch (_err) {}
+    });
+    es.onerror = () => {
+      state.sseConnected = false;
+    };
+    // Periodic safety poll only if SSE drops
+    setInterval(() => {
+      if (!state.sseConnected || Date.now() - state.lastSyncMs > 18000) {
+        fetchOnce();
+      }
+    }, FALLBACK_POLL_MS);
+  }
+
+  function frame(now) {
+    drawChart(now);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  fetchOnce();
+  connectSSE();
+  setInterval(updateLiveStatus, 1000);
+})();
+</script>
+</body>
+</html>

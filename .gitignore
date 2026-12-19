@@ -38,6 +38,8 @@ data/
 *.parquet
 logs/
 *.log
+live_chart/logs/
+live_chart/state/
 
 # OS / IDE
 .DS_Store

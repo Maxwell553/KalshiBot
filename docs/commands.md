@@ -22,6 +22,7 @@ The general form is `python -m kalshi_weather [--env-file PATH] COMMAND [OPTIONS
 | `discover`, `collect` | Read public feeds and persist market and weather data |
 | `ws-stream`, `record-tape` | Subscribe to authenticated feeds or record events locally |
 | `check-clock`, `ops-status` | Check the clock or produce an operational status report |
+| `live-chart` | Serve a localhost read-only animated balance & trade marker graph from SQLite |
 | `audit-settlements` | Compare settlement sources and potentially quarantine stations |
 | `archive-research`, `backup-db` | Move historical data or create an encrypted backup |
 | `prod-readiness`, `live-smoke-test` | Inspect the configured environment and exchange connectivity |

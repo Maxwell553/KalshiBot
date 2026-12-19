@@ -472,6 +472,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_grad.add_argument("--verify-account", choices=("demo", "production"),
                         help="Compare both account history tiers using signed GETs only. Must match configured venue.")
 
+    # live-chart (read-only live animated balance & trade marker dashboard)
+    p_lc = sub.add_parser(
+        "live-chart",
+        help="Serve a live-updating animated balance chart from SQLite (read-only, localhost only).",
+    )
+    p_lc.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="Explicit SQLite ledger path (defaults to configured settings.db_path).",
+    )
+    p_lc.add_argument(
+        "--env",
+        choices=("production", "demo"),
+        default=None,
+        help="Trading environment filter (defaults to DB/settings environment).",
+    )
+    p_lc.add_argument(
+        "--start-balance",
+        type=float,
+        default=100.0,
+        help="Starting balance baseline in dollars (default: 100.0).",
+    )
+    p_lc.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Loopback bind host (default: 127.0.0.1).",
+    )
+    p_lc.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Local HTTP port (default: 8765; 0 picks an available port).",
+    )
+    p_lc.add_argument(
+        "--poll-seconds",
+        type=float,
+        default=3.0,
+        help="Frontend fallback polling interval in seconds (default: 3.0).",
+    )
+    p_lc.add_argument(
+        "--kalshi-poll-seconds",
+        type=float,
+        default=5.0,
+        help="Read-only Kalshi GET balance poll interval when --env-file is provided (default: 5.0).",
+    )
+    p_lc.add_argument(
+        "--no-live-api",
+        action="store_true",
+        help="Disable direct Kalshi read-only GET polling and use SQLite only.",
+    )
+    p_lc.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not automatically open the chart in the default web browser.",
+    )
+
     return parser
 
 
@@ -978,6 +1036,33 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 2 if account_review is not None and not account_review["completed"] else 0
+
+    if args.command == "live-chart":
+        from live_chart.server import LiveChartServer
+
+        db_path = args.db if args.db is not None else settings.db_path
+        env_filter = args.env if args.env is not None else (
+            None if args.db is not None else settings.safety.trading_env
+        )
+        enable_live_api = bool(args.env_file is not None and not args.no_live_api)
+        server = LiveChartServer(
+            db_path,
+            trading_env=env_filter,
+            start_balance=args.start_balance,
+            host=args.host,
+            port=args.port,
+            poll_seconds=args.poll_seconds,
+            env_file=args.env_file,
+            enable_live_api=enable_live_api,
+            kalshi_poll_seconds=args.kalshi_poll_seconds,
+        )
+        print(
+            f"Live balance chart serving at {server.url} "
+            f"(db={server.db_path}, env={env_filter or 'auto'}, start=${args.start_balance:.2f}, "
+            f"live_api={enable_live_api}, read-only)"
+        )
+        server.serve_forever(open_browser=not args.no_open)
+        return 0
 
     parser.print_help()
     return 1

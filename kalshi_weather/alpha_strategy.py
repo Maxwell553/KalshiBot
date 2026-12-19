@@ -9,15 +9,16 @@ read-only analysis of the $100 production run and strictly causal historical rep
    microstructure guards (`mid_delta`, `book_imbalance`) + mild physical sanity floor
    (fixing the legacy `raw >= 0.80` deadlock where over-dispersed raw densities blocked
    almost all temperature favorites).
-3. Late-D0 blind temperature sell guard (`local_hour >= 14.0` LST without DSM lock-in):
-   blocks afternoon peak-heating adverse selection against 1-minute ASOS/DSM traders.
+3. DSM-locked temperature asks only: blind `KXHIGH`/`KXLOWT` YES sells are blocked unless
+   the observation is DSM-confirmed and physically locked. Live longshot asks marked out
+   adversely; tape replay kept the physically settled DSM bond sells.
 4. Calibrated `KXRAIN` engine: applies out-of-sample verified `gamma = 1.18` FLB logit
    recalibration and a 4c raw-edge hurdle (`<= 55c`, `raw <= 45%`) to expand our highest
    fill-rate, positive-markout rain channel.
 5. Risk-tier capital allocation, fill-velocity priority ranking, and partial-fill top-up:
-   corrects the 97%-shrinkage Kelly distortion that under-sized high-Sharpe favorites/rain
-   relative to 9:1 negative-skew longshot asks, prioritizes fast-filling channels over
-   low-fill-rate `KXLOWT` asks, and completes partial fills up to the per-market risk cap.
+   favorite clips use `24%` of bankroll after tape search recycled blind-ask collateral
+   into the higher-ROI favorite channel, while rain stays at `15%`. Live-informed alpha
+   quotes a single maker rung.
 """
 
 from __future__ import annotations
@@ -110,10 +111,10 @@ class AlphaStrategyConfig:
 
     bankroll_dollars: float = 100.0
     compound_equity: bool = False
-    max_market_pct: float = 0.15
+    max_market_pct: float = 0.24
     max_region_pct: float = 0.50
     max_open_pct: float = 0.95
-    ladder_levels: int = 2
+    ladder_levels: int = 1
     l1_weight: float = 0.55
 
     # Channel 1: Parametric-FLB Favorite BUY YES (KXHIGH / KXLOWT)
@@ -128,6 +129,8 @@ class AlphaStrategyConfig:
     block_late_d0_temp_ask_hour: float | None = 14.0
     # Drop low-fill-rate, negative-EV KXLOWT non-DSM longshot sells (4.9% fill rate, <=$0 across all 4 stress scenarios)
     allow_lowt_ask_base: bool = False
+    # Tape-search candidate: temperature YES asks only when DSM-confirmed and physically locked.
+    require_dsm_lock_for_temp_asks: bool = True
 
     # Channel 3: Calibrated KXRAIN engine
     include_rain: bool = True
@@ -143,7 +146,7 @@ class AlphaStrategyConfig:
     min_minutes_to_close: float = 90.0
 
     # Risk-tier sizing & ranking
-    fav_target_pct: float = 0.15
+    fav_target_pct: float = 0.24
     rain_target_pct: float = 0.15
     temp_ask_max_pct: float = 0.08
     temp_ask_kelly: float = 0.85
@@ -332,11 +335,18 @@ def evaluate_alpha_opportunity(
     if base_prop.action == "PLACE_MAKER" and base_prop.limit_price is not None and base_prop.contracts > 0:
         side = str(base_prop.side)
         px = float(base_prop.limit_price)
+        dsm_locked = bool(obs_is_dsm_confirmed and obs_physically_locked)
+        dsm_temp_ask_blocked = (
+            alpha_cfg.require_dsm_lock_for_temp_asks
+            and grp in ("KXHIGH", "KXLOWT")
+            and side == "ask"
+            and not dsm_locked
+        )
         late_d0_blocked = (
             alpha_cfg.block_late_d0_temp_ask_hour is not None
             and grp in ("KXHIGH", "KXLOWT")
             and side == "ask"
-            and not (obs_is_dsm_confirmed and obs_physically_locked)
+            and not dsm_locked
             and hrs_lst is not None
             and hrs_lst >= alpha_cfg.block_late_d0_temp_ask_hour
         )
@@ -344,9 +354,9 @@ def evaluate_alpha_opportunity(
             not alpha_cfg.allow_lowt_ask_base
             and grp == "KXLOWT"
             and side == "ask"
-            and not (obs_is_dsm_confirmed and obs_physically_locked)
+            and not dsm_locked
         )
-        if not late_d0_blocked and not lowt_ask_blocked:
+        if not dsm_temp_ask_blocked and not late_d0_blocked and not lowt_ask_blocked:
             win_p = fair if side == "bid" else (1.0 - fair)
             cost_f = px if side == "bid" else (1.0 - px)
             ev = win_p - cost_f

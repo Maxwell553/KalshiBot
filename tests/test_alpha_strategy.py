@@ -23,7 +23,7 @@ def _base_strat_cfg() -> StrategyConfig:
         _env_file=None,
         kelly_fraction=0.85,
         maker_safety_margin=0.02,
-        max_dollars_per_trade=15.0,
+        max_dollars_per_trade=30.0,
         max_region_exposure_dollars=50.0,
         aggressive_longshot_maker=True,
         trade_rain_markets=True,
@@ -80,7 +80,41 @@ def test_favorite_buy_unlocked_even_when_raw_below_080() -> None:
     assert prop.side == "bid"
     assert prop.limit_price == pytest.approx(0.69)
     assert seg == "KXHIGH_FAV_BUY"
-    assert prop.contracts >= 15  # 15% tier budget (~$15 / $0.69 = 21 cts)
+    assert prop.contracts >= 24  # 24% tier budget (~$24 / $0.69 = 34 cts)
+
+
+def test_blind_temp_sell_is_blocked_unless_dsm_locked() -> None:
+    # Morning KXHIGH longshot ask: previously allowed before 14:00 LST, now DSM-only.
+    morning = datetime(2026, 12, 18, 16, 0, tzinfo=timezone.utc)  # 10:00 CST
+    prop_morning, seg_morning = evaluate_alpha_opportunity(
+        market_ticker="KXHIGHAUS-26DEC18-T69",
+        series_ticker="KXHIGHAUS",
+        event_ticker="KXHIGHAUS-26DEC18",
+        station_icao="KAUS",
+        target_date_lst="2026-12-18",
+        model_prob_yes=0.08,
+        raw_model_prob_yes=0.04,
+        yes_bid=0.14,
+        yes_ask=0.21,
+        close_time_iso="2026-12-19T06:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=95.0,
+        max_contracts_per_order=100,
+        cfg=_base_strat_cfg(),
+        now=morning,
+        tz_name="America/Chicago",
+        obs_physically_locked=False,
+        obs_is_dsm_confirmed=False,
+        yes_bid_size=30.0,
+        yes_ask_size=30.0,
+        prev_mid_price=0.175,
+    )
+    assert prop_morning.action == "SKIP"
+    assert seg_morning == "SKIP"
 
 
 def test_late_d0_blind_temp_sell_is_blocked_unless_dsm_locked() -> None:
@@ -210,6 +244,19 @@ def test_rain_expanded_sell_fires_at_4c_raw_edge_and_strictly_maker() -> None:
     assert prop.side == "ask"
     assert prop.limit_price == pytest.approx(0.27)
     assert seg == "KXRAIN_ASK_EXP"
+
+
+def test_default_favorite_clip_is_24_percent() -> None:
+    acfg = AlphaStrategyConfig()
+    assert acfg.fav_target_pct == pytest.approx(0.24)
+    assert acfg.max_market_pct == pytest.approx(0.24)
+    assert acfg.require_dsm_lock_for_temp_asks is True
+    assert acfg.ladder_levels == 1
+    fav_bud = compute_alpha_market_budget(
+        eff_bankroll=100.0, fair_prob_yes=0.72, side="bid", limit_price=0.69,
+        series_ticker="KXHIGHTNYC", segment="KXHIGH_FAV_BUY", alpha_cfg=acfg,
+    )
+    assert float(fav_bud) == pytest.approx(24.0)
 
 
 def test_risk_tier_budget_caps_negative_skew_asks_below_favorites() -> None:

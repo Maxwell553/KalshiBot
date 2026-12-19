@@ -401,6 +401,7 @@ def test_gross_daily_budget_breach_cancels_resting_even_when_net_loss_is_smaller
         monkeypatch.setattr(trader.demo_public, "list_markets", lambda **kw: [])
         monkeypatch.setattr(trader, "_refresh_live_asos_metars", lambda: 0)
         monkeypatch.setattr(trader, "_refresh_highres_conus_forecasts", lambda: 0)
+        monkeypatch.setattr(trader, "_refresh_live_nws_forecasts", lambda: 0)
         monkeypatch.setattr(trader, "_refresh_live_mos_bulletins", lambda: 0)
 
         with pytest.raises(SafetyViolationError, match="Daily loss budget"):
@@ -559,6 +560,7 @@ def test_pilot_cycle_cancels_ambiguous_order_after_lost_response(
         monkeypatch.setattr(trader.demo_public, "get_market", lambda tk: mkt)
         monkeypatch.setattr(trader, "_refresh_live_asos_metars", lambda: 0)
         monkeypatch.setattr(trader, "_refresh_highres_conus_forecasts", lambda: 0)
+        monkeypatch.setattr(trader, "_refresh_live_nws_forecasts", lambda: 0)
         monkeypatch.setattr(trader, "_refresh_live_mos_bulletins", lambda: 0)
 
         monkeypatch.setattr(trader.storage, "get_active_series_tickers", lambda: ["KXHIGHNY"])

@@ -1453,18 +1453,57 @@ def test_step_b_existing_closes_filter_preserves_partially_filled_opening_orders
 
 def test_profitable_physical_salvage_triggers_only_above_cost_with_large_raw_edge() -> None:
     """Zero-churn physical salvage fires when net_exit >= avg_cost and raw_edge >= 0.12, never at a loss."""
-    # Profitable live-ASOS salvage: short YES @ 0.10 (cost=0.90), live ask=0.09 (net_exit=0.904), raw hold=0.67
-    assert (0.904 - 0.90) >= 0.0 and (0.904 - 0.67) >= 0.12
+    from kalshi_weather.demo_trader import DemoTrader
+
+    # Profitable live-ASOS salvage: short YES @ 0.10 (cost=0.90), live ask=0.07 (net_exit=0.924), raw hold=0.67
+    assert DemoTrader._should_profitable_phys_salvage(
+        use_prod_oracle=False,
+        has_live_exit=True,
+        profit_vs_cost=0.924 - 0.90,
+        raw_salvage_edge=0.924 - 0.67,
+        salvage_edge=0.924 - 0.70,
+        phys_locked=False,
+        opened_recently=False,
+    )
     # Pre-fix churn case: bought YES @ 0.47, bid=0.43 (net_exit=0.41 < 0.47) -> MUST NOT fire
-    assert not ((0.41 - 0.47) >= 0.0 and (0.41 - 0.30) >= 0.12)
+    assert not DemoTrader._should_profitable_phys_salvage(
+        use_prod_oracle=False,
+        has_live_exit=True,
+        profit_vs_cost=0.41 - 0.47,
+        raw_salvage_edge=0.41 - 0.30,
+        salvage_edge=0.41 - 0.45,
+        phys_locked=False,
+        opened_recently=False,
+    )
 
 
+def test_profitable_physical_salvage_requires_shrunk_posterior_agreement() -> None:
+    """Do not taker-dump a FAV_BUY just because raw physics lag a recovered book.
 
+    Live EWR 26DEC19: bought YES @ 0.87 on shrunk fair ~0.91 while raw stayed ~0.61.
+    After the book recovered to 0.95/0.99, raw_edge still exceeded 12c and the old
+    path sold 11x at 0.95 even though salvage_hold was 0.97.
+    """
+    from kalshi_weather.demo_trader import DemoTrader
 
-
-
-
-
-
+    assert not DemoTrader._should_profitable_phys_salvage(
+        use_prod_oracle=False,
+        has_live_exit=True,
+        profit_vs_cost=0.94 - 0.87,
+        raw_salvage_edge=0.94 - 0.61,
+        salvage_edge=0.94 - 0.97,
+        phys_locked=False,
+        opened_recently=False,
+    )
+    # Posterior agreement still allows a profitable raw-physics salvage.
+    assert DemoTrader._should_profitable_phys_salvage(
+        use_prod_oracle=False,
+        has_live_exit=True,
+        profit_vs_cost=0.94 - 0.87,
+        raw_salvage_edge=0.94 - 0.61,
+        salvage_edge=0.94 - 0.90,
+        phys_locked=False,
+        opened_recently=False,
+    )
 
 
