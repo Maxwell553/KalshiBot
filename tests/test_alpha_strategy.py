@@ -391,3 +391,64 @@ def test_alpha_respects_existing_resting_order_stale_d0_obs_and_max_dollars_cap(
     assert seg == "KXHIGH_FAV_BUY"
     assert prop_capped.max_loss_dollars <= 9.0 + 1e-6
 
+
+def test_alpha_blocks_non_dsm_lowt_ask_base_while_allowing_dsm_bond_and_lowt_fav_buy() -> None:
+    """Default AlphaStrategyConfig drops negative-EV KXLOWT_ASK_BASE but preserves DSM locks and KXLOWT_FAV_BUY."""
+    now = datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc)
+    # Non-DSM KXLOWT longshot sell -> skipped by default
+    prop_skip, seg_skip = evaluate_alpha_opportunity(
+        market_ticker="KXLOWTOKC-26DEC20-B31.5",
+        series_ticker="KXLOWTOKC",
+        event_ticker="KXLOWTOKC-26DEC20",
+        station_icao="KOKC",
+        target_date_lst="2026-12-20",
+        model_prob_yes=0.05,
+        raw_model_prob_yes=0.03,
+        yes_bid=0.03,
+        yes_ask=0.15,
+        close_time_iso="2026-12-21T06:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=95.0,
+        max_contracts_per_order=100,
+        cfg=_base_strat_cfg(),
+        now=now,
+        tz_name="America/Chicago",
+        obs_physically_locked=False,
+        obs_is_dsm_confirmed=False,
+    )
+    assert prop_skip.action == "SKIP"
+    assert seg_skip == "SKIP"
+
+    # KXLOWT favorite BUY YES -> still allowed!
+    prop_fav, seg_fav = evaluate_alpha_opportunity(
+        market_ticker="KXLOWTNYC-26DEC19-B33.5",
+        series_ticker="KXLOWTNYC",
+        event_ticker="KXLOWTNYC-26DEC19",
+        station_icao="KNYC",
+        target_date_lst="2026-12-19",
+        model_prob_yes=0.64,
+        raw_model_prob_yes=0.45,
+        yes_bid=0.55,
+        yes_ask=0.61,
+        close_time_iso="2026-12-20T05:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=95.0,
+        max_contracts_per_order=100,
+        cfg=_base_strat_cfg(),
+        now=now,
+        tz_name="America/New_York",
+        yes_bid_size=25.0,
+        yes_ask_size=25.0,
+        prev_mid_price=0.58,
+    )
+    assert prop_fav.action == "PLACE_MAKER"
+    assert seg_fav == "KXLOWT_FAV_BUY"
+

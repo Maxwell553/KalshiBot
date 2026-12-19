@@ -1768,3 +1768,32 @@ def test_passive_salvage_caps_spread_leap_to_2c_ahead_of_touch() -> None:
     assert fn(qty=10.0, eff_salvage_hold=0.50, best_yes_bid=0.50, best_yes_ask=0.80) == pytest.approx(0.78)
     # Long YES (+15), KXLOWTCHI-26DEC18-T23 book 0.73/0.88, hold=0.64 -> offers 0.87 (1c inside ask!)
     assert fn(qty=15.0, eff_salvage_hold=0.64, best_yes_bid=0.73, best_yes_ask=0.88) == pytest.approx(0.87)
+
+
+def test_is_closing_order_for_position_distinguishes_partially_filled_openings() -> None:
+    """Only opposite-side orders close a position; same-side remaining orders are still opening/adding."""
+    is_close = demo_trader.DemoTrader._is_closing_order_for_position
+    # Long YES (+5) with remaining BID (partially filled opening buy) -> NOT closing!
+    assert is_close("bid", 5.0) is False
+    # Long YES (+5) with resting ASK (take-profit/salvage sell) -> closing
+    assert is_close("ask", 5.0) is True
+    # Short YES (-11) with remaining ASK (partially filled opening sell) -> NOT closing!
+    assert is_close("ask", -11.0) is False
+    # Short YES (-11) with resting BID (take-profit/salvage buyback) -> closing
+    assert is_close("bid", -11.0) is True
+    # Flat position -> neither side is closing
+    assert is_close("bid", 0.0) is False
+    assert is_close("ask", 0.0) is False
+
+
+def test_passive_tp_rw_book_band_hysteresis_prevents_boundary_ping_pong() -> None:
+    """Passive TP places within 12c of touch and keeps resting up to 15c to stop 1c oscillation churn."""
+    within = demo_trader.DemoTrader._is_passive_tp_rw_within_book_band
+    # KXRAIN-26DEC20-DTW: SHORT YES (-12), target_tp_yes=0.10
+    # At yes_bid=0.22 (12c away): allowed to place and keep
+    assert within(-12.0, 0.10, 0.22, 0.25, max_distance=0.12) is True
+    # At yes_bid=0.23 (13c away): do not place fresh, but KEEP existing resting order!
+    assert within(-12.0, 0.10, 0.23, 0.26, max_distance=0.12) is False
+    assert within(-12.0, 0.10, 0.23, 0.26, max_distance=0.15) is True
+    # At yes_bid=0.26 (16c away): cancel stale passive exit
+    assert within(-12.0, 0.10, 0.26, 0.29, max_distance=0.15) is False

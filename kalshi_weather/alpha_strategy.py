@@ -126,6 +126,8 @@ class AlphaStrategyConfig:
 
     # Channel 2: Late-D0 blind temperature longshot sell guard (hours since LST midnight)
     block_late_d0_temp_ask_hour: float | None = 14.0
+    # Drop low-fill-rate, negative-EV KXLOWT non-DSM longshot sells (4.9% fill rate, <=$0 across all 4 stress scenarios)
+    allow_lowt_ask_base: bool = False
 
     # Channel 3: Calibrated KXRAIN engine
     include_rain: bool = True
@@ -338,7 +340,13 @@ def evaluate_alpha_opportunity(
             and hrs_lst is not None
             and hrs_lst >= alpha_cfg.block_late_d0_temp_ask_hour
         )
-        if not late_d0_blocked:
+        lowt_ask_blocked = (
+            not alpha_cfg.allow_lowt_ask_base
+            and grp == "KXLOWT"
+            and side == "ask"
+            and not (obs_is_dsm_confirmed and obs_physically_locked)
+        )
+        if not late_d0_blocked and not lowt_ask_blocked:
             win_p = fair if side == "bid" else (1.0 - fair)
             cost_f = px if side == "bid" else (1.0 - px)
             ev = win_p - cost_f

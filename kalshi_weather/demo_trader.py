@@ -2005,6 +2005,16 @@ class DemoTrader:
         return max(0, resized_cts)
 
     @staticmethod
+    def _is_closing_order_for_position(order_side: str, pos_qty: float) -> bool:
+        """Return True only when a resting order reduces an open position (opposite side).
+
+        Same-side resting orders on a partially filled position (e.g. remaining BID on a LONG YES
+        position) are still opening/adding orders that consume collateral and require toxic/stale hygiene.
+        """
+        side = str(order_side or "").lower()
+        return (pos_qty >= 1.0 and side == "ask") or (pos_qty <= -1.0 and side == "bid")
+
+    @staticmethod
     def _opening_order_stale_or_toxic_reason(
         *,
         side: str,
@@ -2776,6 +2786,7 @@ class DemoTrader:
                 tp_mode = ""
                 target_tp_yes = 0.0
                 valid_tp = False
+                valid_tp_keep: bool | None = None
 
                 p_shrunk_tp = (
                     fair_yes
@@ -2845,21 +2856,27 @@ class DemoTrader:
                             tp_mode = "PASSIVE-TP-RW"
                             if qty > 0:
                                 target_tp_yes = target_exit_val
-                                valid_tp = (
+                                base_tp_ok = (
                                     0.10 <= target_tp_yes <= 0.96
                                     and (best_yes_bid is None or target_tp_yes > best_yes_bid)
-                                    and self._is_passive_tp_rw_within_book_band(
-                                        qty, target_tp_yes, best_yes_bid, best_yes_ask
-                                    )
+                                )
+                                valid_tp = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                                    qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.12
+                                )
+                                valid_tp_keep = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                                    qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.15
                                 )
                             else:
                                 target_tp_yes = round(1.0 - target_exit_val, 2)
-                                valid_tp = (
+                                base_tp_ok = (
                                     0.04 <= target_tp_yes <= 0.90
                                     and (best_yes_ask is None or target_tp_yes < best_yes_ask)
-                                    and self._is_passive_tp_rw_within_book_band(
-                                        qty, target_tp_yes, best_yes_bid, best_yes_ask
-                                    )
+                                )
+                                valid_tp = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                                    qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.12
+                                )
+                                valid_tp_keep = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                                    qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.15
                                 )
                 elif (hold_val if use_prod_oracle else max(hold_val, shrunk_hold)) < avg_cost - 0.03:
                     tp_mode = "PASSIVE-SALVAGE"
@@ -2871,6 +2888,7 @@ class DemoTrader:
                     )
                     if book_pinned_against:
                         valid_tp = False
+                        valid_tp_keep = False
                     else:
                         eff_salvage_hold = hold_val if use_prod_oracle else max(hold_val, shrunk_hold)
                         target_tp_yes = self._compute_passive_salvage_yes_price(
@@ -2880,21 +2898,30 @@ class DemoTrader:
                             best_yes_ask=best_yes_ask,
                         )
                         if qty > 0:
-                            valid_tp = (
+                            base_tp_ok = (
                                 0.06 <= target_tp_yes <= 0.94
                                 and (best_yes_bid is None or target_tp_yes > best_yes_bid)
-                                and self._is_passive_tp_rw_within_book_band(
-                                    qty, target_tp_yes, best_yes_bid, best_yes_ask
-                                )
+                            )
+                            valid_tp = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                                qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.12
+                            )
+                            valid_tp_keep = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                                qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.15
                             )
                         else:
-                            valid_tp = (
+                            base_tp_ok = (
                                 0.06 <= target_tp_yes <= 0.94
                                 and (best_yes_ask is None or target_tp_yes < best_yes_ask)
-                                and self._is_passive_tp_rw_within_book_band(
-                                    qty, target_tp_yes, best_yes_bid, best_yes_ask
-                                )
                             )
+                            valid_tp = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                                qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.12
+                            )
+                            valid_tp_keep = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                                qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.15
+                            )
+
+                if valid_tp_keep is None:
+                    valid_tp_keep = valid_tp
 
                 # A cancel may race a fill. Reconcile quantity on the next cycle
                 # before placing any replacement, even on a successful cancel.
@@ -2903,7 +2930,16 @@ class DemoTrader:
                     roid = str(ro.get("order_id") or "")
                     ro_px = parse_float(ro.get("yes_price_dollars") or ro.get("price"))
                     ro_rem = parse_float(ro.get("remaining_count_fp") or ro.get("remaining_count")) or 0.0
-                    stale_or_bad = (not valid_tp) or (ro_px is None) or (ro_rem > abs(qty) + 1e-6)
+                    stale_or_bad = (not valid_tp_keep) or (ro_px is None) or (ro_rem > abs(qty) + 1e-6)
+                    if (
+                        not stale_or_bad
+                        and ro_px is not None
+                        and tp_mode in ("PASSIVE-TP-RW", "PASSIVE-SALVAGE")
+                        and not self._is_passive_tp_rw_within_book_band(
+                            qty, ro_px, best_yes_bid, best_yes_ask, max_distance=0.15
+                        )
+                    ):
+                        stale_or_bad = True
                     if not stale_or_bad and ro_px is not None:
                         if qty > 0:
                             stale_or_bad = (ro_px < target_tp_yes - 0.06) or (ro_px > target_tp_yes + 0.08)
@@ -2957,16 +2993,20 @@ class DemoTrader:
                         and tp_rem_cash >= tp_cost_pc
                         and active_resting
                     ):
-                        held_tks_b = {
-                            str(p_b.get("ticker") or "")
+                        pos_qty_b = {
+                            str(p_b.get("ticker") or ""): (
+                                parse_float(p_b.get("position_fp") or p_b.get("position")) or 0.0
+                            )
                             for p_b in positions
-                            if abs(parse_float(p_b.get("position_fp") or p_b.get("position")) or 0.0) >= 1.0
                         }
                         unfilled_open_b = [
                             ro_b
                             for ro_b in active_resting
-                            if str(ro_b.get("ticker") or ro_b.get("market_ticker") or "") not in held_tks_b
-                            and ro_b.get("order_id")
+                            if ro_b.get("order_id")
+                            and not self._is_closing_order_for_position(
+                                str(ro_b.get("book_side") or ro_b.get("side") or ""),
+                                pos_qty_b.get(str(ro_b.get("ticker") or ro_b.get("market_ticker") or ""), 0.0),
+                            )
                         ]
                         if unfilled_open_b:
                             # Cancel the largest-collateral unfilled opening order first so 1 cancel frees enough room
@@ -3080,16 +3120,17 @@ class DemoTrader:
             if not use_prod_oracle:
                 rw_shrunk_by_ticker, event_mid_sum_by_evt, by_evt_recs = _compute_rw_shrunk(market_eval_records)
 
-        # Identify unfilled opening maker orders (strictly excluding $0-collateral closing/TP orders
-        # on held positions) so high-EV immediate TAKER sweeps (>= +12c/ct) can reclaim collateral
-        # rather than being starved by unfilled passive makers when near effective_max_exposure.
-        held_pos_tickers = {
-            str(pos.get("ticker") or "")
+        # Identify opening/adding maker orders (strictly excluding opposite-side $0-collateral
+        # closing/TP orders on held positions, while STILL covering same-side partially filled
+        # opening orders that consume collateral and remain exposed to adverse selection).
+        pos_qty_by_ticker_live = {
+            str(pos.get("ticker") or ""): (
+                parse_float(pos.get("position_fp") or pos.get("position")) or 0.0
+            )
             for pos in positions
-            if abs(parse_float(pos.get("position_fp") or pos.get("position")) or 0.0) >= 1.0
         }
 
-        # Real-World active resting-order hygiene: immediately cancel unfilled opening makers that
+        # Real-World active resting-order hygiene: immediately cancel opening/adding makers that
         # turned toxic (<+0.5c EV against fresh shrunk fair value) or drifted >=3c behind touch
         # after 6m, freeing dead collateral while preserving FIFO priority for live top-of-book orders.
         if (
@@ -3104,10 +3145,13 @@ class DemoTrader:
             for ro in list(active_resting):
                 rtk = str(ro.get("ticker") or ro.get("market_ticker") or "")
                 roid = str(ro.get("order_id") or "")
-                if not rtk or not roid or rtk in held_pos_tickers:
-                    continue
                 ro_side = str(ro.get("book_side") or ro.get("side") or "").lower()
-                if ro_side not in ("bid", "ask"):
+                if (
+                    not rtk
+                    or not roid
+                    or ro_side not in ("bid", "ask")
+                    or self._is_closing_order_for_position(ro_side, pos_qty_by_ticker_live.get(rtk, 0.0))
+                ):
                     continue
                 ro_px = parse_float(ro.get("yes_price_dollars") or ro.get("price"))
                 mkt_cur = demo_market_by_ticker.get(rtk) or {}
@@ -3155,7 +3199,8 @@ class DemoTrader:
         reclaimable_maker_exposure = 0.0
         for ro in active_resting:
             rtk = str(ro.get("ticker") or ro.get("market_ticker") or "")
-            if not rtk or rtk in held_pos_tickers:
+            ro_side = str(ro.get("book_side") or ro.get("side") or "").lower()
+            if not rtk or self._is_closing_order_for_position(ro_side, pos_qty_by_ticker_live.get(rtk, 0.0)):
                 continue
             r_exp = resting_principal(ro)
             r_reg = _ticker_region(rtk)
@@ -3457,17 +3502,15 @@ class DemoTrader:
         else:
             max_makers_per_cycle = 4
             max_total_resting = 10
-        # Only count OPENING maker orders against max_total_resting so $0-collateral passive
+        # Only count OPENING/ADDING maker orders against max_total_resting so $0-collateral passive
         # closing orders on held positions never starve out new $0-fee opening maker quotes!
-        held_pos_tickers = {
-            str(pos.get("ticker") or "")
-            for pos in positions
-            if abs(parse_float(pos.get("position_fp") or pos.get("position")) or 0.0) >= 1.0
-        }
         current_resting_count = sum(
             1
             for ro in active_resting
-            if str(ro.get("ticker") or ro.get("market_ticker") or "") not in held_pos_tickers
+            if not self._is_closing_order_for_position(
+                str(ro.get("book_side") or ro.get("side") or ""),
+                pos_qty_by_ticker_live.get(str(ro.get("ticker") or ro.get("market_ticker") or ""), 0.0),
+            )
         )
 
         def _refine_taker_l2(
