@@ -1612,3 +1612,36 @@ def test_should_take_profit_exit_blocks_dsm_bond_churn_and_allows_real_winners()
     # Real winner bought at $0.80, now $0.97 (+17c / 20c = 85% captured) -> take profit to recycle cash!
     assert tp(net_exit_val=0.97, hold_val=0.98, avg_cost=0.80) is True
     assert tp(net_exit_val=0.97, hold_val=0.98, avg_cost=0.90) is True
+
+
+def test_upsert_nws_dsm_does_not_downgrade_cli_row_with_same_temps(tmp_path: Path) -> None:
+    """When CLI already recorded max/min temps, a same-temp DSM repoll must not overwrite it or bloat nws_dsm_revisions."""
+    from kalshi_weather.storage import WeatherStorage
+
+    st = WeatherStorage(tmp_path / "dsm_cli.sqlite")
+    try:
+        cli_row = {
+            "station_icao": "KSEA",
+            "target_date_lst": "2026-12-18",
+            "as_of_lst_hhmm": "1700",
+            "max_temp_f": 50.0,
+            "max_time_lst": "12:23 PM",
+            "min_temp_f": 44.0,
+            "min_time_lst": "4:59 PM",
+            "raw_text": "CLI:CLISEA:2026-12-18:1700",
+        }
+        dsm_row = {
+            "station_icao": "KSEA",
+            "target_date_lst": "2026-12-18",
+            "as_of_lst_hhmm": "1700",
+            "max_temp_f": 50.0,
+            "max_time_lst": "1223",
+            "min_temp_f": 44.0,
+            "min_time_lst": "1659",
+            "raw_text": "KSEA DS 1700 18/12 501223/ 441659//",
+        }
+        assert st.upsert_nws_dsm_reports([cli_row]) == 1
+        assert st.upsert_nws_dsm_reports([dsm_row]) == 0
+        assert st.conn.execute("SELECT COUNT(*) FROM nws_dsm_revisions").fetchone()[0] == 0
+    finally:
+        st.close()

@@ -2834,6 +2834,9 @@ class DemoTrader:
                             valid_tp = (
                                 0.06 <= target_tp_yes <= 0.94
                                 and (best_yes_bid is None or target_tp_yes > best_yes_bid)
+                                and self._is_passive_tp_rw_within_book_band(
+                                    qty, target_tp_yes, best_yes_bid, best_yes_ask
+                                )
                             )
                         else:
                             raw_tp_yes = round(1.0 - salvage_exit_val, 2)
@@ -2847,6 +2850,9 @@ class DemoTrader:
                             valid_tp = (
                                 0.06 <= target_tp_yes <= 0.94
                                 and (best_yes_ask is None or target_tp_yes < best_yes_ask)
+                                and self._is_passive_tp_rw_within_book_band(
+                                    qty, target_tp_yes, best_yes_bid, best_yes_ask
+                                )
                             )
 
                 # A cancel may race a fill. Reconcile quantity on the next cycle
