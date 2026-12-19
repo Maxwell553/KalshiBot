@@ -470,27 +470,51 @@ class Stage1Collector:
             and -126.0 <= float(s["longitude"]) <= -66.0
         ]
         if conus:
+            skip_highres_http = False
             try:
-                hr_batch = self.open_meteo.fetch_highres_conus_batch(
-                    stations=conus, forecast_days=3, include_hourly=True
-                )
-                for mid, items in hr_batch.items():
-                    for st, summaries, init_iso, compact_hourly in items:
-                        runs_inserted += self.storage.insert_open_meteo_run(
-                            station_icao=str(st["icao_station"]),
-                            model_id=mid,
-                            init_time_utc=init_iso,
-                            availability_time_utc=init_iso,
-                            latitude=float(st["latitude"]),
-                            longitude=float(st["longitude"]),
-                            elevation_m=None,
-                            member_count=1,
-                            forecast_days=3,
-                            hourly_payload=compact_hourly,
-                            daily_summaries=summaries,
+                hr_row = self.storage.conn.execute(
+                    """
+                    SELECT MAX(fetched_at) AS latest_fetch
+                    FROM open_meteo_runs
+                    WHERE model_id IN ('gfs_hrrr', 'ncep_nbm_conus')
+                    """
+                ).fetchone()
+                latest_fetch_raw = str(hr_row["latest_fetch"] or "") if hr_row else ""
+                if latest_fetch_raw:
+                    latest_dt = datetime.fromisoformat(latest_fetch_raw.replace("Z", "+00:00"))
+                    if latest_dt.tzinfo is None:
+                        latest_dt = latest_dt.replace(tzinfo=timezone.utc)
+                    age_min = (datetime.now(timezone.utc) - latest_dt).total_seconds() / 60.0
+                    if age_min < 45.0:
+                        logger.info(
+                            "Open-Meteo high-res CONUS models fresh in SQLite (%.1fm < 45m); skipping redundant HTTP batch",
+                            age_min,
                         )
-            except Exception as exc:
-                logger.warning("Open-Meteo high-res CONUS batch failed: %s", exc)
+                        skip_highres_http = True
+            except Exception:
+                skip_highres_http = False
+            if not skip_highres_http:
+                try:
+                    hr_batch = self.open_meteo.fetch_highres_conus_batch(
+                        stations=conus, forecast_days=3, include_hourly=True
+                    )
+                    for mid, items in hr_batch.items():
+                        for st, summaries, init_iso, compact_hourly in items:
+                            runs_inserted += self.storage.insert_open_meteo_run(
+                                station_icao=str(st["icao_station"]),
+                                model_id=mid,
+                                init_time_utc=init_iso,
+                                availability_time_utc=init_iso,
+                                latitude=float(st["latitude"]),
+                                longitude=float(st["longitude"]),
+                                elevation_m=None,
+                                member_count=1,
+                                forecast_days=3,
+                                hourly_payload=compact_hourly,
+                                daily_summaries=summaries,
+                            )
+                except Exception as exc:
+                    logger.warning("Open-Meteo high-res CONUS batch failed: %s", exc)
 
         logger.info("Open-Meteo pass complete: %d new model-run rows", runs_inserted)
         return runs_inserted

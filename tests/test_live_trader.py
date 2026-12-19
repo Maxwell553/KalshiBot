@@ -1339,3 +1339,33 @@ def test_longshot_maker_sell_is_monotonic_when_fair_ask_floor_below_5c():
         tz_name="America/New_York",
     )
     assert sub_5c.action == "SKIP"
+
+
+def test_collector_skips_highres_open_meteo_http_when_sqlite_is_fresh(prod_settings, monkeypatch):
+    """Collector must skip redundant 40-station Open-Meteo high-res HTTP when SQLite is <45m fresh."""
+    from kalshi_weather.collector import Stage1Collector
+
+    with Stage1Collector(prod_settings) as col:
+        monkeypatch.setattr(
+            col.storage,
+            "get_unique_stations",
+            lambda: [{"icao_station": "KNYC", "latitude": 40.78, "longitude": -73.97, "tz_name": "America/New_York"}],
+        )
+        fresh_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        col.storage.conn.execute(
+            """
+            INSERT INTO open_meteo_runs
+                (station_icao, model_id, init_time_utc, availability_time_utc, fetched_at,
+                 latitude, longitude, member_count, forecast_days, hourly_json)
+            VALUES ('KNYC', 'gfs_hrrr', ?, ?, ?, 40.78, -73.97, 1, 3, '{}')
+            """,
+            (fresh_iso, fresh_iso, fresh_iso),
+        )
+        col.storage.conn.commit()
+        monkeypatch.setattr(col.open_meteo, "get_model_meta", lambda _mid: None)
+
+        def _forbid_highres(*_a, **_kw):
+            raise AssertionError("Collector should not invoke fetch_highres_conus_batch when SQLite is fresh")
+
+        monkeypatch.setattr(col.open_meteo, "fetch_highres_conus_batch", _forbid_highres)
+        assert col.collect_open_meteo_ensembles() == 0
