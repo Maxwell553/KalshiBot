@@ -734,7 +734,7 @@ def evaluate_market_opportunity(
                     (
                         cand_ask_px <= 0.45
                         and raw_model_prob_yes <= 0.28
-                        and (cand_ask_px - raw_model_prob_yes) >= 0.06 - 1e-9
+                        and (cand_ask_px - raw_model_prob_yes) >= 0.08 - 1e-9
                     )
                     or (
                         0.45 < cand_ask_px <= 0.65

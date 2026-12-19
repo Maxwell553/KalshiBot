@@ -1537,3 +1537,67 @@ def test_active_liquid_rain_recent_clears_when_newer_metar_reports_rain_ended(tm
         ) == (True, False)
     finally:
         st.close()
+
+
+def test_kxrain_sell_requires_8c_raw_edge_and_rejects_marginal_6c_edge() -> None:
+    """KXRAIN SELL YES (<=45c) requires >=8c raw model edge to avoid marginal rain losses."""
+    from kalshi_weather.strategy import StrategyConfig, evaluate_market_opportunity
+
+    cfg = StrategyConfig(
+        maker_safety_margin=0.02,
+        aggressive_longshot_maker=True,
+        trade_rain_markets=True,
+        use_prod_reference_oracle=False,
+    )
+    now = datetime(2026, 12, 18, 22, 0, 0, tzinfo=timezone.utc)
+    # 6c raw edge (ask=0.25 -> cand=0.24 vs raw=0.18 -> 6c < 8c): skipped
+    marginal = evaluate_market_opportunity(
+        market_ticker="KXRAIN-26DEC19-DTW",
+        series_ticker="KXRAIN",
+        event_ticker="KXRAIN-26DEC19",
+        station_icao="KDTW",
+        target_date_lst="2026-12-19",
+        model_prob_yes=0.20,
+        raw_model_prob_yes=0.18,
+        yes_bid=0.20,
+        yes_ask=0.25,
+        close_time_iso="2026-12-20T05:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=95.0,
+        max_contracts_per_order=60,
+        cfg=cfg,
+        now=now,
+        tz_name="America/New_York",
+    )
+    assert marginal.action == "SKIP"
+
+    # 8c raw edge (ask=0.25 -> cand=0.24 vs raw=0.16 -> 8c >= 8c): placed
+    strong = evaluate_market_opportunity(
+        market_ticker="KXRAIN-26DEC19-DTW",
+        series_ticker="KXRAIN",
+        event_ticker="KXRAIN-26DEC19",
+        station_icao="KDTW",
+        target_date_lst="2026-12-19",
+        model_prob_yes=0.20,
+        raw_model_prob_yes=0.16,
+        yes_bid=0.20,
+        yes_ask=0.25,
+        close_time_iso="2026-12-20T05:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=95.0,
+        max_contracts_per_order=60,
+        cfg=cfg,
+        now=now,
+        tz_name="America/New_York",
+    )
+    assert strong.action == "PLACE_MAKER"
+    assert strong.side == "ask"
+    assert strong.limit_price == pytest.approx(0.24)

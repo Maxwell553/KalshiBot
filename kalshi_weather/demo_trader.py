@@ -1255,22 +1255,35 @@ class DemoTrader:
                     stored,
                 )
             dsm_rows = fetch_live_nws_dsm_reports(icaos, timeout_seconds=8.0)
-            if dsm_rows:
-                dsm_stored = self.storage.upsert_nws_dsm_reports(dsm_rows)
-                logger.info(
-                    "Refreshed official NWS ASOS DSM reports: %d bulletins across %d stations (%d upserted)",
-                    len(dsm_rows),
-                    len({r["station_icao"] for r in dsm_rows}),
-                    dsm_stored,
-                )
             cli_rows = fetch_live_nws_cli_reports(icaos, timeout_seconds=10.0)
-            if cli_rows:
-                cli_stored = self.storage.upsert_nws_dsm_reports(cli_rows)
+            if dsm_rows or cli_rows:
+                # Merge DSM and CLI bulletins by `(icao, target_date, hhmm)` before writing so
+                # colliding keys do not ping-pong between DSM (`1223`) and CLI (`12:23 PM`) formats
+                # every 3 minutes and bloat `nws_dsm_revisions`. Prefer official CLI on collision.
+                merged_summary: dict[tuple[str, str, str], dict[str, Any]] = {}
+                for row in dsm_rows:
+                    key = (
+                        str(row.get("station_icao") or "").upper(),
+                        str(row.get("target_date_lst") or ""),
+                        str(row.get("as_of_lst_hhmm") or "2400"),
+                    )
+                    if key[0] and key[1]:
+                        merged_summary[key] = row
+                for row in cli_rows:
+                    key = (
+                        str(row.get("station_icao") or "").upper(),
+                        str(row.get("target_date_lst") or ""),
+                        str(row.get("as_of_lst_hhmm") or "2400"),
+                    )
+                    if key[0] and key[1]:
+                        merged_summary[key] = row
+                summary_stored = self.storage.upsert_nws_dsm_reports(list(merged_summary.values()))
                 logger.info(
-                    "Refreshed official NWS CLI reports: %d bulletins across %d stations (%d upserted)",
+                    "Refreshed official NWS DSM/CLI summaries: %d DSM + %d CLI bulletins merged to %d unique keys (%d upserted)",
+                    len(dsm_rows),
                     len(cli_rows),
-                    len({r["station_icao"] for r in cli_rows}),
-                    cli_stored,
+                    len(merged_summary),
+                    summary_stored,
                 )
             now_m = time.monotonic()
             last_5m = float(getattr(self, "_last_5min_obs_refresh_monotonic", 0.0))
