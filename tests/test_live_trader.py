@@ -1601,3 +1601,14 @@ def test_kxrain_sell_requires_8c_raw_edge_and_rejects_marginal_6c_edge() -> None
     assert strong.action == "PLACE_MAKER"
     assert strong.side == "ask"
     assert strong.limit_price == pytest.approx(0.24)
+
+
+def test_should_take_profit_exit_blocks_dsm_bond_churn_and_allows_real_winners() -> None:
+    """DSM bond entered at $0.96 must NOT churn out at $0.96-$0.97; real winners (cost $0.80 -> $0.97) do."""
+    tp = demo_trader.DemoTrader._should_take_profit_exit
+    # KXLOWTNYC bond entered at $0.96, net_exit=$0.968 -> hold to $1.00!
+    assert tp(net_exit_val=0.968, hold_val=0.98, avg_cost=0.96) is False
+    assert tp(net_exit_val=0.97, hold_val=0.99, avg_cost=0.94) is False
+    # Real winner bought at $0.80, now $0.97 (+17c / 20c = 85% captured) -> take profit to recycle cash!
+    assert tp(net_exit_val=0.97, hold_val=0.98, avg_cost=0.80) is True
+    assert tp(net_exit_val=0.97, hold_val=0.98, avg_cost=0.90) is True

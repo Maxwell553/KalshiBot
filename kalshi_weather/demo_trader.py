@@ -2050,6 +2050,24 @@ class DemoTrader:
                 )
         return None
 
+    @staticmethod
+    def _should_take_profit_exit(
+        *,
+        net_exit_val: float,
+        hold_val: float,
+        avg_cost: float,
+    ) -> bool:
+        """Require meaningful realized profit (>=5c and >=70% of max upside) before paying taker fees to early-exit >=96c winners.
+
+        Prevents DSM bonds entered at $0.94-$0.97 from immediately churning out at $0.96-$0.97
+        for ~0c profit instead of holding cleanly to $1.00 settlement.
+        """
+        if net_exit_val < 0.96 or hold_val < 0.95:
+            return False
+        profit_vs_cost = net_exit_val - avg_cost
+        max_upside = max(1.0 - avg_cost, 0.01)
+        return profit_vs_cost >= 0.05 - 1e-9 and (profit_vs_cost / max_upside) >= 0.70 - 1e-9
+
     def _run_trading_cycle(self) -> DemoCycleSummary:
         self._assert_execution_environment()
         self.safety_guard.assert_venue(self.settings.trading_base_url)
@@ -2566,7 +2584,11 @@ class DemoTrader:
                     )
                 )
                 is_salvage = (has_live_exit and salvage_edge >= salvage_thresh) or is_profitable_phys_salvage
-                is_take_profit = has_live_exit and net_exit_val >= 0.96 and hold_val >= 0.95
+                is_take_profit = has_live_exit and self._should_take_profit_exit(
+                    net_exit_val=net_exit_val,
+                    hold_val=hold_val,
+                    avg_cost=avg_cost,
+                )
                 # Empirically verified on 125k Production snapshots: truncating binary winners
                 # early at +4c while holding losers to settlement turns +8.2% ROI into -7.5% ROI.
                 # Only use mid-range convergence exits in Demo-oracle mode; in Real-World Mode,
