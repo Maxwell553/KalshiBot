@@ -1713,6 +1713,25 @@ def test_markout_monitor_cooldown_probe_recovers_from_disabled_deadlock() -> Non
     assert probe.size_multiplier == pytest.approx(0.40)
     assert probe.extra_margin_dollars == pytest.approx(0.02)
 
+    # Once recent 5 fills have non-negative equal & size-weighted mean (even with one -1c tick): THROTTLED (0.50x)
+    for j, mk in enumerate((0.02, 0.02, 0.01, 0.01, -0.01)):
+        rec = mon.record_fill(
+            market_ticker=f"KXHIGH-RECOVER-{j}",
+            segment="TEMP_LONGSHOT_SELL",
+            side="ask",
+            fill_price=0.20,
+            contracts=4.0,
+            model_prob=0.10,
+            fill_ts=(t0 + timedelta(hours=3, minutes=j + 1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            fill_id=f"r-{j}",
+        )
+        rec.markout_30m = mk
+    recov = mon.get_segment_throttle(
+        "TEMP_LONGSHOT_SELL", now=t0 + timedelta(hours=3, minutes=10), cooldown_probe_hours=2.0
+    )
+    assert recov.status == "THROTTLED"
+    assert recov.size_multiplier == pytest.approx(0.50)
+
 
 def test_insert_nws_observations_does_not_clobber_valid_temp_with_null(tmp_path: Path) -> None:
     """A repeat poll with temp_f=None and RMK must not erase an existing valid temperature."""

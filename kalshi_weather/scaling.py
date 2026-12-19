@@ -363,15 +363,21 @@ class MarkoutMonitor:
             if cooldown_probe_hours is not None and cooldown_probe_hours > 0 and recent:
                 ref_now = now or datetime.now(timezone.utc)
                 last_fill_age_h = (ref_now - recent[-1][0].execution_time()).total_seconds() / 3600.0
-                recent_streak_ok = len(recent) >= 3 and all(v >= 0.0 for _, v in recent[-3:])
-                if last_fill_age_h >= float(cooldown_probe_hours) or recent_streak_ok:
+                recent_tail = recent[-5:]
+                recent_tail_eq = statistics.fmean(v for _, v in recent_tail)
+                recent_tail_wt = (
+                    math.fsum(r.contracts * v for r, v in recent_tail)
+                    / math.fsum(r.contracts for r, _ in recent_tail)
+                )
+                recent_tail_ok = len(recent_tail) >= 3 and min(recent_tail_eq, recent_tail_wt) >= 0.0
+                if last_fill_age_h >= float(cooldown_probe_hours) or recent_tail_ok:
                     return SegmentThrottle(
                         segment=segment,
                         sample_count=n,
                         mean_markout_dollars=round(mean_v, 5),
-                        size_multiplier=0.40,
-                        extra_margin_dollars=0.02,
-                        status="DEFENSIVE",
+                        size_multiplier=0.50 if recent_tail_ok else 0.40,
+                        extra_margin_dollars=0.01 if recent_tail_ok else 0.02,
+                        status="THROTTLED" if recent_tail_ok else "DEFENSIVE",
                     )
             return SegmentThrottle(
                 segment=segment,
