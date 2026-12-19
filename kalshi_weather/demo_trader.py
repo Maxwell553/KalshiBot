@@ -2971,6 +2971,21 @@ class DemoTrader:
                             order_receipts.cancel_observed(self.demo_client, ro)
                             summary.orders_canceled += 1
                             existing_closes.remove(ro)
+                            self.storage.upsert_demo_order(
+                                {
+                                    "order_id": roid,
+                                    "client_order_id": ro.get("client_order_id"),
+                                    "market_ticker": tk,
+                                    "side": tp_side,
+                                    "price": ro_px or 0.0,
+                                    "count": parse_float(ro.get("initial_count_fp") or ro.get("count")) or 0.0,
+                                    "fill_count": parse_float(ro.get("fill_count_fp") or ro.get("fill_count")) or 0.0,
+                                    "remaining_count": 0.0,
+                                    "status": "canceled",
+                                    "canceled_reason": f"Stale passive exit ({tp_mode or 'invalid'})",
+                                },
+                                trading_env=self._trading_env,
+                            )
                             logger.info(
                                 "Canceled stale passive exit %s on %s (side=%s px=%s rem=%.2f)",
                                 roid,
