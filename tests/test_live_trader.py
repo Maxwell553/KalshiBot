@@ -1642,7 +1642,14 @@ def test_upsert_nws_dsm_does_not_downgrade_cli_row_with_same_temps(tmp_path: Pat
         }
         assert st.upsert_nws_dsm_reports([cli_row]) == 1
         assert st.upsert_nws_dsm_reports([dsm_row]) == 0
+        # Even if DSM disagrees by 1F (e.g. KDEN 0700 DSM 42F vs official CLI 41F), never downgrade CLI!
+        dsm_diff = dict(dsm_row, min_temp_f=45.0)
+        assert st.upsert_nws_dsm_reports([dsm_diff]) == 0
         assert st.conn.execute("SELECT COUNT(*) FROM nws_dsm_revisions").fetchone()[0] == 0
+        # A genuine revised CLI bulletin still updates and logs a revision
+        cli_rev = dict(cli_row, min_temp_f=43.0)
+        assert st.upsert_nws_dsm_reports([cli_rev]) == 1
+        assert st.conn.execute("SELECT COUNT(*) FROM nws_dsm_revisions").fetchone()[0] == 1
     finally:
         st.close()
 

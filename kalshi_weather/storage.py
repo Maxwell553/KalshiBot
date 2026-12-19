@@ -2348,8 +2348,6 @@ class WeatherStorage:
                 AND NOT (
                     COALESCE(nws_dsm_reports.raw_text, '') LIKE 'CLI:%'
                     AND COALESCE(excluded.raw_text, '') NOT LIKE 'CLI:%'
-                    AND COALESCE(excluded.max_temp_f, nws_dsm_reports.max_temp_f) IS nws_dsm_reports.max_temp_f
-                    AND COALESCE(excluded.min_temp_f, nws_dsm_reports.min_temp_f) IS nws_dsm_reports.min_temp_f
                 )
                 """,
                 tuples,
