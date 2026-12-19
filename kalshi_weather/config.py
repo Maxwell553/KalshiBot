@@ -199,6 +199,10 @@ class StrategyConfig(BaseSettings):
         default=False,
         alias="KALSHI_ENABLE_WS_TOXIC_GUARD",
     )
+    enable_live_informed_alpha: bool = Field(
+        default=False,
+        alias="KALSHI_ENABLE_LIVE_INFORMED_ALPHA",
+    )
 
 
 class BotSettings(BaseSettings):

@@ -19,6 +19,12 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+from kalshi_weather.alpha_strategy import (
+    AlphaStrategyConfig,
+    evaluate_alpha_opportunity,
+    recalibrate_rain_flb,
+    score_alpha_proposal,
+)
 from kalshi_weather.backtest import _AsOfDataIndex, _PointInTimeAudit, log_loss
 from kalshi_weather.weather_snapshot import WeatherSnapshot
 from kalshi_weather.collector import parse_event_target_date
@@ -2488,6 +2494,11 @@ class DemoTrader:
                     obs_is_dsm_confirmed=evt_dsm,
                     use_parametric_model=True,
                 )
+                if (not is_temp_evt) and self.settings.strategy.enable_live_informed_alpha:
+                    e_probs = {
+                        k_tk: recalibrate_rain_flb(v_p, rain_gamma=AlphaStrategyConfig().rain_flb_gamma)
+                        for k_tk, v_p in e_probs.items()
+                    }
                 shrunk_map.update(e_probs)
                 mid_sum_map[evt_k] = e_mid_sum
             return shrunk_map, mid_sum_map, grouped
@@ -3175,6 +3186,18 @@ class DemoTrader:
             else None
         )
         obs_age_by_station: dict[str, float | None] = {}
+        use_live_informed_alpha = bool(
+            self.settings.strategy.enable_live_informed_alpha
+            and not use_prod_oracle
+            and not mirror
+        )
+        alpha_cfg = AlphaStrategyConfig(
+            include_rain=bool(self.settings.strategy.trade_rain_markets),
+            enable_temp_favorite_buy=bool(self.settings.strategy.enable_favorite_buy_maker),
+            ladder_levels=int(self.settings.strategy.ladder_levels),
+            min_minutes_to_close=float(self.settings.strategy.min_minutes_to_close),
+        )
+        alpha_seg_by_ticker: dict[str, str] = {}
         for rec in market_eval_records:
             m = rec["market"]
             tk = str(m["ticker"])
@@ -3245,6 +3268,46 @@ class DemoTrader:
                     max_loss_dollars=0.0,
                     reason="Post-autoexit cooldown active (preventing re-entry whipsaw).",
                 )
+            elif use_live_informed_alpha:
+                prop, alpha_seg = evaluate_alpha_opportunity(
+                    market_ticker=tk,
+                    series_ticker=st,
+                    event_ticker=evt,
+                    station_icao=icao,
+                    target_date_lst=rec["target_date_lst"],
+                    model_prob_yes=p_fair,
+                    yes_bid=y_bid,
+                    yes_ask=y_ask,
+                    close_time_iso=m.get("close_time"),
+                    fee_type=rec["fee_type"],
+                    fee_multiplier=rec["fee_mult"],
+                    bankroll_dollars=account_equity,
+                    current_region_exposure=exposure_by_region[reg],
+                    current_total_exposure=eval_total_exposure,
+                    max_open_exposure_dollars=effective_max_exposure,
+                    max_contracts_per_order=self.settings.safety.max_contracts_per_order,
+                    cfg=self.settings.strategy,
+                    alpha_cfg=alpha_cfg,
+                    has_existing_position_or_order=(tk in resting_tickers),
+                    current_market_exposure=exposure_by_ticker[tk],
+                    now=now,
+                    tz_name=rec["tz_name"],
+                    model_sample_count=rec["sample_count"],
+                    obs_physically_locked=rec["is_phys_locked"],
+                    event_mid_sum=event_mid_sum_by_evt.get(evt),
+                    raw_model_prob_yes=rec["p_weather"],
+                    yes_bid_size=y_bid_sz,
+                    yes_ask_size=y_ask_sz,
+                    prev_mid_price=prev_mid,
+                    window_min_mid_price=win_min_mid,
+                    window_max_mid_price=win_max_mid,
+                    obs_is_dsm_confirmed=bool(rec.get("is_dsm_confirmed", False)),
+                    latest_obs_age_minutes=station_obs_age,
+                    max_d0_obs_age_minutes=d0_max_obs_age,
+                    already_recalibrated_rain=(st.upper() == "KXRAIN" and tk in rw_shrunk_by_ticker),
+                )
+                if prop.action != "SKIP":
+                    alpha_seg_by_ticker[tk] = alpha_seg
             else:
                 prop = evaluate_market_opportunity(
                     market_ticker=tk,
@@ -3328,6 +3391,16 @@ class DemoTrader:
 
         def _roc_score(p: TradeProposal) -> float:
             px = float(p.limit_price or 0.5)
+            if use_live_informed_alpha and p.side in ("bid", "ask"):
+                return score_alpha_proposal(
+                    fair_prob_yes=p.model_prob,
+                    side=p.side,
+                    limit_price=px,
+                    series_ticker=p.series_ticker,
+                    segment=alpha_seg_by_ticker.get(p.market_ticker, ""),
+                    dv_prev=dv_by_ticker.get(p.market_ticker, 0.0),
+                    alpha_cfg=alpha_cfg,
+                )
             cost_pc = px if p.side == "bid" else max(1.0 - px, 0.05)
             win_p = p.model_prob if p.side == "bid" else (1.0 - p.model_prob)
             roc = p.net_ev_per_contract / max(cost_pc, 0.05)
@@ -4094,7 +4167,11 @@ class DemoTrader:
                             yes_ask=p.yes_ask,
                             fee_type=ft_l,
                             fee_multiplier=fm_l,
-                            min_net_ev=min(self.settings.strategy.maker_safety_margin, 0.02),
+                            min_net_ev=(
+                                alpha_cfg.fav_min_fair_edge
+                                if (use_live_informed_alpha and p.side == "bid")
+                                else min(self.settings.strategy.maker_safety_margin, 0.02)
+                            ),
                             allocator=scale_alloc,
                             profile=scale_prof,
                             markout_monitor=self.markout_monitor,

@@ -142,7 +142,17 @@ class LiveTrader(DemoTrader):
             # require an explicit opt-in flag (`allow_real_world_taker=True` or
             # `KALSHI_ALLOW_LIVE_REAL_WORLD_TAKER=true`) in addition to `KALSHI_ALLOW_TAKER=true`.
             explicit_rw_taker = bool(allow_real_world_taker or settings.allow_live_real_world_taker)
-            self._allow_real_world_taker = bool(explicit_rw_taker and settings.strategy.allow_taker)
+            self._allow_real_world_taker = bool(
+                explicit_rw_taker
+                and settings.strategy.allow_taker
+                and not settings.strategy.enable_live_informed_alpha
+            )
+            if settings.strategy.enable_live_informed_alpha:
+                logger.info(
+                    "Live-Informed Alpha strategy ENABLED (post-only maker, KXHIGH/KXLOWT fav buy 55-96c, "
+                    "late-D0 temp sell guard >=14h LST, KXRAIN gamma=1.18 / 4c raw hurdle, max_per_trade=$%.2f).",
+                    settings.strategy.max_dollars_per_trade,
+                )
         self.alerts = alerts or AlertDispatcher(AlertConfig.from_env())
         self._live_close_by_ticker: dict[str, str | None] = {}
 
