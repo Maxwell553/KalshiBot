@@ -664,6 +664,34 @@ def parse_nws_dsm_bulletins(
     return list(dedup.values())
 
 
+def _http_get_text_with_deadline(
+    url: str,
+    *,
+    params: Any,
+    headers: dict[str, str],
+    timeout_seconds: float,
+) -> str | None:
+    """GET response text with a hard wall-clock deadline so slow chunked streams never stall trading cycles."""
+    budget = max(0.5, float(timeout_seconds))
+    deadline = time.monotonic() + budget
+    t_cfg = httpx.Timeout(
+        connect=min(4.0, budget),
+        read=min(5.0, budget),
+        write=min(4.0, budget),
+        pool=min(4.0, budget),
+    )
+    chunks: list[str] = []
+    with httpx.Client(timeout=t_cfg) as client:
+        with client.stream("GET", url, params=params, headers=headers) as resp:
+            if resp.status_code != 200:
+                return None
+            for chunk in resp.iter_text():
+                chunks.append(chunk)
+                if time.monotonic() > deadline:
+                    return None
+    return "".join(chunks)
+
+
 def fetch_live_nws_dsm_reports(
     station_icaos: Sequence[str],
     *,
@@ -679,15 +707,15 @@ def fetch_live_nws_dsm_reports(
     params: list[tuple[str, str]] = [("pil", p) for p in pils]
     params.extend([("sdate", sdate_iso), ("limit", "500")])
     try:
-        resp = httpx.get(
+        text = _http_get_text_with_deadline(
             IEM_AFOS_RETRIEVE_URL,
             params=params,
             headers={"User-Agent": "kalshi-weather-bot/1.0 (real-world-asos-dsm)"},
-            timeout=timeout_seconds,
+            timeout_seconds=timeout_seconds,
         )
-        if resp.status_code != 200:
+        if not text:
             return []
-        return parse_nws_dsm_bulletins(resp.text, reference_date=now.date())
+        return parse_nws_dsm_bulletins(text, reference_date=now.date())
     except Exception as exc:
         logger.debug("Live NWS DSM batch fetch failed: %s", exc)
         return []
@@ -847,15 +875,15 @@ def fetch_live_nws_cli_reports(
     params: list[tuple[str, str]] = [("pil", p) for p in sorted(pil_to_icao)]
     params.extend([("sdate", sdate_iso), ("limit", "200")])
     try:
-        resp = httpx.get(
+        text = _http_get_text_with_deadline(
             IEM_AFOS_RETRIEVE_URL,
             params=params,
             headers={"User-Agent": "kalshi-weather-bot/1.0 (real-world-asos-cli)"},
-            timeout=timeout_seconds,
+            timeout_seconds=timeout_seconds,
         )
-        if resp.status_code != 200:
+        if not text:
             return []
-        return parse_nws_cli_bulletins(resp.text, pil_to_icao=pil_to_icao)
+        return parse_nws_cli_bulletins(text, pil_to_icao=pil_to_icao)
     except Exception as exc:
         logger.debug("Live NWS CLI batch fetch failed: %s", exc)
         return []

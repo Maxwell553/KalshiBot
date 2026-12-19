@@ -1261,8 +1261,13 @@ class DemoTrader:
                     len({o["station_icao"] for o in obs}),
                     stored,
                 )
-            dsm_rows = fetch_live_nws_dsm_reports(icaos, timeout_seconds=8.0)
-            cli_rows = fetch_live_nws_cli_reports(icaos, timeout_seconds=10.0)
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_dsm = pool.submit(fetch_live_nws_dsm_reports, icaos, timeout_seconds=8.0)
+                fut_cli = pool.submit(fetch_live_nws_cli_reports, icaos, timeout_seconds=8.0)
+                dsm_rows = fut_dsm.result()
+                cli_rows = fut_cli.result()
             if dsm_rows or cli_rows:
                 # Merge DSM and CLI bulletins by `(icao, target_date, hhmm)` before writing so
                 # colliding keys do not ping-pong between DSM (`1223`) and CLI (`12:23 PM`) formats

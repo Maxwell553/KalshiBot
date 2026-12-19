@@ -1808,3 +1808,44 @@ def test_ladder_single_market_cap_respects_per_trade_and_alpha_tier_limits() -> 
     assert cap_fn(hard_single_market_cap=25.0, max_dollars_per_trade=11.0, alpha_tier_budget=7.4) == pytest.approx(7.4)
     # Without alpha tier, falls back to min(hard_single_market_cap, max_dollars_per_trade)
     assert cap_fn(hard_single_market_cap=25.0, max_dollars_per_trade=11.0, alpha_tier_budget=None) == pytest.approx(11.0)
+
+
+def test_http_get_text_with_deadline_aborts_slow_chunked_stream(monkeypatch) -> None:
+    """Slow chunked AFOS responses must abort at the wall-clock deadline instead of stalling cycles."""
+    from kalshi_weather import weather_nws
+
+    class _SlowResp:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def iter_text(self):
+            yield "chunk1"
+            yield "chunk2"
+
+    class _FakeClient:
+        def __init__(self, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def stream(self, *_a, **_kw):
+            return _SlowResp()
+
+    ticks = iter([100.0, 100.2, 110.0])  # second chunk crosses deadline=100.5
+    monkeypatch.setattr(weather_nws.httpx, "Client", _FakeClient)
+    monkeypatch.setattr(weather_nws.time, "monotonic", lambda: next(ticks))
+    assert (
+        weather_nws._http_get_text_with_deadline(
+            "https://example.test", params=[], headers={}, timeout_seconds=0.5
+        )
+        is None
+    )
