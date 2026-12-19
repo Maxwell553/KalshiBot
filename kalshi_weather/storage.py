@@ -979,9 +979,9 @@ class WeatherStorage:
                 -- Repeat polls must not erase when these values became known.
                 -- A correction, including a revised remark, gets its own later time.
                 WHERE excluded.raw_text LIKE '%RMK%' AND (
-                    excluded.temp_c IS NOT nws_observations.temp_c OR
-                    excluded.temp_f IS NOT nws_observations.temp_f OR
-                    excluded.raw_text IS NOT nws_observations.raw_text
+                    excluded.raw_text IS NOT nws_observations.raw_text OR
+                    (excluded.temp_c IS NOT NULL AND excluded.temp_c IS NOT nws_observations.temp_c) OR
+                    (excluded.temp_f IS NOT NULL AND excluded.temp_f IS NOT nws_observations.temp_f)
                 )
                 """,
                 rows,

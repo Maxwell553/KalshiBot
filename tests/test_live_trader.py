@@ -1712,3 +1712,27 @@ def test_markout_monitor_cooldown_probe_recovers_from_disabled_deadlock() -> Non
     assert probe.status == "DEFENSIVE"
     assert probe.size_multiplier == pytest.approx(0.40)
     assert probe.extra_margin_dollars == pytest.approx(0.02)
+
+
+def test_insert_nws_observations_does_not_clobber_valid_temp_with_null(tmp_path: Path) -> None:
+    """A repeat poll with temp_f=None and RMK must not erase an existing valid temperature."""
+    from kalshi_weather.storage import WeatherStorage
+
+    st = WeatherStorage(tmp_path / "null_temp.sqlite")
+    try:
+        raw = "METAR KSDF 191056Z 28004KT 10SM BKN040 00/M02 A3012 RMK AO2 T00001022"
+        st.insert_nws_observations(
+            [{"station_icao": "KSDF", "obs_time_utc": "2026-12-19T10:56:00Z", "temp_c": 0.0, "temp_f": 32.0, "raw_text": raw}]
+        )
+        # Repeat poll with temperature.value=None from api.weather.gov
+        changed = st.insert_nws_observations(
+            [{"station_icao": "KSDF", "obs_time_utc": "2026-12-19T10:56:00Z", "temp_c": None, "temp_f": None, "raw_text": raw}]
+        )
+        row = st.conn.execute(
+            "SELECT temp_c, temp_f FROM nws_observations WHERE station_icao='KSDF' AND obs_time_utc='2026-12-19T10:56:00Z'"
+        ).fetchone()
+        assert changed == 0
+        assert row["temp_c"] == pytest.approx(0.0)
+        assert row["temp_f"] == pytest.approx(32.0)
+    finally:
+        st.close()

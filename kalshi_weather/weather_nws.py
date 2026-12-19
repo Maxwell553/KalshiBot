@@ -270,19 +270,27 @@ class NWSClient:
             p1h = (props.get("precipitationLastHour") or {}).get("value")
             p6h = (props.get("precipitationLast6Hours") or {}).get("value")
             wind = (props.get("windSpeed") or {}).get("value")
+            raw_norm = _normalize_nws_raw_text(
+                props.get("rawMessage"), props.get("textDescription")
+            )
+            tf_val = c_to_f(float(temp_c)) if temp_c is not None else None
+            tc_val = float(temp_c) if temp_c is not None else None
+            if tf_val is None and raw_norm and "RMK" in raw_norm:
+                tf_exact, _, _ = parse_metar_exact_temps_f(raw_norm)
+                if tf_exact is not None:
+                    tf_val = tf_exact
+                    tc_val = round((tf_exact - 32.0) * 5.0 / 9.0, 2)
             rows.append(
                 {
                     "station_icao": icao_station,
                     "obs_time_utc": obs_ts,
-                    "temp_c": float(temp_c) if temp_c is not None else None,
-                    "temp_f": c_to_f(float(temp_c)) if temp_c is not None else None,
+                    "temp_c": tc_val,
+                    "temp_f": tf_val,
                     "dewpoint_c": float(dew_c) if dew_c is not None else None,
                     "precip_last_hour_mm": float(p1h) if p1h is not None else None,
                     "precip_6h_mm": float(p6h) if p6h is not None else None,
                     "wind_speed_kmh": float(wind) if wind is not None else None,
-                    "raw_text": _normalize_nws_raw_text(
-                        props.get("rawMessage"), props.get("textDescription")
-                    ),
+                    "raw_text": raw_norm,
                 }
             )
         return rows
@@ -931,19 +939,27 @@ def fetch_live_nws_5min_observations(
             p1h = (props.get("precipitationLastHour") or {}).get("value")
             p6h = (props.get("precipitationLast6Hours") or {}).get("value")
             wind = (props.get("windSpeed") or {}).get("value")
+            raw_norm = _normalize_nws_raw_text(
+                props.get("rawMessage"), props.get("textDescription")
+            )
+            tf_val = c_to_f(float(temp_c)) if temp_c is not None else None
+            tc_val = float(temp_c) if temp_c is not None else None
+            if tf_val is None and raw_norm and "RMK" in raw_norm:
+                tf_exact, _, _ = parse_metar_exact_temps_f(raw_norm)
+                if tf_exact is not None:
+                    tf_val = tf_exact
+                    tc_val = round((tf_exact - 32.0) * 5.0 / 9.0, 2)
             rows.append(
                 {
                     "station_icao": icao,
                     "obs_time_utc": obs_iso,
-                    "temp_c": float(temp_c) if temp_c is not None else None,
-                    "temp_f": c_to_f(float(temp_c)) if temp_c is not None else None,
+                    "temp_c": tc_val,
+                    "temp_f": tf_val,
                     "dewpoint_c": float(dew_c) if dew_c is not None else None,
                     "precip_last_hour_mm": float(p1h) if p1h is not None else None,
                     "precip_6h_mm": float(p6h) if p6h is not None else None,
                     "wind_speed_kmh": float(wind) if wind is not None else None,
-                    "raw_text": _normalize_nws_raw_text(
-                        props.get("rawMessage"), props.get("textDescription")
-                    ),
+                    "raw_text": raw_norm,
                 }
             )
         if not rows:
