@@ -680,7 +680,7 @@ def evaluate_market_opportunity(
         rw_sell_ok
         and anti_tox_sell_ok
         and two_sided_liquid_sell
-        and 0.05 <= fair_ask_floor <= rw_max_q
+        and fair_ask_floor <= rw_max_q
         and fair_ask_floor <= round(ask, 2)
     ):
         min_passive_ask = round(bid + 0.01, 2)
@@ -694,7 +694,7 @@ def evaluate_market_opportunity(
             or raw_model_prob_yes is None
             or desired_ask >= RW_SELL_YES_MIN_PRICE_TO_RAW_PROB_RATIO * raw_model_prob_yes - 1e-9
         )
-        if ratio_ok and min_passive_ask <= desired_ask <= min(round(ask, 2), rw_max_q):
+        if ratio_ok and max(0.05, min_passive_ask) <= desired_ask <= min(round(ask, 2), rw_max_q):
             ev_m_ask = net_ev_per_contract(
                 model_prob_yes=model_prob_yes,
                 yes_price=desired_ask,

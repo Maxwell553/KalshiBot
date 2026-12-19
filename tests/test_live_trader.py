@@ -1272,3 +1272,70 @@ def test_diversified_maker_skips_one_contract_scraps_after_cap_clipping():
     assert resize(10, 0.89, 1.77, enable_diversified_maker=False) == 1
     # Meaningful resize (5x @ $0.91 = $4.55 risk) stays intact under diversified maker
     assert resize(15, 0.91, 4.60, enable_diversified_maker=True) == 5
+
+
+def test_longshot_maker_sell_is_monotonic_when_fair_ask_floor_below_5c():
+    """Ultra-safe tail sells (p <= 2%, fair_ask_floor < $0.05) must still quote when desired_ask >= $0.05."""
+    from kalshi_weather.strategy import StrategyConfig, evaluate_market_opportunity
+
+    cfg = StrategyConfig(
+        maker_safety_margin=0.02,
+        aggressive_longshot_maker=True,
+        enable_favorite_buy_maker=True,
+        enable_dsm_bond_channel=True,
+        trade_rain_markets=True,
+        use_prod_reference_oracle=False,
+    )
+    now = datetime(2026, 12, 18, 23, 35, 0, tzinfo=timezone.utc)
+
+    # p=0.005 -> fair_ask_floor=0.03 (<0.05), but desired_ask = ask - 0.01 = 0.09 (>=0.05) -> PLACE_MAKER @ 0.09
+    safe_tail = evaluate_market_opportunity(
+        market_ticker="KXLOWTORL-26DEC19-T44",
+        series_ticker="KXLOWTORL",
+        event_ticker="KXLOWTORL-26DEC19",
+        station_icao="KMCO",
+        target_date_lst="2026-12-19",
+        model_prob_yes=0.005,
+        raw_model_prob_yes=0.005,
+        yes_bid=0.01,
+        yes_ask=0.10,
+        close_time_iso="2026-12-20T05:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=85.0,
+        max_contracts_per_order=60,
+        cfg=cfg,
+        now=now,
+        tz_name="America/New_York",
+    )
+    assert safe_tail.action == "PLACE_MAKER"
+    assert safe_tail.side == "ask"
+    assert safe_tail.limit_price == pytest.approx(0.09)
+
+    # Sub-5c desired_ask (ask=0.05 -> desired_ask=0.04 < 0.05) remains blocked
+    sub_5c = evaluate_market_opportunity(
+        market_ticker="KXLOWTORL-26DEC19-T44",
+        series_ticker="KXLOWTORL",
+        event_ticker="KXLOWTORL-26DEC19",
+        station_icao="KMCO",
+        target_date_lst="2026-12-19",
+        model_prob_yes=0.005,
+        raw_model_prob_yes=0.005,
+        yes_bid=0.01,
+        yes_ask=0.05,
+        close_time_iso="2026-12-20T05:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=85.0,
+        max_contracts_per_order=60,
+        cfg=cfg,
+        now=now,
+        tz_name="America/New_York",
+    )
+    assert sub_5c.action == "SKIP"
