@@ -1736,3 +1736,16 @@ def test_insert_nws_observations_does_not_clobber_valid_temp_with_null(tmp_path:
         assert row["temp_f"] == pytest.approx(32.0)
     finally:
         st.close()
+
+
+def test_passive_salvage_caps_spread_leap_to_2c_ahead_of_touch() -> None:
+    """PASSIVE-SALVAGE must never jump 24c above #1 bid (or below #1 ask) on wide spreads."""
+    fn = demo_trader.DemoTrader._compute_passive_salvage_yes_price
+    # KXLOWTOKC-26DEC19-B24.5: short YES (-15), book=0.09/0.39, hold=0.62 -> must bid 0.11 (not 0.33!)
+    assert fn(qty=-15.0, eff_salvage_hold=0.62, best_yes_bid=0.09, best_yes_ask=0.39) == pytest.approx(0.11)
+    # Tight book 0.30/0.34, hold=0.62 -> raw_tp_yes=0.33 > 0.32 cap -> 0.32
+    assert fn(qty=-15.0, eff_salvage_hold=0.62, best_yes_bid=0.30, best_yes_ask=0.34) == pytest.approx(0.32)
+    # Long YES (+10), wide book 0.50/0.80, hold=0.50 -> must offer 0.78 (not 0.55!)
+    assert fn(qty=10.0, eff_salvage_hold=0.50, best_yes_bid=0.50, best_yes_ask=0.80) == pytest.approx(0.78)
+    # Long YES (+15), KXLOWTCHI-26DEC18-T23 book 0.73/0.88, hold=0.64 -> offers 0.87 (1c inside ask!)
+    assert fn(qty=15.0, eff_salvage_hold=0.64, best_yes_bid=0.73, best_yes_ask=0.88) == pytest.approx(0.87)

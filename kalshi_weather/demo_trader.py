@@ -2068,6 +2068,45 @@ class DemoTrader:
         max_upside = max(1.0 - avg_cost, 0.01)
         return profit_vs_cost >= 0.05 - 1e-9 and (profit_vs_cost / max_upside) >= 0.70 - 1e-9
 
+    @staticmethod
+    def _compute_passive_salvage_yes_price(
+        *,
+        qty: float,
+        eff_salvage_hold: float,
+        best_yes_bid: float | None,
+        best_yes_ask: float | None,
+    ) -> float:
+        """Price a PASSIVE-SALVAGE exit inside the spread without leaping >2c ahead of the current #1 touch."""
+        salvage_exit_val = round(min(0.94, max(0.06, eff_salvage_hold + 0.05)), 2)
+        if qty > 0:
+            if best_yes_bid is not None and salvage_exit_val <= best_yes_bid:
+                if best_yes_ask is not None and best_yes_ask >= round(best_yes_bid + 0.02, 2):
+                    return round(min(0.94, best_yes_ask - 0.01), 2)
+                return round(min(0.94, best_yes_bid + 0.01), 2)
+            floor_from_ask = (
+                round(best_yes_ask - 0.02, 2)
+                if (best_yes_ask is not None and best_yes_ask < 1.0)
+                else 0.06
+            )
+            px = round(min(0.94, max(salvage_exit_val, floor_from_ask)), 2)
+            if best_yes_bid is not None and px <= best_yes_bid:
+                px = round(min(0.94, best_yes_bid + 0.01), 2)
+            return px
+        raw_tp_yes = round(1.0 - salvage_exit_val, 2)
+        if best_yes_ask is not None and raw_tp_yes >= best_yes_ask:
+            if best_yes_bid is not None and best_yes_bid <= round(best_yes_ask - 0.02, 2):
+                return round(max(0.06, best_yes_bid + 0.01), 2)
+            return round(max(0.06, best_yes_ask - 0.01), 2)
+        cap_from_bid = (
+            round(best_yes_bid + 0.02, 2)
+            if (best_yes_bid is not None and best_yes_bid > 0.0)
+            else 0.94
+        )
+        px = round(max(0.06, min(raw_tp_yes, cap_from_bid)), 2)
+        if best_yes_ask is not None and px >= best_yes_ask:
+            px = round(max(0.06, best_yes_ask - 0.01), 2)
+        return px
+
     def _run_trading_cycle(self) -> DemoCycleSummary:
         self._assert_execution_environment()
         self.safety_guard.assert_venue(self.settings.trading_base_url)
@@ -2811,7 +2850,7 @@ class DemoTrader:
                                         qty, target_tp_yes, best_yes_bid, best_yes_ask
                                     )
                                 )
-                elif hold_val < avg_cost - 0.03:
+                elif (hold_val if use_prod_oracle else max(hold_val, shrunk_hold)) < avg_cost - 0.03:
                     tp_mode = "PASSIVE-SALVAGE"
                     # Skip (and cancel any resting) dead salvage on pinned/decided books so we
                     # never burn exposure headroom bidding $0.94 against a 0.99/1.00 loser.
@@ -2822,15 +2861,14 @@ class DemoTrader:
                     if book_pinned_against:
                         valid_tp = False
                     else:
-                        salvage_exit_val = round(min(0.94, max(0.06, hold_val + 0.05)), 2)
+                        eff_salvage_hold = hold_val if use_prod_oracle else max(hold_val, shrunk_hold)
+                        target_tp_yes = self._compute_passive_salvage_yes_price(
+                            qty=qty,
+                            eff_salvage_hold=eff_salvage_hold,
+                            best_yes_bid=best_yes_bid,
+                            best_yes_ask=best_yes_ask,
+                        )
                         if qty > 0:
-                            if best_yes_bid is not None and salvage_exit_val <= best_yes_bid:
-                                if best_yes_ask is not None and best_yes_ask >= round(best_yes_bid + 0.02, 2):
-                                    target_tp_yes = round(min(0.94, best_yes_ask - 0.01), 2)
-                                else:
-                                    target_tp_yes = round(min(0.94, best_yes_bid + 0.01), 2)
-                            else:
-                                target_tp_yes = salvage_exit_val
                             valid_tp = (
                                 0.06 <= target_tp_yes <= 0.94
                                 and (best_yes_bid is None or target_tp_yes > best_yes_bid)
@@ -2839,14 +2877,6 @@ class DemoTrader:
                                 )
                             )
                         else:
-                            raw_tp_yes = round(1.0 - salvage_exit_val, 2)
-                            if best_yes_ask is not None and raw_tp_yes >= best_yes_ask:
-                                if best_yes_bid is not None and best_yes_bid <= round(best_yes_ask - 0.02, 2):
-                                    target_tp_yes = round(max(0.06, best_yes_bid + 0.01), 2)
-                                else:
-                                    target_tp_yes = round(max(0.06, best_yes_ask - 0.01), 2)
-                            else:
-                                target_tp_yes = raw_tp_yes
                             valid_tp = (
                                 0.06 <= target_tp_yes <= 0.94
                                 and (best_yes_ask is None or target_tp_yes < best_yes_ask)
