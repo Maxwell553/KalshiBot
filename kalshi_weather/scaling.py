@@ -319,6 +319,8 @@ class MarkoutMonitor:
         *,
         window: int = 50,
         exclude_fill_ids: set[str] | frozenset[str] | None = None,
+        now: datetime | None = None,
+        cooldown_probe_hours: float | None = None,
     ) -> SegmentThrottle:
         """Return size multiplier & extra margin based on rolling markout / realized PnL."""
         if type(window) is not int or window <= 0:
@@ -355,6 +357,22 @@ class MarkoutMonitor:
             )
 
         if mean_v <= self.profile.markout_disable_cents:
+            # Optional deadlock-breaking probe recovery: after `cooldown_probe_hours` with no new
+            # fills (or if the newest >=3 consecutive fills were all non-negative), allow guarded
+            # reduced-size DEFENSIVE probing with +2c margin so fixed models can earn recovery.
+            if cooldown_probe_hours is not None and cooldown_probe_hours > 0 and recent:
+                ref_now = now or datetime.now(timezone.utc)
+                last_fill_age_h = (ref_now - recent[-1][0].execution_time()).total_seconds() / 3600.0
+                recent_streak_ok = len(recent) >= 3 and all(v >= 0.0 for _, v in recent[-3:])
+                if last_fill_age_h >= float(cooldown_probe_hours) or recent_streak_ok:
+                    return SegmentThrottle(
+                        segment=segment,
+                        sample_count=n,
+                        mean_markout_dollars=round(mean_v, 5),
+                        size_multiplier=0.40,
+                        extra_margin_dollars=0.02,
+                        status="DEFENSIVE",
+                    )
             return SegmentThrottle(
                 segment=segment,
                 sample_count=n,

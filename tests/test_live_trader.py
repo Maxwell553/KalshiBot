@@ -1645,3 +1645,70 @@ def test_upsert_nws_dsm_does_not_downgrade_cli_row_with_same_temps(tmp_path: Pat
         assert st.conn.execute("SELECT COUNT(*) FROM nws_dsm_revisions").fetchone()[0] == 0
     finally:
         st.close()
+
+
+def test_price_rain_probability_late_night_empty_guidance_does_not_fall_back_to_full_day_ensemble() -> None:
+    """With <=1.5h left on a dry night and empty NWS/MOS windows, never fall through to 24h ensemble precip."""
+    from kalshi_weather.model import price_rain_probability
+
+    # 28 minutes before midnight (0.47h left), wet full-day ensemble (from snow 12h earlier), empty remaining guidance
+    p_dry_late = price_rain_probability(
+        member_precips_in=[0.15] * 30,
+        nws_pop_pct=None,
+        nbs_pop=None,
+        gfs_pop=None,
+        already_rained=False,
+        is_same_day=True,
+        hours_to_day_end=0.47,
+        use_logit_blend=True,
+    )
+    assert p_dry_late <= 0.02
+
+    # If active rain IS occurring in the final 28 minutes, active-rain floor still protects (>=0.35)
+    p_active_late = price_rain_probability(
+        member_precips_in=[0.15] * 30,
+        nws_pop_pct=None,
+        nbs_pop=None,
+        gfs_pop=None,
+        already_rained=False,
+        is_same_day=True,
+        hours_to_day_end=0.47,
+        use_logit_blend=True,
+        active_rain_today=True,
+        active_rain_recent=True,
+    )
+    assert p_active_late >= 0.35
+
+
+def test_markout_monitor_cooldown_probe_recovers_from_disabled_deadlock() -> None:
+    """A disabled segment stays disabled immediately, then unlocks guarded DEFENSIVE probing after cooldown or 3 positive fills."""
+    from kalshi_weather.scaling import MarkoutMonitor
+
+    mon = MarkoutMonitor()
+    t0 = datetime(2026, 12, 18, 20, 0, 0, tzinfo=timezone.utc)
+    for i in range(12):
+        rec = mon.record_fill(
+            market_ticker=f"KXHIGH-TEST-{i}",
+            segment="TEMP_LONGSHOT_SELL",
+            side="ask",
+            fill_price=0.20,
+            contracts=5.0,
+            model_prob=0.10,
+            fill_ts=(t0 + timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            fill_id=f"f-{i}",
+        )
+        rec.markout_30m = -0.10
+
+    # Without cooldown_probe_hours (or before cooldown elapses): strictly DISABLED
+    assert mon.get_segment_throttle("TEMP_LONGSHOT_SELL").status == "DISABLED"
+    assert mon.get_segment_throttle(
+        "TEMP_LONGSHOT_SELL", now=t0 + timedelta(minutes=30), cooldown_probe_hours=2.0
+    ).status == "DISABLED"
+
+    # After >=2h cooldown with no new fills: unlocks guarded DEFENSIVE probe (0.40x, +2c margin)
+    probe = mon.get_segment_throttle(
+        "TEMP_LONGSHOT_SELL", now=t0 + timedelta(hours=3), cooldown_probe_hours=2.0
+    )
+    assert probe.status == "DEFENSIVE"
+    assert probe.size_multiplier == pytest.approx(0.40)
+    assert probe.extra_margin_dollars == pytest.approx(0.02)

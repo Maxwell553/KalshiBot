@@ -3793,7 +3793,13 @@ class DemoTrader:
                     exclude_taker_ids = {
                         str(r["fill_id"])
                         for r in self.storage.conn.execute(
-                            "SELECT fill_id FROM demo_fills WHERE trading_env = ? AND is_taker = 1",
+                            """
+                            SELECT f.fill_id
+                            FROM demo_fills f
+                            LEFT JOIN demo_orders o ON o.order_id = f.order_id AND o.trading_env = f.trading_env
+                            WHERE f.trading_env = ?
+                              AND (f.is_taker = 1 OR COALESCE(o.client_order_id, '') LIKE '%-passivetp%')
+                            """,
                             (self._trading_env,),
                         ).fetchall()
                         if r["fill_id"]
@@ -3801,7 +3807,10 @@ class DemoTrader:
                 except Exception:
                     exclude_taker_ids = None
             seg_throttle = self.markout_monitor.get_segment_throttle(
-                seg_name, exclude_fill_ids=exclude_taker_ids
+                seg_name,
+                exclude_fill_ids=exclude_taker_ids,
+                now=now,
+                cooldown_probe_hours=2.0,
             )
             if seg_throttle.status == "DISABLED" or seg_throttle.size_multiplier <= 0.0:
                 logger.warning(

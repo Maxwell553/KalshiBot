@@ -665,6 +665,13 @@ def price_rain_probability(
             z = sum(_logit(v) * w for v, w in parts_logit) / sum(w for _, w in parts_logit)
             return _apply_active_rain_floor(min(max(_sigmoid(z), 0.005), 0.995))
 
+        # Near day-end (`<= 1.5h` remaining), NWS hourly and MOS 6h windows can be empty even on
+        # a completely dry night. Never fall through to full-day 24h ensemble precip (which reflects
+        # rain/snow from 12+ hours earlier and causes false late-night salvage exits).
+        if is_same_day and hours_to_day_end is not None and hours_to_day_end <= 1.5:
+            dry_tail = min(max(0.015 * float(hours_to_day_end), 0.008), 0.05)
+            return _apply_active_rain_floor(dry_tail)
+
     if not member_precips_in:
         if nbs_pop is not None:
             return _apply_active_rain_floor(min(max(float(nbs_pop), 0.005), 0.995))
