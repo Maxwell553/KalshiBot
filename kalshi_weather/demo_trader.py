@@ -21,6 +21,7 @@ from typing import Any
 
 from kalshi_weather.alpha_strategy import (
     AlphaStrategyConfig,
+    compute_alpha_market_budget,
     evaluate_alpha_opportunity,
     recalibrate_rain_flb,
     score_alpha_proposal,
@@ -2003,6 +2004,21 @@ class DemoTrader:
         ):
             return 0
         return max(0, resized_cts)
+
+    @staticmethod
+    def _compute_ladder_single_market_cap(
+        *,
+        hard_single_market_cap: float,
+        max_dollars_per_trade: float,
+        alpha_tier_budget: float | None = None,
+    ) -> float:
+        """Clamp L2/L3 passive ladder single-market cap to per-trade and alpha risk-tier limits."""
+        cap = float(hard_single_market_cap)
+        if max_dollars_per_trade > 0.0:
+            cap = min(cap, float(max_dollars_per_trade))
+        if alpha_tier_budget is not None and alpha_tier_budget > 0.0:
+            cap = min(cap, float(alpha_tier_budget))
+        return max(0.0, cap)
 
     @staticmethod
     def _is_closing_order_for_position(order_side: str, pos_qty: float) -> bool:
@@ -4193,11 +4209,29 @@ class DemoTrader:
                             account_equity,
                             ladder_levels=self.settings.strategy.ladder_levels,
                         )
+                        alpha_tier_cap_l: float | None = None
+                        if use_live_informed_alpha:
+                            alpha_tier_cap_l = float(
+                                compute_alpha_market_budget(
+                                    eff_bankroll=account_equity,
+                                    fair_prob_yes=p.model_prob,
+                                    side=p.side,
+                                    limit_price=eff_limit,
+                                    series_ticker=p.series_ticker,
+                                    segment=alpha_seg_by_ticker.get(p.market_ticker, ""),
+                                    alpha_cfg=alpha_cfg,
+                                )
+                            )
+                        ladder_mkt_cap = self._compute_ladder_single_market_cap(
+                            hard_single_market_cap=self.settings.safety.max_single_market_exposure_dollars,
+                            max_dollars_per_trade=self.settings.strategy.max_dollars_per_trade,
+                            alpha_tier_budget=alpha_tier_cap_l,
+                        )
                         scale_alloc = PortfolioScaleAllocator(
                             equity_dollars=account_equity,
                             profile=scale_prof,
                             hard_max_open_exposure=effective_max_exposure,
-                            hard_max_single_market_exposure=self.settings.safety.max_single_market_exposure_dollars,
+                            hard_max_single_market_exposure=ladder_mkt_cap,
                             hard_max_contracts_per_order=self.settings.safety.max_contracts_per_order,
                             total_exposure=total_exposure,
                         )

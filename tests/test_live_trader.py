@@ -1797,3 +1797,14 @@ def test_passive_tp_rw_book_band_hysteresis_prevents_boundary_ping_pong() -> Non
     assert within(-12.0, 0.10, 0.23, 0.26, max_distance=0.15) is True
     # At yes_bid=0.26 (16c away): cancel stale passive exit
     assert within(-12.0, 0.10, 0.26, 0.29, max_distance=0.15) is False
+
+
+def test_ladder_single_market_cap_respects_per_trade_and_alpha_tier_limits() -> None:
+    """L2/L3 passive ladder must not exceed max_dollars_per_trade or alpha risk-tier budgets."""
+    cap_fn = demo_trader.DemoTrader._compute_ladder_single_market_cap
+    # KXLOWTPHIL-26DEC19-T31: hard safety=$25, max_per_trade=$11, alpha fav tier=$14 -> cap must be $11!
+    assert cap_fn(hard_single_market_cap=25.0, max_dollars_per_trade=11.0, alpha_tier_budget=14.0) == pytest.approx(11.0)
+    # KXHIGH_ASK_BASE: hard safety=$25, max_per_trade=$11, alpha temp-ask tier=$7.40 -> cap must be $7.40!
+    assert cap_fn(hard_single_market_cap=25.0, max_dollars_per_trade=11.0, alpha_tier_budget=7.4) == pytest.approx(7.4)
+    # Without alpha tier, falls back to min(hard_single_market_cap, max_dollars_per_trade)
+    assert cap_fn(hard_single_market_cap=25.0, max_dollars_per_trade=11.0, alpha_tier_budget=None) == pytest.approx(11.0)
