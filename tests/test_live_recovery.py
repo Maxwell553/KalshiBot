@@ -488,3 +488,80 @@ def test_fresh_snapshot_for_partial_fill_only(account, monkeypatch, case):
     assert w.pending == (case not in ("partial", "no_hint"))
     trader.demo_client.create_order.assert_not_called()
     trader.demo_client.cancel_order.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["late_position", "late_fills", "persistent_position",
+                                  "persistent_fills", "wrong_delta", "unrelated", "excess"])
+def test_position_or_receipt_lag_never_commits_a_torn_snapshot(account, monkeypatch, case):
+    from kalshi_weather import demo_trader
+
+    trader, row, *_ = account
+    partial(trader, row)
+    trader._full_strategy = True
+    trader._fill_wakeup = w = FillWakeup()
+    w.notify(dict(order_id="other" if case == "unrelated" else "o", trade_id="f"))
+    c = trader.demo_client
+    positions, fills = c.get_positions.return_value, c.get_fills.return_value
+    if case == "wrong_delta":
+        positions[0]["position_fp"] = "-.5"
+    elif case == "excess":
+        row["fill_count_fp"] = ".10"
+    elif case.endswith("fills"):
+        c.get_positions.side_effect = [[], positions if case == "late_fills" else []]
+        c.get_fills.side_effect = [[], fills if case == "late_fills" else []]
+    else:
+        c.get_positions.side_effect = [[], positions if case == "late_position" else []]
+    clock = Clock()
+    monkeypatch.setattr(demo_trader, "time", clock)
+    trader._reconcile_account()
+    success = case.startswith("late")
+    attempts = 2 if success or case.startswith("persistent") else 1
+    assert c.get_balance.call_count == c.get_fills.call_count == attempts
+    assert trader._last_reconciliation_ok == success
+    assert w.pending != success
+    assert order(trader) == (("canceled", .25, 0) if success else ("resting", 0, 1))
+    assert trader.storage.conn.execute("SELECT COUNT(*) FROM demo_fills").fetchone()[0] == int(success)
+    c.create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("hint, sent, blocked, expected", [
+    (True, 0, 0, 35), (False, 0, 0, 180), (True, 1, 0, 180), (True, 0, 1, 180),
+])
+def test_only_retry_interrupted_account_scan_before_any_dispatch(tmp_path, monkeypatch,
+                                                                  hint, sent, blocked, expected):
+    clock = Clock()
+    monkeypatch.setattr(live_trader, "time", clock)
+    monkeypatch.setattr(live_trader.signal, "signal", Mock())
+    monkeypatch.setattr(FillWakeup, "start", lambda *_: None)
+    trader = object.__new__(LiveTrader)
+    trader._full_strategy = True
+    trader._stop_requested = trader.dry_run = trader._incomplete_markets = False
+    trader._transport_failure = trader._exchange_unavailable = False
+    trader._assert_execution_environment = trader._send_alert = Mock()
+    trader.demo_client = Mock()
+    trader.demo_client.get_fills.return_value = []
+    trader.settings = SimpleNamespace(db_path=tmp_path/"bot.sqlite", safety=SimpleNamespace(
+        max_open_exposure_dollars=1, max_daily_loss_dollars=1))
+    starts = []
+    event = dict(order_id="o", trade_id="f")
+
+    def reconcile():
+        w = trader._fill_wakeup
+        w.confirm(w.begin(), [event])
+        trader._last_reconciliation_ok = True
+        return 0, 0, [], [], 1, 0
+
+    def cycle():
+        starts.append(clock.now)
+        clock.sleep(20)
+        trader._last_reconciliation_ok = len(starts) > 1
+        if len(starts) == 1 and hint:
+            trader._fill_wakeup.notify(event)
+        return live_trader.DemoCycleSummary(False, 0, 0, orders_submitted=sent, safety_blocks=blocked)
+
+    trader.run_cycle = cycle
+    trader._reconcile_account = reconcile
+    trader.run_loop(interval_minutes=3, max_cycles=2)
+    assert starts == [1000, 1000 + expected]
+    trader.demo_client.create_order.assert_not_called()
+    trader.demo_client.cancel_order.assert_not_called()

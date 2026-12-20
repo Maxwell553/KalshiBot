@@ -1080,13 +1080,13 @@ class DemoTrader:
                         self.demo_client, self.storage.conn, self._trading_env,
                         resting_orders, fills_raw, positions, settlements_raw)
                     break
-                except order_transitions.WorkingOrderMismatch as exc:
+                except order_transitions.FillSnapshotMismatch as exc:
                     if (attempt or not getattr(self, "_full_strategy", False) or not wakeup
                             or not wakeup.covers(exc.order_ids) or self._stop_requested
                             or time.monotonic() - started[0] >= 25 or time.time() - started[1] >= 25):
                         raise
-                    logger.warning("Working orders and history differ during a pending fill. "
-                                   "Discarding snapshot and repeating all account reads once.")
+                    logger.warning("Pending fill while reading account (%s). "
+                                   "Discarding snapshot and repeating all account reads once.", exc)
                     time.sleep(.5)
                     if self._stop_requested:
                         raise

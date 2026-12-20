@@ -623,7 +623,12 @@ class LiveTrader(DemoTrader):
                         if health:
                             reason = self._cycle_result(res)
                             health.finish(res.markets_evaluated, reason)
-                            transient = (reason is not None and (self._transport_failure or reason == "fills")
+                            # An account read interrupted by a private fill still
+                            # reports the account failure. Schedule a fresh scan
+                            # after reconciliation without replaying any writes.
+                            fill_race = reason == "fills" or (
+                                reason == "account" and self._fill_wakeup.pending)
+                            transient = (reason is not None and (self._transport_failure or fill_race)
                                          and not res.orders_submitted and not res.safety_blocks)
                             if reason:
                                 logger.warning("Scan degraded (%s), consecutive=%d", reason, health.state["misses"])

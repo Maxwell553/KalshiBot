@@ -10,11 +10,11 @@ from .order_receipts import quantity, UncertainOrder
 from .order_changes import effective
 
 
-class WorkingOrderMismatch(UncertainOrder):
+class FillSnapshotMismatch(UncertainOrder):
     """Working and historical views may straddle a fill. Neither is authoritative alone."""
 
-    def __init__(self, order_ids):
-        super().__init__("Working order list and history disagree")
+    def __init__(self, order_ids, reason="Working order list and history disagree"):
+        super().__init__(reason)
         self.order_ids = frozenset(order_ids)
 
 
@@ -137,7 +137,7 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
     remote, active = keyed(orders, "order_id"), keyed(working, "order_id")
     different = active.keys() ^ {k for k, v in remote.items() if v["status"] == "resting"}
     if different:
-        raise WorkingOrderMismatch(different)
+        raise FillSnapshotMismatch(different)
     paid = keyed(settlements, "ticker")
     settled_before = keyed(db.execute(
         "SELECT * FROM demo_settlements WHERE trading_env=?", (env,)), "market_ticker")
@@ -189,8 +189,17 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
                                                  "no_total_cost_dollars","fee_cost")),
                     "Settlement does not cover recorded fills")
         expected = D(0) if tk in paid else net[tk]
-        require(number(actual[tk]["position_fp"], signed=True) == expected if tk in actual else expected == 0,
-                "Position and fill history disagree")
+        reported = number(actual[tk]["position_fp"], signed=True) if tk in actual else D(0)
+        if reported != expected:
+            # Inventory is read before receipts. Only a delta explained exactly
+            # by new receipts on this ticker can justify another complete read.
+            new = [f for fid, f in received.items() if fid not in known and f["ticker"] == tk]
+            delta = sum((quantity(f, "count") * (1 if f["book_side"] == "bid" else -1)
+                         for f in new), D(0))
+            reason = "Position and fill history disagree"
+            if tk not in paid and reported + delta == expected:
+                raise FillSnapshotMismatch({f["order_id"] for f in new}, reason)
+            raise UncertainOrder(reason)
 
     owned = owned_orders(db, env)
     owners = {i["client_order_id"]:oid for oid,i in owned.items()}
@@ -242,7 +251,10 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
                 require(_earlier_partial(active[oid], row, filled, initial), "Changed or settled working order")
                 partial_changes.add(oid)
         receipts = by_order[oid]
-        require(sum((quantity(f,"count") for f in receipts),D(0)) == filled, "Missing fill receipt")
+        received_qty = sum((quantity(f, "count") for f in receipts), D(0))
+        if received_qty < filled:
+            raise FillSnapshotMismatch({oid}, "Missing fill receipt")
+        require(received_qty == filled, "Missing fill receipt")
         for f in receipts:
             px = number(f["yes_price_dollars"])
             if oid in changes:
@@ -253,7 +265,7 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
                     and not (original["post_only"] and f["is_taker"]), "Fill conflicts with order terms")
         economics(row, receipts, now)
     if partial_changes:
-        raise WorkingOrderMismatch(partial_changes)
+        raise FillSnapshotMismatch(partial_changes)
 
 
 def check_account(client, db, env, working, fills, positions, settlements):
