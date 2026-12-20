@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import logging
 import os
@@ -41,6 +41,7 @@ from kalshi_weather.kalshi_demo import KalshiDemoClient
 from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
 from kalshi_weather.kalshi_ws import KalshiWebSocketClient
 from kalshi_weather.model import CalibrationParams
+from kalshi_weather.strategy import TradeProposal
 from kalshi_weather.observation_index import decision_time, latest_usable_temperature
 from kalshi_weather.pilot100 import launch_review
 from kalshi_weather.pilot100.policy import LIMITS
@@ -325,6 +326,28 @@ class LiveTrader(DemoTrader):
         margin = 5 if self._full_strategy and is_closing else 30
         return expiry if expiry > now_ts + margin else None
 
+    def _checked_opening_expiry(self, ticker: str, expiry: int | None) -> int:
+        if expiry is None:
+            raise SafetyViolationError("Missing or unsafe live opening order deadline")
+        expiry = self._temperature_opening_expiry(ticker, expiry)
+        if expiry <= time.time() + 30:
+            raise SafetyViolationError("Entry or station freshness deadline too close for live opening order")
+        return expiry
+
+    def _screen_alpha_entry(self, proposal: TradeProposal) -> TradeProposal:
+        """A physical lock does not extend the exchange lifetime of the pricing evidence."""
+        if not self._full_strategy or proposal.action != "PLACE_MAKER":
+            return proposal
+        tk = proposal.market_ticker
+        try:
+            self._checked_opening_expiry(tk, self._compute_deadman_expiry(tk))
+        except SafetyViolationError as exc:
+            # The normal SKIP audit path persists the exact reason. Recompute
+            # independently at submission even when this early check succeeds.
+            return replace(proposal, action="SKIP", contracts=0, max_loss_dollars=0.0,
+                           fee_estimate=0.0, reason=f"Opening deadline preflight: {exc}")
+        return proposal
+
     def _submit_order_idempotent(self, **kwargs: Any) -> dict[str, Any]:
         if self.dry_run:
             raise SafetyViolationError("Dry run cannot submit an order")
@@ -343,11 +366,7 @@ class LiveTrader(DemoTrader):
                 if expiry is not None and requested is not None:
                     expiry = min(expiry, requested)
                 if not is_closing:
-                    if expiry is None:
-                        raise SafetyViolationError("Missing or unsafe live opening order deadline")
-                    expiry = self._temperature_opening_expiry(tk, expiry)
-                    if expiry <= time.time() + 30:
-                        raise SafetyViolationError("Entry or station freshness deadline too close for live opening order")
+                    expiry = self._checked_opening_expiry(tk, expiry)
                     token = _opening_deadline.set((tk, expiry))
                     try:
                         kwargs["expiration_time"] = expiry

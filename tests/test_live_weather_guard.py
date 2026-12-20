@@ -267,3 +267,63 @@ def test_explicit_gtc_has_a_deadline_even_without_post_only(trader):
     with pytest.raises(SafetyViolationError, match="opening order deadline"):
         trader._submit_order_idempotent(ticker="UNKNOWN", post_only=False, time_in_force="good_till_canceled")
     assert trader.dispatch.call_count == 1
+
+
+def _candidate(ticker=TICKER):
+    from kalshi_weather.strategy import TradeProposal
+
+    return TradeProposal(
+        market_ticker=ticker, series_ticker=ticker.split("-")[0], event_ticker="KXLOWTDAL-25DEC20",
+        station_icao="KDFW", region="south", target_date_lst="2025-12-20", model_prob=.04,
+        yes_bid=.15, yes_ask=.19, action="PLACE_MAKER", side="ask", is_maker=True,
+        limit_price=.18, contracts=4, fair_edge=.14, fee_estimate=.02,
+        net_ev_per_contract=.135, max_loss_dollars=3.28, reason="DSM lock",
+    )
+
+
+@pytest.mark.parametrize("age,cadence,eligible", [
+    (33, 5, False), (29.5, 5, False), (29, 5, True), (33, 20, False),
+    (55, 60, True), (74.5, 60, False),
+])
+def test_live_entry_deadline_before_ranking_agrees_with_dispatch(trader, age, cadence, eligible):
+    observe(trader, age, cadence)
+    p = _candidate()
+    result = trader._screen_alpha_entry(p)
+    trader.dispatch.assert_not_called()
+    if eligible:
+        assert result is p
+        trader._submit_order_idempotent(ticker=TICKER, post_only=True)
+        trader.dispatch.assert_called_once()
+    else:
+        assert result.action == "SKIP" and "freshness deadline" in result.reason
+        assert result.contracts == result.max_loss_dollars == result.fee_estimate == 0
+        assert not [item for item in [result] if item.action != "SKIP"]
+        with pytest.raises(SafetyViolationError, match="freshness deadline"):
+            trader._submit_order_idempotent(ticker=TICKER, post_only=True)
+        trader.dispatch.assert_not_called()
+
+
+def test_early_check_cannot_authorize_later_dispatch(trader, monkeypatch):
+    observe(trader, 29)
+    p = _candidate()
+    assert trader._screen_alpha_entry(p) is p
+    monkeypatch.setattr(live_trader.time, "time", lambda: NOW.timestamp() + 31)
+    with pytest.raises(SafetyViolationError, match="freshness deadline"):
+        trader._submit_order_idempotent(ticker=TICKER, post_only=True)
+    trader.dispatch.assert_not_called()
+
+
+def test_stale_lock_does_not_displace_fresh_candidate_or_hide_missing_receipt(trader):
+    observe(trader, 33)
+    tomorrow = "KXLOWTDAL-25DEC21-B39.5"
+    trader._live_close_by_ticker[tomorrow] = iso(NOW + timedelta(hours=36))
+    fresh = _candidate(tomorrow)
+    stale = _candidate()
+    screened = [trader._screen_alpha_entry(p) for p in (stale, fresh)]
+    assert [p for p in screened if p.action != "SKIP"] == [fresh]
+    assert trader._screen_alpha_entry(screened[0]) is screened[0]
+    trader.storage.conn.execute("DELETE FROM nws_observation_receipts")
+    result = trader._screen_alpha_entry(stale)
+    assert result.action == "SKIP" and "matching receipt" in result.reason
+    assert DemoTrader._screen_alpha_entry(trader, stale) is stale
+    trader.dispatch.assert_not_called()

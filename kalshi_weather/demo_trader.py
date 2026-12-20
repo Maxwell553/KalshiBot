@@ -3044,6 +3044,10 @@ class DemoTrader:
             return False
         return True
 
+    def _screen_alpha_entry(self, proposal: TradeProposal) -> TradeProposal:
+        """Live-mode hook before ranking and recycling working quotes."""
+        return proposal
+
     def _observe_market_close(self, ticker: str, close: str | None) -> None:
         """Live-mode hook for the current complete market response."""
 
@@ -4798,6 +4802,7 @@ class DemoTrader:
                     max_d0_obs_age_minutes=station_d0_max_obs_age,
                     already_recalibrated_rain=(st.upper() == "KXRAIN" and tk in rw_shrunk_by_ticker),
                 )
+                prop = self._screen_alpha_entry(prop)
                 if prop.action != "SKIP":
                     alpha_seg_by_ticker[tk] = alpha_seg
             else:
