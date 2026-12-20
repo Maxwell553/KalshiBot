@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 import threading
 import time
@@ -29,6 +30,7 @@ class RateLimitedHttpClient:
         max_retries: int = 5,
         backoff_base_seconds: float = 0.6,
         backoff_max_seconds: float = 30.0,
+        adaptive_pacing: bool = False,
     ) -> None:
         headers = {"User-Agent": user_agent}
         if default_headers:
@@ -44,6 +46,9 @@ class RateLimitedHttpClient:
         self._backoff_max = backoff_max_seconds
         self._lock = threading.Lock()
         self._last_request_by_host: dict[str, float] = {}
+        self._adaptive = adaptive_pacing
+        self._slow_until: dict[str, float] = {}
+        self._cooldown: dict[str, float] = {}
 
     def close(self) -> None:
         self._client.close()
@@ -54,15 +59,19 @@ class RateLimitedHttpClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _pace(self, host: str) -> None:
+    def _pace(self, host: str, deadline: float | None = None) -> None:
         if self._min_interval <= 0:
             return
         with self._lock:
             now = time.monotonic()
-            last = self._last_request_by_host.get(host, 0.0)
-            wait = self._min_interval - (now - last)
-            if wait > 0:
-                time.sleep(wait)
+            last = self._last_request_by_host.get(host, -math.inf)
+            # Back off across series in this sweep without lowering the normal floor.
+            factor = 1.25 if now < self._slow_until.get(host, 0) else 1.0
+            ready = max(last + self._min_interval * factor, self._cooldown.get(host, 0))
+            if deadline is not None and ready >= deadline:
+                raise TimeoutError("Public read deadline would expire during pacing")
+            if ready > now:
+                time.sleep(ready - now)
             self._last_request_by_host[host] = time.monotonic()
 
     def _compute_retry_delay(
@@ -72,14 +81,18 @@ class RateLimitedHttpClient:
             retry_after = response.headers.get("Retry-After")
             if retry_after:
                 try:
-                    return min(float(retry_after), self._backoff_max)
+                    seconds = float(retry_after)
+                    if math.isfinite(seconds) and seconds >= 0:
+                        return min(seconds, self._backoff_max)
                 except ValueError:
                     pass
             kalshi_reset = response.headers.get("X-RateLimit-Reset")
             if kalshi_reset:
                 try:
                     # Kalshi X-RateLimit-Reset is seconds until bucket refills
-                    return min(max(float(kalshi_reset), 0.1), self._backoff_max)
+                    seconds = float(kalshi_reset)
+                    if math.isfinite(seconds) and seconds >= 0:
+                        return min(max(seconds, 0.1), self._backoff_max)
                 except ValueError:
                     pass
         base = min(self._backoff_base * (2**attempt), self._backoff_max)
@@ -90,20 +103,32 @@ class RateLimitedHttpClient:
         self,
         url: str,
         params: dict[str, Any] | None = None,
+        *,
+        deadline: float | None = None,
     ) -> Any:
         """Issue a rate-limited, retried GET request and decode JSON."""
         host = (urlparse(url).hostname or "").lower()
         last_exc: Exception | None = None
 
         for attempt in range(self._max_retries + 1):
-            self._pace(host)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Public read deadline expired")
+            self._pace(host, deadline)
             try:
-                response = self._client.get(url, params=params)
+                if deadline is None:
+                    response = self._client.get(url, params=params)
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Public read deadline expired during pacing")
+                    response = self._client.get(url, params=params, timeout=remaining)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
                 if attempt >= self._max_retries:
                     raise
                 delay = self._compute_retry_delay(attempt, None)
+                if deadline is not None and time.monotonic() + delay >= deadline:
+                    raise
                 logger.warning(
                     "HTTP transport error for %s (%s); retrying in %.2fs (%d/%d)",
                     url,
@@ -116,9 +141,14 @@ class RateLimitedHttpClient:
                 continue
 
             if response.status_code in RETRYABLE_STATUS_CODES:
-                if attempt >= self._max_retries:
-                    response.raise_for_status()
                 delay = self._compute_retry_delay(attempt, response)
+                if self._adaptive and response.status_code == 429:
+                    with self._lock:
+                        until = time.monotonic() + delay
+                        self._cooldown[host] = max(until, self._cooldown.get(host, 0))
+                        self._slow_until[host] = self._cooldown[host] + 60
+                if attempt >= self._max_retries or (deadline is not None and time.monotonic() + delay >= deadline):
+                    response.raise_for_status()
                 logger.warning(
                     "HTTP %d for %s; retrying in %.2fs (%d/%d)",
                     response.status_code,
@@ -131,6 +161,8 @@ class RateLimitedHttpClient:
                 continue
 
             response.raise_for_status()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Public read response arrived too late")
             return response.json()
 
         assert last_exc is not None

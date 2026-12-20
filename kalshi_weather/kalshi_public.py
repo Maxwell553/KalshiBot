@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from kalshi_weather.config import DEFAULT_PUBLIC_MARKET_DATA_BASE_URL
@@ -109,6 +110,7 @@ class KalshiPublicClient:
         self._http = http_client or RateLimitedHttpClient(
             user_agent="kalshi-weather-collector/0.1",
             min_interval_seconds=0.42,
+            adaptive_pacing=True,
         )
 
     def close(self) -> None:
@@ -142,10 +144,12 @@ class KalshiPublicClient:
         status: str | None = "open",
         limit: int = 200,
         max_pages: int = 5,
+        require_complete: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch markets for a series with cursor pagination and ticker deduplication."""
         markets_by_ticker: dict[str, dict[str, Any]] = {}
         cursor: str | None = None
+        seen: set[str] = set()
 
         for _ in range(max_pages):
             params: dict[str, Any] = {
@@ -158,14 +162,29 @@ class KalshiPublicClient:
                 params["cursor"] = cursor
 
             data = self._http.get_json(f"{self.base_url}/markets", params=params)
+            if require_complete:
+                if not isinstance(data, dict) or not isinstance(data.get("markets"), list):
+                    raise ValueError("Invalid market page")
+                token = data.get("cursor")
+                if not isinstance(token, str) or token.strip() != token or token in seen:
+                    raise ValueError("Invalid or repeated market cursor")
+                seen.add(token)
             for m in data.get("markets") or []:
+                if require_complete and (not isinstance(m, dict) or not isinstance(m.get("ticker"), str)
+                                         or not m["ticker"].strip()):
+                    raise ValueError("Invalid market record")
                 ticker = m.get("ticker")
                 if ticker:
+                    if require_complete and ticker in markets_by_ticker and markets_by_ticker[ticker] != m:
+                        raise ValueError("Market changed across pages")
                     markets_by_ticker[ticker] = m
 
             cursor = data.get("cursor") or None
             if not cursor:
                 break
+        else:
+            if require_complete:
+                raise ValueError("Incomplete market sweep at page limit")
 
         return list(markets_by_ticker.values())
 
@@ -173,6 +192,31 @@ class KalshiPublicClient:
         """Fetch live top-of-book metadata for one market (`GET /markets/{ticker}`)."""
         data = self._http.get_json(f"{self.base_url}/markets/{ticker}")
         return dict(data.get("market") or data)
+
+    def maker_would_cross(self, ticker: str, side: str, yes_price: float, *, deadline: float) -> bool:
+        """Compare the proposed YES price with the latest opposing bid in fixed point."""
+        if side not in ("bid", "ask"):
+            raise ValueError("Invalid maker side")
+        data = self._http.get_json(
+            f"{self.base_url}/markets/{ticker}/orderbook", params={"depth": 1}, deadline=deadline,
+        )
+        book = data.get("orderbook_fp") if isinstance(data, dict) else None
+        key = "no_dollars" if side == "bid" else "yes_dollars"
+        if not isinstance(book, dict) or key not in book or not isinstance(book[key], list):
+            raise ValueError("Missing opposite book side")
+        price = Decimal(str(yes_price))
+        for row in book[key]:
+            if not isinstance(row, list) or len(row) != 2:
+                raise ValueError("Malformed book level")
+            try:
+                bid, size = (Decimal(str(value)) for value in row)
+            except InvalidOperation as exc:
+                raise ValueError("Invalid book number") from exc
+            if not bid.is_finite() or not size.is_finite() or not 0 < bid < 1 or size <= 0:
+                raise ValueError("Invalid book price or size")
+            if (side == "bid" and price >= 1 - bid) or (side == "ask" and price <= bid):
+                return True
+        return False
 
     def get_orderbook(self, ticker: str, *, depth: int = 5) -> ParsedOrderbook:
         """Fetch and parse a market orderbook (`GET /markets/{ticker}/orderbook`)."""

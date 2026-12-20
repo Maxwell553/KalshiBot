@@ -19,6 +19,8 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from kalshi_weather.alpha_strategy import (
     AlphaStrategyConfig,
     _local_standard_hours,
@@ -112,6 +114,10 @@ def _pricing_snapshot(conn: sqlite3.Connection, cutoff: datetime):
 
 
 _mirror_check = ContextVar("demo_mirror_check", default=None)
+
+
+class MakerWouldCross(Exception):
+    """A fresh opposite quote would immediately match this post-only order."""
 
 
 @dataclass
@@ -683,6 +689,21 @@ class DemoTrader:
         self.safety_guard.check_order_allowed(safety_ctx)
         if not reduce_only:
             self._check_opening_stream(ticker)
+        if (post_only and getattr(self, "_full_strategy", False)
+                and self.settings.strategy.enable_live_informed_alpha):
+            # Recheck both entries and passive exits before reserving an intent.
+            # Never chase a moved quote, weaken post-only, or extend an earlier deadline.
+            deadline = time.monotonic() + 5
+            if safety_ctx.quote_deadline_monotonic is not None:
+                deadline = min(deadline, safety_ctx.quote_deadline_monotonic)
+            try:
+                crossed = self.demo_public.maker_would_cross(ticker, side, yes_price, deadline=deadline)
+            except (httpx.HTTPError, ValueError, TimeoutError) as exc:
+                raise SafetyViolationError(f"Maker book recheck failed ({type(exc).__name__})") from exc
+            if crossed:
+                raise MakerWouldCross("Live book moved through the proposed maker price")
+            safety_ctx = replace(safety_ctx, quote_deadline_monotonic=deadline)
+            self.safety_guard.check_order_allowed(safety_ctx)
 
         mirrored = getattr(self.settings, "mirror_public_makers", False)
         if mirrored and not reduce_only and not cycle_bucket.endswith("-passivetp") and mirror_inputs is None:
@@ -969,6 +990,28 @@ class DemoTrader:
                 if previous and terms(json.loads(previous[0])) != current:
                     raise ValueError("Changed fill or settlement history")
 
+    def _read_account_snapshot(self):
+        """Retry a transient read once from the beginning, before any ledger changes."""
+        client = self.demo_client
+        assert client is not None
+        for attempt in range(2):
+            # A failed status probe permits read-only reconciliation, never dispatch.
+            session = (client.trading_session
+                       if client.is_trading_active(require_fresh=True) is True else None)
+            started = (time.monotonic(), time.time())
+            try:
+                return (session, started, client.get_balance(subaccount=0),
+                        client.get_positions(count_filter="position"),
+                        client.list_orders(status="resting"), client.get_fills(limit=100),
+                        client.get_settlements(limit=100))
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                if (attempt or not getattr(self, "_full_strategy", False)
+                        or getattr(self, "_stop_requested", False)
+                        or time.monotonic() - started[0] >= 25 or time.time() - started[1] >= 25):
+                    raise
+                logger.warning("Account read interrupted (%s). Repeating full snapshot once.", type(exc).__name__)
+                time.sleep(0.5)
+
     def _reconcile_account(self) -> tuple[float, float, list[dict[str, Any]], list[dict[str, Any]], int, int]:
         """Fetch live demo/production balance, positions, resting orders, fills, and settlements.
 
@@ -995,20 +1038,12 @@ class DemoTrader:
             )
 
         guard = getattr(self, "ws_supervisor", None)
-        # Continue read-only reconciliation while paused, without authorizing exposure.
-        session = (self.demo_client.trading_session
-                   if self.demo_client.is_trading_active(require_fresh=True) is True else None)
-        started = (time.monotonic(), time.time())
         epoch = guard.protection.account_epoch() if guard else None
         try:
             waiting = order_transitions.awaiting_account(self.storage.conn, self._trading_env)
             recovering = any(not i["post_only"] for i in
                              self.storage.get_pending_order_intents(trading_env=self._trading_env))
-            bal = self.demo_client.get_balance(subaccount=0)
-            positions = self.demo_client.get_positions(count_filter="position")
-            resting_orders = self.demo_client.list_orders(status="resting")
-            fills_raw = self.demo_client.get_fills(limit=100)
-            settlements_raw = self.demo_client.get_settlements(limit=100)
+            session, started, bal, positions, resting_orders, fills_raw, settlements_raw = self._read_account_snapshot()
             if not isinstance(positions, list) or not isinstance(resting_orders, list) or not isinstance(fills_raw, list) or not isinstance(settlements_raw, list):
                 raise RuntimeError("Reconciliation returned non-list payload.")
             fills_raw = order_transitions.fill_history(
@@ -2683,7 +2718,9 @@ class DemoTrader:
 
     @staticmethod
     def _is_confirmed_post_only_cross(exc: BaseException) -> bool:
-        """True when Kalshi rejected a maker quote because the live book moved through it."""
+        """A price crossing caught locally or explicitly rejected by Kalshi."""
+        if isinstance(exc, MakerWouldCross):
+            return True
         resp_obj = getattr(exc, "response", None)
         status_code = getattr(resp_obj, "status_code", None)
         resp_body = str(getattr(resp_obj, "text", "") or "")
@@ -2954,7 +2991,7 @@ class DemoTrader:
             try:
                 started = datetime.now(timezone.utc)
                 mkts = self.demo_public.list_markets(
-                    series_ticker=st, status="open", limit=200, max_pages=1
+                    series_ticker=st, status="open", limit=200, require_complete=True
                 )
                 received = datetime.now(timezone.utc)
             except Exception as exc:
@@ -4203,7 +4240,7 @@ class DemoTrader:
                     except Exception as exc:
                         if self._is_confirmed_post_only_cross(exc):
                             logger.info(
-                                "Post-only passive exit on %s rejected as crossing moved book; continuing cycle.",
+                                "Post-only passive exit on %s would cross a moved book. Continuing cycle.",
                                 tk,
                             )
                             continue
@@ -5617,20 +5654,12 @@ class DemoTrader:
                     )
                     break
             except Exception as exc:
-                resp_obj = getattr(exc, "response", None)
-                status_code = getattr(resp_obj, "status_code", None)
-                resp_body = str(getattr(resp_obj, "text", "") or "")
-                is_post_only_cross = (
-                    p.is_maker
-                    and status_code == 400
-                    and "post only cross" in f"{resp_body} {exc}".lower()
-                )
-                if is_post_only_cross:
+                if p.is_maker and self._is_confirmed_post_only_cross(exc):
                     maker_submitted_this_cycle = max(0, maker_submitted_this_cycle - 1)
                     final_action = "SKIP_POST_ONLY_CROSS"
-                    final_reason = f"Post-only maker rejected (book moved/crossed): {exc}"
+                    final_reason = f"Post-only maker skipped (book moved/crossed): {exc}"
                     logger.info(
-                        "Post-only maker order on %s rejected as crossing moved book; continuing cycle.",
+                        "Post-only maker order on %s would cross a moved book. Continuing cycle.",
                         p.market_ticker,
                     )
                 else:
