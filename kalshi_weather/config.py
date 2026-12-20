@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Official Kalshi demo REST API hosts (verified at docs.kalshi.com/getting_started/api_environments)
@@ -207,6 +207,24 @@ class StrategyConfig(BaseSettings):
         default=False,
         alias="KALSHI_ENABLE_SCALED_CAPACITY",
     )
+    enable_overnight_alpha: bool = Field(
+        default=False,
+        alias="KALSHI_ENABLE_OVERNIGHT_ALPHA",
+    )
+
+    @model_validator(mode="after")
+    def validate_overnight_alpha(self) -> "StrategyConfig":
+        if self.enable_overnight_alpha and (
+            not self.enable_live_informed_alpha or self.enable_scaled_capacity
+            or self.use_prod_reference_oracle or not self.enable_favorite_buy_maker
+            or not self.trade_rain_markets or self.min_minutes_to_close != 90
+            or self.ladder_levels != 1
+        ):
+            raise ValueError(
+                "Overnight alpha requires unscaled live-informed alpha, favorites and rain, "
+                "one rung, a 90-minute close window and no reference oracle."
+            )
+        return self
 
 
 class BotSettings(BaseSettings):
@@ -287,6 +305,14 @@ class BotSettings(BaseSettings):
     # Embedded safety limits & strategy settings
     safety: SafetyLimits = Field(default_factory=SafetyLimits)
     strategy: StrategyConfig = Field(default_factory=StrategyConfig)
+
+    @model_validator(mode="after")
+    def validate_overnight_maker(self) -> "BotSettings":
+        if self.strategy.enable_overnight_alpha and (
+            self.mirror_public_makers or not self.enable_diversified_maker
+        ):
+            raise ValueError("Overnight alpha requires diversified makers without mirroring.")
+        return self
 
     @field_validator("private_key_path", mode="before")
     @classmethod

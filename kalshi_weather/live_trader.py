@@ -156,7 +156,14 @@ class LiveTrader(DemoTrader):
                 and not settings.strategy.enable_live_informed_alpha
             )
             if settings.strategy.enable_live_informed_alpha:
-                if settings.strategy.enable_scaled_capacity:
+                if settings.strategy.enable_overnight_alpha:
+                    logger.info(
+                        "Live-Informed Alpha strategy ENABLED with overnight profile 2026-12-19 "
+                        "(1-rung post-only, 24%% favorites, DSM-locked temp asks, rain, "
+                        "40c spread cap, segment feedback, max_per_trade=$%.2f).",
+                        settings.strategy.max_dollars_per_trade,
+                    )
+                elif settings.strategy.enable_scaled_capacity:
                     logger.info(
                         "Live-Informed Alpha strategy ENABLED with scaled-capacity profile "
                         "(post-only maker, bankroll-aware clips, 1-rung maker, hard caps unchanged, "

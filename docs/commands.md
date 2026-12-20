@@ -51,6 +51,22 @@ For a trial, start with an isolated demo ledger. Compare station coverage and re
 
 For an isolated rehearsal, use [simulation](simulation.md). A dry run can still access private account data and persist local records. Never use the account-wide cancellation command as a connectivity test.
 
+### December 19 overnight strategy
+
+`KALSHI_ENABLE_OVERNIGHT_ALPHA=true` selects the original unscaled trading rules.
+It defaults to false. It requires live-informed alpha, diversified makers, favorite buys
+and rain enabled, one ladder level and a 90-minute close window. Disable scaled capacity,
+mirroring and the reference oracle. The production runner logs `overnight profile 2026-12-19`
+when the full strategy loads. This setting does not select a venue or authorize trading.
+
+The profile uses the 40¢ spread ceiling, six new makers per scan, twelve resting
+openers and independent feedback thresholds by price segment. It restores the original
+take-profit hurdles without moving the target to the current best quote. Small positions
+can remain unquoted. It keeps the current weather and pricing corrections, opening-fill
+identification, reconciliation, exposure checks and hard limits. Restart only with
+explicit authorization. Switching profiles changes future orders and leaves the fill
+history in place.
+
 ### Live execution health
 
 In full production with live-informed alpha, loss feedback reduces maker entry size to the existing defensive tier (25% before rounding) instead of disabling the segment or canceling its resting orders solely due to past losses. Existing recovery sizing still applies. There is no fixed 40¢ spread ceiling and no additional per-cycle or resting maker count limit. Two-sided prices, post-only checks, signal thresholds, data freshness, reconciliation, the hourly order budget and funded exposure limits still apply. Demo, pilot and non-alpha profiles retain their previous limits.

@@ -117,6 +117,43 @@ def _pricing_snapshot(conn: sqlite3.Connection, cutoff: datetime):
 _mirror_check = ContextVar("demo_mirror_check", default=None)
 
 
+@dataclass(frozen=True)
+class AlphaPolicy:
+    """Select one policy for exits, new quotes and resting maker feedback."""
+
+    enabled: bool
+    overnight: bool
+    expanded: bool
+
+    @classmethod
+    def select(cls, settings: BotSettings, *, production_full: bool) -> "AlphaPolicy":
+        strategy = settings.strategy
+        enabled = bool(
+            strategy.enable_live_informed_alpha and not strategy.use_prod_reference_oracle
+            and not settings.mirror_public_makers
+        )
+        overnight = enabled and strategy.enable_overnight_alpha
+        return cls(enabled, overnight, enabled and production_full and not overnight)
+
+    @property
+    def pooled_feedback(self) -> bool:
+        # The Dec 19 strategy used independent price segments and additional
+        # EV hurdles on throttled entries, even in full production mode.
+        return self.enabled and not self.overnight
+
+    def quote_config(self, settings: BotSettings, equity: float) -> AlphaStrategyConfig:
+        strategy = settings.strategy
+        return build_live_alpha_config(
+            full_alpha=self.expanded,
+            account_equity=equity,
+            include_rain=strategy.trade_rain_markets,
+            enable_temp_favorite_buy=strategy.enable_favorite_buy_maker,
+            ladder_levels=1 if self.enabled else strategy.ladder_levels,
+            min_minutes_to_close=strategy.min_minutes_to_close,
+            enable_scaled_capacity=self.enabled and strategy.enable_scaled_capacity,
+        )
+
+
 class MakerWouldCross(Exception):
     """A fresh opposite quote would immediately match this post-only order."""
 
@@ -2651,8 +2688,11 @@ class DemoTrader:
         tp_qty: int,
         expected_exit_val: float,
         allow_dust: bool = False,
+        overnight: bool = False,
     ) -> bool:
-        """Held-position closes still quote leftover clips after a partial fill."""
+        """Only the overnight policy applies the original take-profit minimum."""
+        if overnight and tp_mode != "PASSIVE-SALVAGE":
+            return tp_qty >= 4 or tp_qty * expected_exit_val >= 3.00
         # Live SFO T60 filled 2 of 5 at 0.93 and left a 3-lot remainder (~$2.79).
         # The old qty>=4 / $3 floor would drop that remainder if the close had to be replaced.
         return tp_qty >= 1
@@ -2812,7 +2852,9 @@ class DemoTrader:
         return max(float(hold_val), float(shrunk_hold))
 
     @staticmethod
-    def _real_world_tp_exit_target(*, safe_hold_floor: float, avg_cost: float) -> float | None:
+    def _real_world_tp_exit_target(
+        *, safe_hold_floor: float, avg_cost: float, overnight: bool = False,
+    ) -> float | None:
         """Price a real-world take-profit, keeping the 0.96 cap when hold is already high.
 
         Live MKE rain short hold `$0.945` could not rest a 4c cover: the 0.96 cap sat
@@ -2822,6 +2864,8 @@ class DemoTrader:
         hold = float(safe_hold_floor)
         cost = float(avg_cost)
         target = round(min(0.96, max(hold + 0.06, cost + 0.08)), 2)
+        if overnight:
+            return target if target >= hold + 0.055 else None
         if target + 1e-9 >= hold + 0.055 and target <= 0.96 + 1e-9:
             return target
         if target >= 0.96 - 1e-9 and target + 1e-9 >= cost + 0.08:
@@ -2863,9 +2907,10 @@ class DemoTrader:
         avg_cost: float,
         best_yes_bid: float | None,
         best_yes_ask: float | None,
+        overnight: bool = False,
     ) -> float | None:
         """Join the live touch with a still-profitable maker close in the TP/salvage dead zone."""
-        if abs(float(qty)) < 1.0:
+        if overnight or abs(float(qty)) < 1.0:
             return None
         if qty > 0:
             if best_yes_ask is None:
@@ -2899,9 +2944,11 @@ class DemoTrader:
         best_yes_bid: float | None,
         best_yes_ask: float | None,
         max_behind: float = 0.03,
+        overnight: bool = False,
     ) -> float | None:
         """Join the live touch when a take-profit quote sits behind or through the book."""
         join_px = DemoTrader._dead_zone_close_yes_price(
+            overnight=overnight,
             qty=qty,
             avg_cost=avg_cost,
             best_yes_bid=best_yes_bid,
@@ -3287,6 +3334,14 @@ class DemoTrader:
         # meteorology (NBM 2.5km + HRRR 3km + ECMWF + NWS + exact 0.1°C ASOS METAR + remaining-day
         # physical envelope) and the traded exchange's own live orderbook.
         use_prod_oracle = bool(self.settings.strategy.use_prod_reference_oracle)
+        mirror = self.settings.mirror_public_makers
+        policy = AlphaPolicy.select(
+            self.settings,
+            production_full=self._trading_env == "production" and getattr(self, "_full_strategy", False),
+        )
+        use_live_informed_alpha = policy.enabled
+        overnight = policy.overnight
+        full_alpha = policy.expanded
         prod_ref_map: dict[str, tuple[float, float]] = {}
         if use_prod_oracle:
             prod_ref_map = self._load_fresh_prod_reference(now, max_age_minutes=15)
@@ -3785,7 +3840,7 @@ class DemoTrader:
                         # and >= +8c above average cost basis so any fill strictly beats holding.
                         safe_hold_floor = max(hold_val, shrunk_hold)
                         target_exit_val = self._real_world_tp_exit_target(
-                            safe_hold_floor=safe_hold_floor,
+                            safe_hold_floor=safe_hold_floor, overnight=overnight,
                             avg_cost=avg_cost,
                         )
                         if target_exit_val is not None:
@@ -3815,6 +3870,7 @@ class DemoTrader:
                                     qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.15
                                 )
                             join_tp_yes = self._tp_join_touch_if_behind(
+                                overnight=overnight,
                                 qty=qty,
                                 avg_cost=avg_cost,
                                 target_tp_yes=target_tp_yes,
@@ -3904,6 +3960,7 @@ class DemoTrader:
                     dead_zone_px = None
                     if not keepable_dead_zone_close:
                         dead_zone_px = self._dead_zone_close_yes_price(
+                            overnight=overnight,
                             qty=qty,
                             avg_cost=avg_cost,
                             best_yes_bid=best_yes_bid,
@@ -3936,6 +3993,7 @@ class DemoTrader:
                 # A profitable target may still cross the book. Try a passive price at the touch.
                 if not valid_tp:
                     dead_zone_px = self._dead_zone_close_yes_price(
+                        overnight=overnight,
                         qty=qty,
                         avg_cost=avg_cost,
                         best_yes_bid=best_yes_bid,
@@ -3986,7 +4044,7 @@ class DemoTrader:
                             for close in existing_closes
                         )
                         # A subsequent fill can leave a whole contract or more uncovered.
-                        if not self._passive_close_leaves_unquoted_inventory(
+                        if overnight or not self._passive_close_leaves_unquoted_inventory(
                             covered_qty=covered_close_qty,
                             position_qty=qty,
                         ):
@@ -4034,6 +4092,7 @@ class DemoTrader:
                         and ro_px is not None
                         and abs(ro_px - target_tp_yes) > 1e-9
                         and self._tp_join_touch_if_behind(
+                            overnight=overnight,
                             qty=qty,
                             avg_cost=avg_cost,
                             target_tp_yes=ro_px,
@@ -4049,6 +4108,7 @@ class DemoTrader:
                     )
                     if (
                         not stale_or_bad
+                        and not overnight
                         and self._passive_close_leaves_unquoted_inventory(
                             covered_qty=covered_close_qty,
                             position_qty=qty,
@@ -4176,7 +4236,7 @@ class DemoTrader:
                     tp_mode=tp_mode,
                     tp_qty=tp_qty,
                     expected_exit_val=expected_exit_val,
-                    allow_dust=dead_zone_close,
+                    allow_dust=dead_zone_close, overnight=overnight,
                 )
                 if (
                     valid_tp
@@ -4211,7 +4271,7 @@ class DemoTrader:
                             tp_mode=tp_mode,
                             tp_qty=fit_qty,
                             expected_exit_val=expected_exit_val,
-                            allow_dust=dead_zone_close,
+                            allow_dust=dead_zone_close, overnight=overnight,
                         ):
                             tp_qty = fit_qty
                             tp_risk = tp_qty * tp_cost_pc
@@ -4229,7 +4289,8 @@ class DemoTrader:
                     # A held-position close must never be starved out by unfilled
                     # opening makers on other markets: preempt one unfilled opening order to free room.
                     if (
-                        self._salvage_preemption_can_free_room(
+                        (not overnight or tp_mode == "PASSIVE-SALVAGE")
+                        and self._salvage_preemption_can_free_room(
                             tp_mode=tp_mode,
                             tp_risk=tp_risk,
                             tp_rem_total=tp_rem_total,
@@ -4322,7 +4383,7 @@ class DemoTrader:
                             tp_mode=tp_mode,
                             tp_qty=fit_qty,
                             expected_exit_val=expected_exit_val,
-                            allow_dust=dead_zone_close,
+                            allow_dust=dead_zone_close, overnight=overnight,
                         ):
                             tp_qty = fit_qty
                             tp_risk = tp_qty * tp_cost_pc
@@ -4452,7 +4513,6 @@ class DemoTrader:
             )
 
         # --- Step C: Build Entry Proposals (Real-World Event-Normalized Shrunk Posterior vs Traded Book) ---
-        mirror = self.settings.mirror_public_makers
         if mirror:
             # Replace only the entry book. No comparisons against a reference midpoint
             # or taker trades across venues. Exits still manage actual demo inventory.
@@ -4460,14 +4520,6 @@ class DemoTrader:
             now_iso = datetime.now(timezone.utc).isoformat()
             if not use_prod_oracle:
                 rw_shrunk_by_ticker, event_mid_sum_by_evt, by_evt_recs = _compute_rw_shrunk(market_eval_records)
-
-        use_live_informed_alpha = bool(
-            self.settings.strategy.enable_live_informed_alpha
-            and not use_prod_oracle
-            and not mirror
-        )
-        full_alpha = bool(use_live_informed_alpha and getattr(self, "_full_strategy", False)
-                          and self._trading_env == "production")
 
         # Identify opening/adding maker orders (strictly excluding opposite-side $0-collateral
         # closing/TP orders on held positions, while STILL covering same-side partially filled
@@ -4514,7 +4566,7 @@ class DemoTrader:
                         series_ticker=rtk.split("-", 1)[0], side=ro_side, limit_price=ro_px,
                     )
                     throttle = self.markout_monitor.entry_throttle(
-                        segment, price=ro_px, alpha=self.settings.strategy.enable_live_informed_alpha,
+                        segment, price=ro_px, alpha=policy.pooled_feedback,
                         sizing_only=full_alpha,
                         include_fill_ids=entry_ids, loss_bounds=loss_bounds,
                         now=now, cooldown_probe_hours=2.0,
@@ -4618,20 +4670,8 @@ class DemoTrader:
         obs_age_by_station: dict[str, float | None] = {}
         obs_age_limit_by_station: dict[str, float | None] = {}
         # Live-informed alpha quotes one maker rung; other modes keep the env ladder.
-        effective_ladder_levels = (
-            1 if use_live_informed_alpha else int(self.settings.strategy.ladder_levels)
-        )
-        alpha_cfg = build_live_alpha_config(
-            full_alpha=full_alpha,
-            account_equity=account_equity,
-            include_rain=bool(self.settings.strategy.trade_rain_markets),
-            enable_temp_favorite_buy=bool(self.settings.strategy.enable_favorite_buy_maker),
-            ladder_levels=effective_ladder_levels,
-            min_minutes_to_close=float(self.settings.strategy.min_minutes_to_close),
-            enable_scaled_capacity=bool(
-                use_live_informed_alpha and self.settings.strategy.enable_scaled_capacity
-            ),
-        )
+        alpha_cfg = policy.quote_config(self.settings, account_equity)
+        effective_ladder_levels = alpha_cfg.ladder_levels
         alpha_seg_by_ticker: dict[str, str] = {}
         for rec in market_eval_records:
             m = rec["market"]
@@ -5337,7 +5377,7 @@ class DemoTrader:
                 is_taker=(not p.is_maker),
             )
             seg_throttle = self.markout_monitor.entry_throttle(
-                seg_name, price=eff_limit, alpha=use_live_informed_alpha and p.is_maker,
+                seg_name, price=eff_limit, alpha=policy.pooled_feedback and p.is_maker,
                 sizing_only=full_alpha,
                 include_fill_ids=entry_ids if p.is_maker else None,
                 loss_bounds=loss_bounds if p.is_maker else None,
@@ -5363,11 +5403,9 @@ class DemoTrader:
                 )
                 continue
             if seg_throttle.size_multiplier < 1.0:
-                # Live-informed alpha already cleared its own min EV. Extra markout
-                # margin was silently dropping 1.2c–2.0c favorite bids while
-                # TEMP_FAVORITE_BUY sat DEFENSIVE after the CHI T23 16-lot loss.
+                # Only the newer pooled feedback path waives the additional EV hurdle.
                 extra_margin_blocks = self._markout_extra_margin_blocks(
-                    use_live_informed_alpha=use_live_informed_alpha,
+                    use_live_informed_alpha=policy.pooled_feedback,
                     net_ev_per_contract=p.net_ev_per_contract,
                     extra_margin_dollars=seg_throttle.extra_margin_dollars,
                 )
