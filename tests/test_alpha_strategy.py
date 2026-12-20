@@ -8,6 +8,8 @@ import pytest
 
 from kalshi_weather.alpha_strategy import (
     AlphaStrategyConfig,
+    apply_alpha_liquidity_clip,
+    build_live_alpha_config,
     compute_alpha_market_budget,
     evaluate_alpha_opportunity,
     recalibrate_rain_flb,
@@ -37,6 +39,7 @@ def _base_strat_cfg() -> StrategyConfig:
 def test_alpha_flag_disabled_by_default() -> None:
     cfg = StrategyConfig(_env_file=None)
     assert cfg.enable_live_informed_alpha is False
+    assert cfg.enable_scaled_capacity is False
 
 
 def test_recalibrate_rain_flb_sharpens_tails_and_preserves_mid() -> None:
@@ -210,6 +213,7 @@ def test_anti_toxic_blocks_falling_knife_favorite_buy() -> None:
         prev_mid_price=0.74,  # mid fell -4.5c!
     )
     assert prop.action == "SKIP"
+    assert "anti_buy" in (prop.reason or "")
 
 
 def test_rain_expanded_sell_fires_at_4c_raw_edge_and_strictly_maker() -> None:
@@ -338,6 +342,69 @@ def test_synthetic_tape_simulation_topup_invariants_and_future_invariance() -> N
     inv = verify_alpha_future_invariance(sweeps, ["2026-12-14"], tape, acfg)
     assert inv["passed"] is True
     assert inv["orders_before_cutoff"] > 0
+
+
+def test_topup_price_guard_blocks_worse_restack_and_stays_off_by_default() -> None:
+    """Default top-up still restacks; the opt-in guard skips a worse YES bid."""
+    base_ts = 1797200000.0
+    close_ts = base_ts + 12 * 3600
+    settle_ts = base_ts + 18 * 3600
+    tk = "KXHIGHTNYC-26DEC14-B45.5"
+
+    def _item(bid: float, ask: float) -> dict:
+        return {
+            "ticker": tk,
+            "series_ticker": "KXHIGHTNYC",
+            "event_ticker": "KXHIGHTNYC-26DEC14",
+            "station_icao": "KNYC",
+            "day": "2026-12-14",
+            "tz": "America/New_York",
+            "bid": bid,
+            "ask": ask,
+            "bsz": 50.0,
+            "asz": 50.0,
+            "close_iso": datetime.fromtimestamp(close_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "fee_type": "quadratic",
+            "fee_multiplier": 1.0,
+            "fair": 0.78,
+            "raw": 0.40,
+            "mid_sum": 1.03,
+            "prev_mid": bid,
+            "locked": False,
+            "dsm": False,
+            "sample_count": 20,
+            "close_ts": close_ts,
+            "settle_ts": settle_ts,
+            "avail_ts": settle_ts,
+            "result": "yes",
+            "dv_prev": 50.0,
+        }
+
+    sweeps = [
+        (base_ts + 60.0, base_ts, [_item(0.68, 0.71)]),
+        (base_ts + 1860.0, base_ts + 1800.0, [_item(0.70, 0.73)]),
+        (base_ts + 3660.0, base_ts + 3600.0, [_item(0.70, 0.73)]),
+    ]
+    tape = {
+        tk: [
+            [base_ts + 120.0, "no", 0.67, 5.0, "p1"],
+            [base_ts + 1920.0, "no", 0.69, 20.0, "p2"],
+            [base_ts + 3720.0, "no", 0.69, 20.0, "p3"],
+        ]
+    }
+    sc = Scenario("displayed_queue", latency=2, extra_ahead=0, through_only=False, cost_cents=0, ttl=900)
+    open_cfg = AlphaStrategyConfig(bankroll_dollars=100.0, max_market_pct=0.15, fav_target_pct=0.15)
+    guarded = AlphaStrategyConfig(
+        bankroll_dollars=100.0,
+        max_market_pct=0.15,
+        fav_target_pct=0.15,
+        topup_require_non_worsening_price=True,
+    )
+    open_res = simulate_alpha_tape_portfolio(sweeps, ["2026-12-14"], tape, sc, open_cfg)
+    guard_res = simulate_alpha_tape_portfolio(sweeps, ["2026-12-14"], tape, sc, guarded)
+    assert open_res["fills"] >= 2
+    assert guard_res["fills"] < open_res["fills"]
+    assert AlphaStrategyConfig().topup_require_non_worsening_price is False
 
 
 def test_alpha_respects_existing_resting_order_stale_d0_obs_and_max_dollars_cap() -> None:
@@ -498,4 +565,174 @@ def test_alpha_blocks_non_dsm_lowt_ask_base_while_allowing_dsm_bond_and_lowt_fav
     )
     assert prop_fav.action == "PLACE_MAKER"
     assert seg_fav == "KXLOWT_FAV_BUY"
+
+
+def test_scaled_capacity_profile_is_opt_in_and_keeps_default_clips() -> None:
+    default = AlphaStrategyConfig()
+    assert default.fav_target_pct == pytest.approx(0.24)
+    assert default.rain_target_pct == pytest.approx(0.15)
+    assert default.fav_allow_lowt is True
+    assert default.rain_flb_gamma == pytest.approx(1.18)
+    assert default.enable_rain_buy_expansion is False
+    assert default.enable_temp_mid_buy is False
+    assert default.liquidity_clip_mult is None
+    assert default.topup_require_non_worsening_price is False
+
+    small = AlphaStrategyConfig.scaled_capacity(100.0)
+    assert small.fav_target_pct == pytest.approx(0.24)
+    assert small.max_region_pct == pytest.approx(0.40)
+    assert small.liquidity_clip_mult == pytest.approx(2.0)
+    assert small.rain_liquidity_clip_mult == pytest.approx(4.0)
+    assert small.allow_partial_topup is True
+    assert small.topup_require_non_worsening_price is False
+
+    quarter = AlphaStrategyConfig.scaled_capacity(250.0)
+    assert quarter.allow_partial_topup is True
+    assert quarter.topup_require_non_worsening_price is True
+    assert quarter.liquidity_clip_mult == pytest.approx(2.5)
+
+    mid_small = AlphaStrategyConfig.scaled_capacity(500.0)
+    assert mid_small.allow_partial_topup is True
+    assert mid_small.topup_require_non_worsening_price is True
+    assert mid_small.liquidity_clip_mult == pytest.approx(3.0)
+    assert mid_small.max_region_pct == pytest.approx(0.23)
+
+    still_small = AlphaStrategyConfig.scaled_capacity(750.0)
+    assert still_small.fav_target_pct == pytest.approx(0.24)
+    assert still_small.liquidity_clip_mult == pytest.approx(3.0)
+    assert still_small.topup_require_non_worsening_price is True
+
+    mid = AlphaStrategyConfig.scaled_capacity(1000.0)
+    assert mid.rain_flb_gamma == pytest.approx(1.19)
+    assert mid.fav_target_pct == pytest.approx(0.02)
+    assert mid.rain_target_pct == pytest.approx(0.25)
+    assert mid.allow_partial_topup is True
+    assert mid.topup_require_non_worsening_price is True
+    assert mid.liquidity_clip_mult is None
+    assert mid.fav_allow_lowt is False
+
+    scaled = AlphaStrategyConfig.scaled_capacity(10000.0)
+    assert scaled.bankroll_dollars == pytest.approx(10000.0)
+    assert scaled.fav_target_pct == pytest.approx(0.02)
+    assert scaled.rain_target_pct == pytest.approx(0.25)
+    assert scaled.max_market_pct == pytest.approx(0.25)
+    assert scaled.max_region_pct == pytest.approx(0.22)
+    assert scaled.rain_flb_gamma == pytest.approx(1.19)
+    assert scaled.rain_ask_max_price == pytest.approx(0.45)
+    assert scaled.rain_ask_min_raw_edge == pytest.approx(0.06)
+    fav_bud = compute_alpha_market_budget(
+        eff_bankroll=10000.0, fair_prob_yes=0.72, side="bid", limit_price=0.69,
+        series_ticker="KXHIGHTNYC", segment="KXHIGH_FAV_BUY", alpha_cfg=scaled,
+    )
+    rain_bud = compute_alpha_market_budget(
+        eff_bankroll=10000.0, fair_prob_yes=0.20, side="ask", limit_price=0.30,
+        series_ticker="KXRAIN", segment="KXRAIN_ASK_EXP", alpha_cfg=scaled,
+    )
+    assert float(fav_bud) == pytest.approx(200.0)
+    assert float(rain_bud) <= 2500.0 + 1e-6
+
+    huge = AlphaStrategyConfig.scaled_capacity(20000.0)
+    assert huge.enable_temp_favorite_buy is False
+    assert huge.allow_partial_topup is True
+    assert huge.topup_require_non_worsening_price is True
+    assert huge.max_region_pct == pytest.approx(0.16)
+
+
+def test_live_alpha_config_keeps_default_path_and_selects_scaled_tier() -> None:
+    default_live = build_live_alpha_config(
+        account_equity=117.57,
+        include_rain=True,
+        enable_temp_favorite_buy=True,
+        ladder_levels=1,
+        min_minutes_to_close=90.0,
+        enable_scaled_capacity=False,
+    )
+    baseline = AlphaStrategyConfig(
+        include_rain=True,
+        enable_temp_favorite_buy=True,
+        ladder_levels=1,
+        min_minutes_to_close=90.0,
+    )
+    assert default_live == baseline
+    assert default_live.liquidity_clip_mult is None
+    assert default_live.topup_require_non_worsening_price is False
+
+    scaled_live = build_live_alpha_config(
+        account_equity=117.57,
+        include_rain=True,
+        enable_temp_favorite_buy=True,
+        ladder_levels=1,
+        min_minutes_to_close=90.0,
+        enable_scaled_capacity=True,
+    )
+    quarter = AlphaStrategyConfig.scaled_capacity(117.57)
+    assert scaled_live.bankroll_dollars == pytest.approx(117.57)
+    assert scaled_live.max_region_pct == pytest.approx(quarter.max_region_pct)
+    assert scaled_live.liquidity_clip_mult == pytest.approx(2.5)
+    assert scaled_live.rain_liquidity_clip_mult == pytest.approx(5.0)
+    assert scaled_live.topup_require_non_worsening_price is True
+    assert scaled_live.fav_target_pct == pytest.approx(0.24)
+    assert scaled_live.rain_flb_gamma == pytest.approx(1.18)
+
+    rain_only = build_live_alpha_config(
+        account_equity=20000.0,
+        include_rain=True,
+        enable_temp_favorite_buy=True,
+        ladder_levels=1,
+        min_minutes_to_close=90.0,
+        enable_scaled_capacity=True,
+    )
+    assert rain_only.enable_temp_favorite_buy is False
+    assert rain_only.max_region_pct == pytest.approx(0.16)
+
+
+def test_liquidity_clip_is_inactive_by_default_and_caps_when_enabled() -> None:
+    default = AlphaStrategyConfig()
+    assert apply_alpha_liquidity_clip(
+        80, displayed_size=10.0, series_ticker="KXHIGHTNYC", alpha_cfg=default
+    ) == 80
+    clipped = AlphaStrategyConfig(liquidity_clip_mult=2.0, rain_liquidity_clip_mult=4.0, min_liquidity_clip_contracts=5)
+    assert apply_alpha_liquidity_clip(
+        80, displayed_size=10.0, series_ticker="KXHIGHTNYC", alpha_cfg=clipped
+    ) == 20
+    assert apply_alpha_liquidity_clip(
+        80, displayed_size=10.0, series_ticker="KXRAIN", alpha_cfg=clipped
+    ) == 40
+
+
+def test_optional_mid_buy_stays_off_unless_enabled() -> None:
+    now = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+    kwargs = dict(
+        market_ticker="KXHIGHTNYC-26DEC14-B45.5",
+        series_ticker="KXHIGHTNYC",
+        event_ticker="KXHIGHTNYC-26DEC14",
+        station_icao="KNYC",
+        target_date_lst="2026-12-14",
+        model_prob_yes=0.48,
+        raw_model_prob_yes=0.40,
+        yes_bid=0.40,
+        yes_ask=0.44,
+        close_time_iso="2026-12-15T05:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=95.0,
+        max_contracts_per_order=100,
+        cfg=_base_strat_cfg(),
+        now=now,
+        tz_name="America/New_York",
+        yes_bid_size=25.0,
+        yes_ask_size=25.0,
+        prev_mid_price=0.42,
+    )
+    prop_off, seg_off = evaluate_alpha_opportunity(**kwargs)
+    assert prop_off.action == "SKIP"
+    assert seg_off == "SKIP"
+    prop_on, seg_on = evaluate_alpha_opportunity(
+        **kwargs, alpha_cfg=AlphaStrategyConfig(enable_temp_mid_buy=True, enable_temp_favorite_buy=False)
+    )
+    assert prop_on.action == "PLACE_MAKER"
+    assert seg_on == "KXHIGH_MID_BUY"
 

@@ -21,6 +21,7 @@ from typing import Any
 
 from kalshi_weather.alpha_strategy import (
     AlphaStrategyConfig,
+    build_live_alpha_config,
     compute_alpha_market_budget,
     evaluate_alpha_opportunity,
     recalibrate_rain_flb,
@@ -1332,13 +1333,17 @@ class DemoTrader:
                 )
             now_m = time.monotonic()
             last_5m = float(getattr(self, "_last_5min_obs_refresh_monotonic", 0.0))
-            if last_5m <= 0.0 or (now_m - last_5m) >= 180.0:
+            # 3-minute live cycles can start <180s after the previous 5-min pull.
+            # A 90s floor still rate-limits NWS, but every cycle can refresh.
+            if last_5m <= 0.0 or (now_m - last_5m) >= 90.0:
                 failures_5m: dict[str, str] = {}
                 try:
                     obs_5m = fetch_live_nws_5min_observations(
                         icaos,
                         limit=6,
-                        timeout_seconds=4.0,
+                        # NWS routinely exceeds 4s around the top of the hour, when
+                        # live pulls have dropped 13-19 of 40 stations to ReadTimeout.
+                        timeout_seconds=10.0,
                         max_workers=10,
                         user_agent=self.settings.nws_user_agent,
                         failures_out=failures_5m,
@@ -1582,6 +1587,58 @@ class DemoTrader:
         except ValueError:
             return None
         return max(0.0, (as_of_utc - obs_dt.astimezone(timezone.utc)).total_seconds() / 60.0)
+
+    def _station_obs_cadence_minutes(self, station_icao: str, as_of: datetime) -> float | None:
+        """Median gap between the station's latest valid temperature observations."""
+        as_of_iso = as_of.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            rows = self.storage.conn.execute(
+                """
+                SELECT obs_time_utc
+                FROM nws_observations
+                WHERE station_icao = ? AND temp_f IS NOT NULL AND obs_time_utc <= ?
+                ORDER BY obs_time_utc DESC
+                LIMIT 5
+                """,
+                (station_icao, as_of_iso),
+            ).fetchall()
+        except Exception:
+            return None
+        stamps: list[datetime] = []
+        for row in rows:
+            try:
+                obs_dt = datetime.fromisoformat(str(row["obs_time_utc"]).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                continue
+            if obs_dt.tzinfo is None:
+                obs_dt = obs_dt.replace(tzinfo=timezone.utc)
+            stamps.append(obs_dt.astimezone(timezone.utc))
+        if len(stamps) < 3:
+            return None
+        gaps = [
+            (stamps[i] - stamps[i + 1]).total_seconds() / 60.0
+            for i in range(len(stamps) - 1)
+            if stamps[i] > stamps[i + 1]
+        ]
+        if not gaps:
+            return None
+        return float(statistics.median(gaps))
+
+    def _d0_obs_age_limit_for_station(
+        self,
+        station_icao: str,
+        as_of: datetime,
+        base_limit_minutes: float | None,
+    ) -> float | None:
+        """Keep the configured D0 freshness cap, but give hourly-only stations one METAR cycle."""
+        if base_limit_minutes is None:
+            return None
+        cadence = self._station_obs_cadence_minutes(station_icao, as_of)
+        if cadence is not None and cadence >= 40.0:
+            # Hourly METARs plus receipt lag routinely exceed a 45-minute cap
+            # for ~15 minutes before the next :51/:53 report.
+            return max(float(base_limit_minutes), 75.0)
+        return float(base_limit_minutes)
 
     def _is_ticker_in_autoexit_cooldown(self, ticker: str, now: datetime) -> bool:
         """Return True if `ticker` had an AUTO-EXIT within `autoexit_cooldown_minutes` (restart-safe)."""
@@ -2353,6 +2410,84 @@ class DemoTrader:
         return px
 
     @staticmethod
+    def _unconfirmed_salvage_preemption_should_abort() -> bool:
+        """Keep evaluating after a fill-race cancel; do not free unconfirmed headroom.
+
+        Live NY D1 `20 @ 0.64` filled `11.75` while salvage tried to preempt it at
+        01:37Z. Aborting left `markets_evaluated=0` and delayed fill reconciliation.
+        """
+        return False
+
+    @staticmethod
+    def _unconfirmed_cancel_should_abort() -> bool:
+        """Keep evaluating after a raced cancel; reserved principal stays until fill count is proven."""
+        return False
+
+    @staticmethod
+    def _confirmed_ioc_exit_should_abort_before_reconcile() -> bool:
+        """A filled auto-exit must refresh cash and inventory before any new quote."""
+        return False
+
+    def _open_exposure_maps(
+        self,
+        *,
+        positions: list[dict[str, Any]],
+        active_resting: list[dict[str, Any]],
+        ticker_region,
+        ticker_event_and_city_day,
+    ) -> dict[str, Any]:
+        """Rebuild reserved exposure from the latest positions and resting orders."""
+        resting_tickers: set[str] = set()
+        resting_by_ticker: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        pos_qty_by_ticker: dict[str, float] = {}
+        exposure_by_ticker: dict[str, float] = defaultdict(float)
+        exposure_by_region: dict[str, float] = defaultdict(float)
+        exposure_by_event: dict[str, float] = defaultdict(float)
+        exposure_by_city_day: dict[tuple[str, str], float] = defaultdict(float)
+        total_exposure = 0.0
+
+        for p in positions:
+            tk = str(p.get("ticker") or "")
+            if not tk:
+                continue
+            qty = parse_float(p.get("position_fp") or p.get("position")) or 0.0
+            pos_qty_by_ticker[tk] = qty
+            exp = order_transitions.position_risk(p)
+            total_exposure += exp
+            exposure_by_ticker[tk] += exp
+            exposure_by_region[ticker_region(tk)] += exp
+            evt_k, cd_k = ticker_event_and_city_day(tk)
+            exposure_by_event[evt_k] += exp
+            if cd_k is not None:
+                exposure_by_city_day[cd_k] += exp
+
+        for o in active_resting:
+            tk = str(o.get("ticker") or o.get("market_ticker") or "")
+            if not tk:
+                raise SafetyViolationError("Resting order missing ticker")
+            resting_by_ticker[tk].append(o)
+            resting_tickers.add(tk)
+            exp = resting_principal(o)
+            total_exposure += exp
+            exposure_by_ticker[tk] += exp
+            exposure_by_region[ticker_region(tk)] += exp
+            evt_k, cd_k = ticker_event_and_city_day(tk)
+            exposure_by_event[evt_k] += exp
+            if cd_k is not None:
+                exposure_by_city_day[cd_k] += exp
+
+        return {
+            "resting_tickers": resting_tickers,
+            "resting_by_ticker": resting_by_ticker,
+            "pos_qty_by_ticker": pos_qty_by_ticker,
+            "exposure_by_ticker": exposure_by_ticker,
+            "exposure_by_region": exposure_by_region,
+            "exposure_by_event": exposure_by_event,
+            "exposure_by_city_day": exposure_by_city_day,
+            "total_exposure": total_exposure,
+        }
+
+    @staticmethod
     def _passive_exit_slot_available(
         *,
         tp_mode: str,
@@ -2370,11 +2505,21 @@ class DemoTrader:
         tp_mode: str,
         tp_qty: int,
         expected_exit_val: float,
+        allow_dust: bool = False,
     ) -> bool:
-        """Take-profits skip dust clips; leftover salvage inventory still needs a quote."""
-        if tp_mode == "PASSIVE-SALVAGE":
-            return tp_qty >= 1
-        return (tp_qty >= 4) or ((tp_qty * expected_exit_val) >= 3.00)
+        """Held-position closes still quote leftover clips after a partial fill."""
+        # Live SFO T60 filled 2 of 5 at 0.93 and left a 3-lot remainder (~$2.79).
+        # The old qty>=4 / $3 floor would drop that remainder if the close had to be replaced.
+        return tp_qty >= 1
+
+    @staticmethod
+    def _passive_close_leaves_unquoted_inventory(
+        *,
+        covered_qty: float,
+        position_qty: float,
+    ) -> bool:
+        """True when a resting close covers at least 1 fewer contract than the live position."""
+        return (abs(float(position_qty)) - float(covered_qty)) >= 1.0 - 1e-9
 
     @staticmethod
     def _salvage_quote_is_behind_touch(
@@ -2443,6 +2588,54 @@ class DemoTrader:
             return None
         return float(refreshed_qty)
 
+    def _record_dropped_actionable_proposal(
+        self,
+        proposal: TradeProposal,
+        *,
+        decision_ts: str,
+        reason: str,
+    ) -> None:
+        """Persist makers/takers that cleared evaluation but were dropped later in the cycle."""
+        self.storage.insert_trade_decision(
+            {
+                "decision_ts": decision_ts,
+                "market_ticker": proposal.market_ticker,
+                "series_ticker": proposal.series_ticker,
+                "event_ticker": proposal.event_ticker,
+                "station_icao": proposal.station_icao,
+                "region": proposal.region,
+                "target_date_lst": proposal.target_date_lst,
+                "model_prob": proposal.model_prob,
+                "yes_bid": proposal.yes_bid,
+                "yes_ask": proposal.yes_ask,
+                "fair_edge": proposal.fair_edge,
+                "fee_estimate": proposal.fee_estimate,
+                "net_ev_per_contract": proposal.net_ev_per_contract,
+                "action": "SKIP",
+                "side": proposal.side,
+                "is_maker": 1 if proposal.is_maker else 0,
+                "limit_price": proposal.limit_price,
+                "contracts": 0,
+                "max_loss_dollars": 0.0,
+                "reason": reason,
+                "order_id": None,
+                "dry_run": 1 if self.dry_run else 0,
+                "inputs_json": None,
+            }
+        )
+
+    @staticmethod
+    def _markout_extra_margin_blocks(
+        *,
+        use_live_informed_alpha: bool,
+        net_ev_per_contract: float,
+        extra_margin_dollars: float,
+    ) -> bool:
+        """Alpha setups already cleared the candidate hurdle; extra margin still sizes them down."""
+        return (not use_live_informed_alpha) and (
+            float(net_ev_per_contract) < float(extra_margin_dollars)
+        )
+
     @staticmethod
     def _is_confirmed_post_only_cross(exc: BaseException) -> bool:
         """True when Kalshi rejected a maker quote because the live book moved through it."""
@@ -2457,6 +2650,23 @@ class DemoTrader:
         if use_prod_oracle:
             return float(hold_val)
         return max(float(hold_val), float(shrunk_hold))
+
+    @staticmethod
+    def _real_world_tp_exit_target(*, safe_hold_floor: float, avg_cost: float) -> float | None:
+        """Price a real-world take-profit, keeping the 0.96 cap when hold is already high.
+
+        Live MKE rain short hold `$0.945` could not rest a 4c cover: the 0.96 cap sat
+        below hold+5.5c, and locked TP still requires hold>=0.95. A 0.96 exit still
+        beats cost by 8c, so quote it instead of leaving the winner unquoted.
+        """
+        hold = float(safe_hold_floor)
+        cost = float(avg_cost)
+        target = round(min(0.96, max(hold + 0.06, cost + 0.08)), 2)
+        if target + 1e-9 >= hold + 0.055 and target <= 0.96 + 1e-9:
+            return target
+        if target >= 0.96 - 1e-9 and target + 1e-9 >= cost + 0.08:
+            return 0.96
+        return None
 
     @staticmethod
     def _keep_resting_close_in_exit_dead_zone(
@@ -2485,6 +2695,141 @@ class DemoTrader:
         return DemoTrader._is_passive_tp_rw_within_book_band(
             qty, px, best_yes_bid, best_yes_ask, max_distance=0.15
         )
+
+    @staticmethod
+    def _dead_zone_close_yes_price(
+        *,
+        qty: float,
+        avg_cost: float,
+        best_yes_bid: float | None,
+        best_yes_ask: float | None,
+    ) -> float | None:
+        """Join the live touch with a still-profitable maker close in the TP/salvage dead zone."""
+        if abs(float(qty)) < 1.0:
+            return None
+        if qty > 0:
+            if best_yes_ask is None:
+                return None
+            px = round(float(best_yes_ask), 2)
+            if px <= float(avg_cost) + 1e-9:
+                return None
+            if best_yes_bid is not None and px <= float(best_yes_bid) + 1e-9:
+                return None
+            if not (0.10 <= px <= 0.96):
+                return None
+            return px
+        if best_yes_bid is None:
+            return None
+        px = round(float(best_yes_bid), 2)
+        if (1.0 - px) <= float(avg_cost) + 1e-9:
+            return None
+        if best_yes_ask is not None and px >= float(best_yes_ask) - 1e-9:
+            return None
+        if not (0.04 <= px <= 0.90):
+            return None
+        return px
+
+    @staticmethod
+    def _tp_join_touch_if_behind(
+        *,
+        qty: float,
+        avg_cost: float,
+        target_tp_yes: float,
+        best_yes_bid: float | None,
+        best_yes_ask: float | None,
+        max_behind: float = 0.03,
+    ) -> float | None:
+        """Join the live touch when a take-profit quote sits behind the book but still beats cost."""
+        join_px = DemoTrader._dead_zone_close_yes_price(
+            qty=qty,
+            avg_cost=avg_cost,
+            best_yes_bid=best_yes_bid,
+            best_yes_ask=best_yes_ask,
+        )
+        if join_px is None:
+            return None
+        if qty > 0:
+            if best_yes_ask is None:
+                return None
+            if float(target_tp_yes) + 1e-9 < round(float(best_yes_ask) + max_behind, 2):
+                return None
+            return join_px
+        if best_yes_bid is None:
+            return None
+        if float(target_tp_yes) - 1e-9 > round(float(best_yes_bid) - max_behind, 2):
+            return None
+        return join_px
+
+    @staticmethod
+    def _parse_order_expiry_epoch(value: Any) -> float | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            ts = float(value)
+            return ts / 1000.0 if ts > 1e12 else ts
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            if text.isdigit():
+                ts = float(text)
+                return ts / 1000.0 if ts > 1e12 else ts
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _closing_order_needs_deadman_refresh(
+        order: dict[str, Any],
+        now: datetime,
+        *,
+        refresh_within_seconds: float = 600.0,
+        fallback_age_minutes: float = 230.0,
+    ) -> bool:
+        """Replace a live close before the 4h exchange dead-man silently drops it."""
+        expiry_ts = DemoTrader._parse_order_expiry_epoch(
+            order.get("expiration_time") or order.get("expiration_ts")
+        )
+        now_ts = now.timestamp()
+        if expiry_ts is not None:
+            return expiry_ts <= now_ts + float(refresh_within_seconds)
+        return _order_age_minutes(order.get("created_time"), now) >= float(fallback_age_minutes)
+
+    @staticmethod
+    def _single_market_exit_room(
+        *,
+        current_market_exposure: float,
+        max_single_market_exposure: float,
+    ) -> float:
+        cap = float(max_single_market_exposure)
+        if cap <= 0.0:
+            return float("inf")
+        return max(0.0, cap - float(current_market_exposure))
+
+    @staticmethod
+    def _salvage_preemption_can_free_room(
+        *,
+        tp_mode: str,
+        tp_risk: float,
+        tp_rem_total: float,
+        tp_rem_mkt: float,
+        tp_cost_pc: float,
+        tp_rem_reg: float,
+        tp_rem_cash: float,
+    ) -> bool:
+        """Preempt another opener only when total headroom, not the $25 market cap, blocks salvage."""
+        if tp_mode != "PASSIVE-SALVAGE":
+            return False
+        if float(tp_risk) <= float(tp_rem_total) + 1e-9:
+            return False
+        if float(tp_rem_mkt) + 1e-9 < float(tp_cost_pc):
+            return False
+        if float(tp_rem_reg) < float(tp_cost_pc) or float(tp_rem_cash) < float(tp_cost_pc):
+            return False
+        return True
 
     def _run_trading_cycle(self) -> DemoCycleSummary:
         self._assert_execution_environment()
@@ -2869,8 +3214,13 @@ class DemoTrader:
                     use_parametric_model=True,
                 )
                 if (not is_temp_evt) and self.settings.strategy.enable_live_informed_alpha:
+                    rain_gamma = AlphaStrategyConfig().rain_flb_gamma
+                    if self.settings.strategy.enable_scaled_capacity:
+                        rain_gamma = AlphaStrategyConfig.scaled_capacity(
+                            account_equity
+                        ).rain_flb_gamma
                     e_probs = {
-                        k_tk: recalibrate_rain_flb(v_p, rain_gamma=AlphaStrategyConfig().rain_flb_gamma)
+                        k_tk: recalibrate_rain_flb(v_p, rain_gamma=rain_gamma)
                         for k_tk, v_p in e_probs.items()
                     }
                 shrunk_map.update(e_probs)
@@ -3150,6 +3500,7 @@ class DemoTrader:
                 target_tp_yes = 0.0
                 valid_tp = False
                 valid_tp_keep: bool | None = None
+                dead_zone_close = False
 
                 p_shrunk_tp = (
                     fair_yes
@@ -3219,11 +3570,11 @@ class DemoTrader:
                         # Require >= +6c above BOTH physical model AND market-shrunk posterior,
                         # and >= +8c above average cost basis so any fill strictly beats holding.
                         safe_hold_floor = max(hold_val, shrunk_hold)
-                        target_exit_val = round(
-                            min(0.96, max(safe_hold_floor + 0.06, avg_cost + 0.08)),
-                            2,
+                        target_exit_val = self._real_world_tp_exit_target(
+                            safe_hold_floor=safe_hold_floor,
+                            avg_cost=avg_cost,
                         )
-                        if target_exit_val >= safe_hold_floor + 0.055 and target_exit_val <= 0.96:
+                        if target_exit_val is not None:
                             tp_mode = "PASSIVE-TP-RW"
                             if qty > 0:
                                 target_tp_yes = target_exit_val
@@ -3243,6 +3594,32 @@ class DemoTrader:
                                     0.04 <= target_tp_yes <= 0.90
                                     and (best_yes_ask is None or target_tp_yes < best_yes_ask)
                                 )
+                                valid_tp = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                                    qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.12
+                                )
+                                valid_tp_keep = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                                    qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.15
+                                )
+                            join_tp_yes = self._tp_join_touch_if_behind(
+                                qty=qty,
+                                avg_cost=avg_cost,
+                                target_tp_yes=target_tp_yes,
+                                best_yes_bid=best_yes_bid,
+                                best_yes_ask=best_yes_ask,
+                            )
+                            if join_tp_yes is not None:
+                                # Live MIN rain TP 10 @ 0.28 sat 8c behind the $0.36 bid for hours.
+                                target_tp_yes = join_tp_yes
+                                if qty > 0:
+                                    base_tp_ok = (
+                                        0.10 <= target_tp_yes <= 0.96
+                                        and (best_yes_bid is None or target_tp_yes > best_yes_bid)
+                                    )
+                                else:
+                                    base_tp_ok = (
+                                        0.04 <= target_tp_yes <= 0.90
+                                        and (best_yes_ask is None or target_tp_yes < best_yes_ask)
+                                    )
                                 valid_tp = base_tp_ok and self._is_passive_tp_rw_within_book_band(
                                     qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.12
                                 )
@@ -3291,6 +3668,54 @@ class DemoTrader:
                                 qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.15
                             )
 
+                if not tp_mode:
+                    # Hold can sit between salvage and take-profit while the book
+                    # walks away from an old close. Live SFO T60 canceled 5 @ 0.89
+                    # at 22:46Z and then left the remaining YES unquoted.
+                    keepable_dead_zone_close = bool(existing_closes) and all(
+                        (
+                            (parse_float(ro.get("remaining_count_fp") or ro.get("remaining_count")) or 0.0)
+                            <= abs(qty) + 1e-6
+                        )
+                        and self._keep_resting_close_in_exit_dead_zone(
+                            tp_mode=tp_mode,
+                            qty=qty,
+                            avg_cost=avg_cost,
+                            quote_yes=parse_float(ro.get("yes_price_dollars") or ro.get("price")),
+                            best_yes_bid=best_yes_bid,
+                            best_yes_ask=best_yes_ask,
+                        )
+                        for ro in existing_closes
+                    )
+                    dead_zone_px = None
+                    if not keepable_dead_zone_close:
+                        dead_zone_px = self._dead_zone_close_yes_price(
+                            qty=qty,
+                            avg_cost=avg_cost,
+                            best_yes_bid=best_yes_bid,
+                            best_yes_ask=best_yes_ask,
+                        )
+                    if dead_zone_px is not None:
+                        dead_zone_close = True
+                        tp_mode = "PASSIVE-TP-RW"
+                        target_tp_yes = dead_zone_px
+                        if qty > 0:
+                            base_tp_ok = (
+                                0.10 <= target_tp_yes <= 0.96
+                                and (best_yes_bid is None or target_tp_yes > best_yes_bid)
+                            )
+                        else:
+                            base_tp_ok = (
+                                0.04 <= target_tp_yes <= 0.90
+                                and (best_yes_ask is None or target_tp_yes < best_yes_ask)
+                            )
+                        valid_tp = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                            qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.12
+                        )
+                        valid_tp_keep = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                            qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.15
+                        )
+
                 if valid_tp_keep is None:
                     valid_tp_keep = valid_tp
 
@@ -3318,7 +3743,9 @@ class DemoTrader:
                 # cancel_observed requires the full remainder. After a confirmed
                 # cancel, refresh inventory and replace in this cycle unless a
                 # fill raced or an IOC exit left cash unknown.
-                had_resting_order = bool(all_resting_for_tk)
+                # An opening maker on the same ticker must not block a needed close.
+                # Live DTW rain currently rests an adding ask against a 12-lot short.
+                had_resting_order = bool(existing_closes)
                 confirmed_close_cancel = False
                 for ro in list(existing_closes):
                     roid = str(ro.get("order_id") or "")
@@ -3347,6 +3774,41 @@ class DemoTrader:
                             qty, ro_px, best_yes_bid, best_yes_ask
                         )
                     ):
+                        stale_or_bad = True
+                    if (
+                        not stale_or_bad
+                        and tp_mode == "PASSIVE-TP-RW"
+                        and ro_px is not None
+                        and self._tp_join_touch_if_behind(
+                            qty=qty,
+                            avg_cost=avg_cost,
+                            target_tp_yes=ro_px,
+                            best_yes_bid=best_yes_bid,
+                            best_yes_ask=best_yes_ask,
+                        )
+                        is not None
+                    ):
+                        stale_or_bad = True
+                    covered_close_qty = sum(
+                        parse_float(close.get("remaining_count_fp") or close.get("remaining_count")) or 0.0
+                        for close in existing_closes
+                    )
+                    if (
+                        not stale_or_bad
+                        and self._passive_close_leaves_unquoted_inventory(
+                            covered_qty=covered_close_qty,
+                            position_qty=qty,
+                        )
+                    ):
+                        # A cap-clipped take-profit can fill in part and leave the rest of
+                        # the position unquoted even after exposure headroom returns.
+                        stale_or_bad = True
+                    if (
+                        not stale_or_bad
+                        and self._closing_order_needs_deadman_refresh(ro, now)
+                    ):
+                        # Live MIN rain TP 10 @ 0.28 expired at 02:07:11Z, exactly 4h
+                        # after create, and left the short unquoted until the next cycle.
                         stale_or_bad = True
                     if stale_or_bad and roid:
                         try:
@@ -3394,7 +3856,10 @@ class DemoTrader:
                             )
                         except Exception as exc:
                             logger.warning("Unconfirmed passive exit cancel on %s: %s", tk, exc)
-                            return summary
+                            # Do not replace a close until the cancel fill count is proven.
+                            if self._unconfirmed_cancel_should_abort():
+                                return summary
+                            continue
 
                 if confirmed_close_cancel and not existing_closes:
                     refreshed_qty = None
@@ -3434,6 +3899,7 @@ class DemoTrader:
                     tp_mode=tp_mode,
                     tp_qty=tp_qty,
                     expected_exit_val=expected_exit_val,
+                    allow_dust=dead_zone_close,
                 )
                 if (
                     valid_tp
@@ -3453,15 +3919,41 @@ class DemoTrader:
                     tp_rem_reg = self.settings.strategy.max_region_exposure_dollars - exposure_by_region[tp_region]
                     tp_rem_cash = balance - self.settings.safety.min_cash_reserve_dollars
                     tp_rem_trade = self.settings.strategy.max_dollars_per_trade
-                    tp_avail = min(tp_rem_total, tp_rem_reg, tp_rem_cash, tp_rem_trade)
+                    tp_rem_mkt = self._single_market_exit_room(
+                        current_market_exposure=exposure_by_ticker[tk],
+                        max_single_market_exposure=self.settings.safety.max_single_market_exposure_dollars,
+                    )
+                    tp_avail = min(tp_rem_reg, tp_rem_cash, tp_rem_trade, tp_rem_mkt)
+
+                    # Clip to the $25 single-market cap before preempting another opener.
+                    # Live DEN D1 24 YES already reserved $18.24, so a 24-lot salvage ask
+                    # projected $26.16 and then failed after PHIL D1 16 @ 0.58 was canceled.
+                    if tp_risk > tp_avail + 1e-9:
+                        fit_qty = int(tp_avail // max(tp_cost_pc, 0.01)) if tp_avail > 0.0 else 0
+                        if fit_qty >= 1 and self._passive_exit_worth_quoting(
+                            tp_mode=tp_mode,
+                            tp_qty=fit_qty,
+                            expected_exit_val=expected_exit_val,
+                            allow_dust=dead_zone_close,
+                        ):
+                            tp_qty = fit_qty
+                            tp_risk = tp_qty * tp_cost_pc
+                        else:
+                            continue
+                    tp_avail = min(tp_avail, tp_rem_total)
 
                     # Urgent PASSIVE-SALVAGE on a held position must never be starved out by unfilled
                     # opening makers on other markets: preempt one unfilled opening order to free room.
                     if (
-                        tp_mode == "PASSIVE-SALVAGE"
-                        and tp_risk > tp_rem_total + 1e-9
-                        and tp_rem_reg >= tp_cost_pc
-                        and tp_rem_cash >= tp_cost_pc
+                        self._salvage_preemption_can_free_room(
+                            tp_mode=tp_mode,
+                            tp_risk=tp_risk,
+                            tp_rem_total=tp_rem_total,
+                            tp_rem_mkt=tp_rem_mkt,
+                            tp_cost_pc=tp_cost_pc,
+                            tp_rem_reg=tp_rem_reg,
+                            tp_rem_cash=tp_rem_cash,
+                        )
                         and active_resting
                     ):
                         pos_qty_b = {
@@ -3510,7 +4002,11 @@ class DemoTrader:
                                 )
                             except Exception as exc:
                                 logger.warning("Unconfirmed salvage-preemption cancel on %s: %s", v_tk, exc)
-                                return summary
+                                # Cancellation acknowledgment or a raced fill cannot prove
+                                # the final fill count, so reserved principal stays put.
+                                if self._unconfirmed_salvage_preemption_should_abort():
+                                    return summary
+                                continue
                             v_evt, v_cd = _ticker_event_and_city_day(v_tk)
                             total_exposure = self._release_canceled_resting_exposure(
                                 victim,
@@ -3531,13 +4027,18 @@ class DemoTrader:
                                 self.settings.strategy.max_region_exposure_dollars
                                 - exposure_by_region[tp_region]
                             )
-                            tp_avail = min(tp_rem_total, tp_rem_reg, tp_rem_cash, tp_rem_trade)
+                            tp_avail = min(tp_rem_total, tp_rem_reg, tp_rem_cash, tp_rem_trade, tp_rem_mkt)
                             # Keep going in this cycle so the salvage can rest immediately.
 
                     # Resize passive exit cleanly if headroom fits a partial clip (e.g. position > max_dollars_per_trade)
                     if tp_risk > tp_avail + 1e-9:
                         fit_qty = int(tp_avail // max(tp_cost_pc, 0.01)) if tp_avail > 0.0 else 0
-                        if fit_qty >= 1 and (tp_mode == "PASSIVE-SALVAGE" or fit_qty >= 4 or (fit_qty * expected_exit_val) >= 3.00):
+                        if fit_qty >= 1 and self._passive_exit_worth_quoting(
+                            tp_mode=tp_mode,
+                            tp_qty=fit_qty,
+                            expected_exit_val=expected_exit_val,
+                            allow_dust=dead_zone_close,
+                        ):
                             tp_qty = fit_qty
                             tp_risk = tp_qty * tp_cost_pc
                         else:
@@ -3607,7 +4108,56 @@ class DemoTrader:
                         return summary
 
         if exit_sent:
-            return summary
+            # Live CHI D0 6 @ 0.96 filled at 01:55Z, then the cycle ended with
+            # markets_evaluated=0 while cash and fees were still unknown.
+            if self._confirmed_ioc_exit_should_abort_before_reconcile():
+                return summary
+            logger.info(
+                "AUTO-EXIT submitted; reconciling cash, fees, and inventory before new quotes."
+            )
+            (
+                balance,
+                portfolio_val,
+                positions,
+                resting_orders,
+                fills_after_exit,
+                settles_after_exit,
+            ) = self._reconcile_account()
+            summary.balance_dollars = balance
+            summary.portfolio_value_dollars = portfolio_val
+            summary.fills_reconciled += int(fills_after_exit or 0)
+            if settles_after_exit:
+                summary.settlements_reconciled = int(settles_after_exit)
+            if not self._last_reconciliation_ok:
+                logger.error(
+                    "Aborting new quotes after auto-exit due to failed reconciliation: %s",
+                    self._last_reconciliation_error,
+                )
+                return summary
+            active_resting = list(resting_orders)
+            rebuilt = self._open_exposure_maps(
+                positions=positions,
+                active_resting=active_resting,
+                ticker_region=_ticker_region,
+                ticker_event_and_city_day=_ticker_event_and_city_day,
+            )
+            resting_tickers = rebuilt["resting_tickers"]
+            resting_by_ticker = rebuilt["resting_by_ticker"]
+            pos_qty_by_ticker = rebuilt["pos_qty_by_ticker"]
+            exposure_by_ticker = rebuilt["exposure_by_ticker"]
+            exposure_by_region = rebuilt["exposure_by_region"]
+            exposure_by_event = rebuilt["exposure_by_event"]
+            exposure_by_city_day = rebuilt["exposure_by_city_day"]
+            total_exposure = float(rebuilt["total_exposure"])
+            live_equity = round(balance + portfolio_val, 4)
+            account_equity = max(live_equity, balance, 10.0)
+            effective_max_exposure = min(
+                self.settings.safety.max_open_exposure_dollars,
+                round(0.95 * account_equity, 2),
+            )
+            hourly_orders_used = self.storage.count_demo_orders_last_hour(
+                trading_env=self._trading_env
+            )
 
         # --- Step C: Build Entry Proposals (Real-World Event-Normalized Shrunk Posterior vs Traded Book) ---
         mirror = self.settings.mirror_public_makers
@@ -3687,12 +4237,34 @@ class DemoTrader:
                         trading_env=self._trading_env,
                     )
                     logger.info("Canceled stale/toxic opening order %s on %s: %s", roid, rtk, cancel_why)
+                    cancel_evt, cancel_cd = _ticker_event_and_city_day(rtk)
+                    total_exposure = self._release_canceled_resting_exposure(
+                        ro,
+                        active_resting=active_resting,
+                        resting_by_ticker=resting_by_ticker,
+                        resting_tickers=resting_tickers,
+                        total_exposure=total_exposure,
+                        exposure_by_ticker=exposure_by_ticker,
+                        exposure_by_region=exposure_by_region,
+                        exposure_by_event=exposure_by_event,
+                        exposure_by_city_day=exposure_by_city_day,
+                        ticker_region=_ticker_region(rtk),
+                        event_key=cancel_evt,
+                        city_day_key=cancel_cd,
+                    )
                 except Exception as exc:
                     logger.warning("Unconfirmed stale/toxic opening cancel on %s: %s", rtk, exc)
-                    return summary
+                    # Cancellation acknowledgment or a raced fill cannot prove the final fill count.
+                    if self._unconfirmed_cancel_should_abort():
+                        return summary
+                    continue
             if opening_canceled:
-                # Reconcile exact released collateral and fills before deploying freed capital.
-                return summary
+                # Confirmed cancels already released reserved principal. Keep evaluating
+                # so exits and replacement quotes are not delayed a full cycle
+                # (live SAN 3c-behind cancel at 22:07Z finished with markets_evaluated=0).
+                logger.info(
+                    "Confirmed stale/toxic opening cancel released headroom; continuing this cycle."
+                )
 
         unfilled_opening_orders: list[tuple[dict[str, Any], float, str, str]] = []
         reclaimable_maker_exposure = 0.0
@@ -3730,6 +4302,7 @@ class DemoTrader:
             else None
         )
         obs_age_by_station: dict[str, float | None] = {}
+        obs_age_limit_by_station: dict[str, float | None] = {}
         use_live_informed_alpha = bool(
             self.settings.strategy.enable_live_informed_alpha
             and not use_prod_oracle
@@ -3739,11 +4312,15 @@ class DemoTrader:
         effective_ladder_levels = (
             1 if use_live_informed_alpha else int(self.settings.strategy.ladder_levels)
         )
-        alpha_cfg = AlphaStrategyConfig(
+        alpha_cfg = build_live_alpha_config(
+            account_equity=account_equity,
             include_rain=bool(self.settings.strategy.trade_rain_markets),
             enable_temp_favorite_buy=bool(self.settings.strategy.enable_favorite_buy_maker),
             ladder_levels=effective_ladder_levels,
             min_minutes_to_close=float(self.settings.strategy.min_minutes_to_close),
+            enable_scaled_capacity=bool(
+                use_live_informed_alpha and self.settings.strategy.enable_scaled_capacity
+            ),
         )
         alpha_seg_by_ticker: dict[str, str] = {}
         for rec in market_eval_records:
@@ -3789,10 +4366,15 @@ class DemoTrader:
                 )
 
             station_obs_age: float | None = None
+            station_d0_max_obs_age = d0_max_obs_age
             if d0_max_obs_age is not None:
                 if icao not in obs_age_by_station:
                     obs_age_by_station[icao] = self._get_latest_station_obs_age_minutes(icao, now)
+                    obs_age_limit_by_station[icao] = self._d0_obs_age_limit_for_station(
+                        icao, now, d0_max_obs_age
+                    )
                 station_obs_age = obs_age_by_station[icao]
+                station_d0_max_obs_age = obs_age_limit_by_station.get(icao, d0_max_obs_age)
 
             if not mirror and self._is_ticker_in_autoexit_cooldown(tk, now):
                 prop = TradeProposal(
@@ -3851,7 +4433,7 @@ class DemoTrader:
                     window_max_mid_price=win_max_mid,
                     obs_is_dsm_confirmed=bool(rec.get("is_dsm_confirmed", False)),
                     latest_obs_age_minutes=station_obs_age,
-                    max_d0_obs_age_minutes=d0_max_obs_age,
+                    max_d0_obs_age_minutes=station_d0_max_obs_age,
                     already_recalibrated_rain=(st.upper() == "KXRAIN" and tk in rw_shrunk_by_ticker),
                 )
                 if prop.action != "SKIP":
@@ -3899,7 +4481,7 @@ class DemoTrader:
                     ),
                     allow_real_world_taker=self._allow_real_world_taker,
                     latest_obs_age_minutes=station_obs_age,
-                    max_d0_obs_age_minutes=d0_max_obs_age,
+                    max_d0_obs_age_minutes=station_d0_max_obs_age,
                 )
             if y_bid is not None and y_ask is not None and 0.0 <= y_bid <= y_ask <= 1.0:
                 cur_mid_val = 0.5 * (y_bid + y_ask)
@@ -4207,6 +4789,16 @@ class DemoTrader:
 
         for p in actionable:
             if p.is_maker and (maker_submitted_this_cycle >= max_makers_per_cycle or current_resting_count >= max_total_resting):
+                # Live HOU T49 / SEA D0 proposals vanished from cycle 55 with no SKIP row.
+                self._record_dropped_actionable_proposal(
+                    p,
+                    decision_ts=now_iso,
+                    reason=(
+                        "Skipped maker after cycle quote cap "
+                        f"(submitted={maker_submitted_this_cycle}/{max_makers_per_cycle}, "
+                        f"resting={current_resting_count}/{max_total_resting})."
+                    ),
+                )
                 continue
             rem_mkt = self.settings.strategy.max_dollars_per_trade - exposure_by_ticker[p.market_ticker]
             is_phys_lock_bond = bool(phys_locked_by_ticker.get(p.market_ticker, False)) and (
@@ -4469,15 +5061,55 @@ class DemoTrader:
                     seg_throttle.mean_markout_dollars,
                     seg_throttle.sample_count,
                 )
+                self._record_dropped_actionable_proposal(
+                    p,
+                    decision_ts=now_iso,
+                    reason=(
+                        f"MARKOUT AUTO-DISABLE {seg_name}: rolling markout="
+                        f"${seg_throttle.mean_markout_dollars:.4f}/ct across {seg_throttle.sample_count} fills."
+                    ),
+                )
                 continue
             if seg_throttle.size_multiplier < 1.0:
-                if p.net_ev_per_contract < seg_throttle.extra_margin_dollars:
+                # Live-informed alpha already cleared its own min EV. Extra markout
+                # margin was silently dropping 1.2c–2.0c favorite bids while
+                # TEMP_FAVORITE_BUY sat DEFENSIVE after the CHI T23 16-lot loss.
+                extra_margin_blocks = self._markout_extra_margin_blocks(
+                    use_live_informed_alpha=use_live_informed_alpha,
+                    net_ev_per_contract=p.net_ev_per_contract,
+                    extra_margin_dollars=seg_throttle.extra_margin_dollars,
+                )
+                if extra_margin_blocks:
+                    logger.info(
+                        "MARKOUT extra-margin skipped %s (%s): ev=$%.4f < $%.4f status=%s",
+                        p.market_ticker,
+                        seg_name,
+                        p.net_ev_per_contract,
+                        seg_throttle.extra_margin_dollars,
+                        seg_throttle.status,
+                    )
+                    self._record_dropped_actionable_proposal(
+                        p,
+                        decision_ts=now_iso,
+                        reason=(
+                            f"MARKOUT extra-margin {seg_name}: ev=${p.net_ev_per_contract:.4f} "
+                            f"< ${seg_throttle.extra_margin_dollars:.4f} ({seg_throttle.status})."
+                        ),
+                    )
                     continue
                 scaled_cts = max(1, int(eff_contracts * seg_throttle.size_multiplier))
                 if scaled_cts < eff_contracts:
                     ratio = scaled_cts / max(eff_contracts, 1)
                     eff_contracts = scaled_cts
                     eff_max_loss = round(eff_max_loss * ratio, 4)
+                    logger.info(
+                        "MARKOUT %s scaled %s to %dx (mult=%.2f, ev=$%.4f)",
+                        seg_throttle.status,
+                        p.market_ticker,
+                        eff_contracts,
+                        seg_throttle.size_multiplier,
+                        p.net_ev_per_contract,
+                    )
 
             if not p.is_maker and not self.dry_run:
                 # Only query L2 orderbook if we have hourly order slots AND enough cash/exposure for >=1 contract
@@ -4495,6 +5127,11 @@ class DemoTrader:
                     )
                     if refined is None:
                         logger.info("Skipping TAKER on %s: live L2 depth vanished or repriced.", p.market_ticker)
+                        self._record_dropped_actionable_proposal(
+                            p,
+                            decision_ts=now_iso,
+                            reason="Skipped TAKER: live L2 depth vanished or repriced.",
+                        )
                         continue
                     eff_contracts, eff_limit, eff_max_loss, dispatch_probability = refined
                     # Preserve hourly order slots (40/hr safety cap) for meaningful dollar-EV trades:
@@ -4509,6 +5146,15 @@ class DemoTrader:
                             est_total_ev,
                             hourly_orders_used,
                             self.settings.safety.max_orders_per_hour,
+                        )
+                        self._record_dropped_actionable_proposal(
+                            p,
+                            decision_ts=now_iso,
+                            reason=(
+                                f"Skipped low-slot-value TAKER ({eff_contracts}x, "
+                                f"total_ev=${est_total_ev:.2f}, hourly={hourly_orders_used}/"
+                                f"{self.settings.safety.max_orders_per_hour})."
+                            ),
                         )
                         continue
 
@@ -4594,6 +5240,11 @@ class DemoTrader:
                 valid_until = station_deadlines.get((p.station_icao, p.target_date_lst))
                 if valid_until is None or not public_makers.fresh_station(self.storage.conn, p, self.settings.safety):
                     logger.warning("Skipping %s due to stale station data", p.market_ticker)
+                    self._record_dropped_actionable_proposal(
+                        p,
+                        decision_ts=now_iso,
+                        reason="Skipped after stale station data.",
+                    )
                     continue
                 event = by_evt_recs[p.event_ticker]
                 check = {}
@@ -4605,6 +5256,11 @@ class DemoTrader:
                 )
                 if expiry is None:
                     logger.info("Skipping %s after public maker recheck", p.market_ticker)
+                    self._record_dropped_actionable_proposal(
+                        p,
+                        decision_ts=now_iso,
+                        reason="Skipped after public maker recheck.",
+                    )
                     continue
                 try:
                     expiry = min(expiry, int(valid_until.timestamp()))
@@ -4615,6 +5271,11 @@ class DemoTrader:
                     safety_ctx = replace(safety_ctx, quote_deadline_monotonic=check["anchor"] + 5)
                 except (SafetyViolationError, KeyError, TypeError, ValueError, OverflowError) as exc:
                     logger.warning("Skipping %s after mirror evidence check (%s)", p.market_ticker, exc)
+                    self._record_dropped_actionable_proposal(
+                        p,
+                        decision_ts=now_iso,
+                        reason=f"Skipped after mirror evidence check ({exc}).",
+                    )
                     continue
                 final_reason = f"PUBLIC_MAKER expires={expiry} {p.reason}"
 

@@ -203,6 +203,10 @@ class StrategyConfig(BaseSettings):
         default=False,
         alias="KALSHI_ENABLE_LIVE_INFORMED_ALPHA",
     )
+    enable_scaled_capacity: bool = Field(
+        default=False,
+        alias="KALSHI_ENABLE_SCALED_CAPACITY",
+    )
 
 
 class BotSettings(BaseSettings):

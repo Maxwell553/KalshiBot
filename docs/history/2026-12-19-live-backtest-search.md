@@ -104,3 +104,7 @@ This round still does not restart `live-trade`, change `.env.live`, or authorize
 The tape candidate is now the on-disk Live-Informed Alpha default: `24%` favorite clip, DSM-locked temperature asks only, and a single maker rung. Local `.env.live` keeps the `$24` per-trade cap and `24%` event/city-day caps, and `KALSHI_LADDER_LEVELS` is `1`. Hard `$25` single-market and `$95` open-exposure caps are unchanged.
 
 The running trader (`PID 87329`) and collector (`PID 31459`) were not restarted. The live process still has the previous `$11` / `15%` / two-rung code until a later graceful restart.
+
+## 2026-12-19 21:43Z · Candidate loaded on live-trade
+
+The user asked to load the candidate and gracefully restart without flattening positions. `PID 87329` received SIGTERM; shutdown canceled resting quotes only. Live-trade now runs from the main repo as detached `PID 92051`, with `$24` / `24%` caps and the `24%` / DSM-ask / one-rung defaults. Cycle `1` quoted a `$23.52` PHX favorite clip. Collector `31459` was left running.

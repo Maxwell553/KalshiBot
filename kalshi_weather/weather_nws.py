@@ -34,6 +34,26 @@ CLI_DATE_RE = re.compile(
     r"CLIMATE SUMMARY FOR\s+([A-Z]+)\s+(\d{1,2})\s+(\d{4})",
     re.IGNORECASE,
 )
+
+
+def nws_observations_query_params(
+    *,
+    limit: int,
+    lookback_hours: float = 3.0,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Build `/observations` params that do not hit the stale `limit=` CDN cache.
+
+    api.weather.gov caches `?limit=N` for minutes and can hide newer 5-min rows
+    (live KHOU `limit=6` stuck at 21:20Z while `start=` already had 22:05Z).
+    A rolling `start` window changes the cache key and returns current obs.
+    """
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    start = (now_utc - timedelta(hours=float(lookback_hours))).replace(second=0, microsecond=0)
+    return {
+        "limit": max(1, int(limit)),
+        "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
 CLI_MAX_RE = re.compile(
     r"^[ \t]*MAXIMUM[ \t]+(-?\d+)R?(?=\s|$)",
     re.MULTILINE | re.IGNORECASE,
@@ -257,7 +277,7 @@ class NWSClient:
         """Fetch recent intraday observations for an NWS station (`/stations/{id}/observations`)."""
         data = self._http.get_json(
             f"{NWS_BASE_URL}/stations/{icao_station}/observations",
-            params={"limit": limit},
+            params=nws_observations_query_params(limit=limit, lookback_hours=48.0),
         )
         rows: list[dict[str, Any]] = []
         for feat in data.get("features") or []:
@@ -923,7 +943,7 @@ def fetch_live_nws_5min_observations(
             try:
                 resp = client.get(
                     f"{NWS_BASE_URL}/stations/{icao}/observations",
-                    params={"limit": max(1, int(limit))},
+                    params=nws_observations_query_params(limit=limit, lookback_hours=3.0),
                 )
                 if resp.status_code == 200:
                     payload = resp.json()

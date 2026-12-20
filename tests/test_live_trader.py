@@ -541,7 +541,7 @@ def test_full_strategy_opt_in_preserves_hard_safety_guards(prod_settings, monkey
         raw_model_prob_yes=0.35,
         yes_bid=0.21,
         yes_ask=0.28,
-        close_time_iso="2026-12-20T05:00:00Z",
+        close_time_iso="2026-12-22T05:00:00Z",
         fee_type="quadratic",
         fee_multiplier=1.0,
         bankroll_dollars=100.0,
@@ -647,6 +647,48 @@ def test_fetch_live_nws_5min_observations_normalizes_utc_and_converts_temp(monke
     assert rows[0]["station_icao"] == "KSAT"
     assert rows[0]["obs_time_utc"] == "2026-12-18T20:45:00Z"
     assert rows[0]["temp_f"] == pytest.approx(69.8)
+
+
+def test_nws_observations_query_uses_start_window_to_bypass_cdn_cache(monkeypatch):
+    """`?limit=N` CDN cache hid live 22:05Z 5-min rows; a rolling start window must be sent."""
+    from datetime import datetime, timezone
+
+    from kalshi_weather import weather_nws
+
+    seen: dict[str, object] = {}
+    sample = {
+        "features": [
+            {
+                "properties": {
+                    "timestamp": "2026-12-19T22:05:00+00:00",
+                    "temperature": {"value": 16.0},
+                    "textDescription": "Clear",
+                }
+            }
+        ]
+    }
+
+    def _fake_get(self, url, params=None):
+        seen["params"] = dict(params or {})
+        return httpx.Response(200, json=sample)
+
+    monkeypatch.setattr(httpx.Client, "get", _fake_get)
+    rows = weather_nws.fetch_live_nws_5min_observations(["KHOU"], limit=6)
+    params = seen["params"]
+    assert isinstance(params, dict)
+    assert params.get("limit") == 6
+    assert "start" in params
+    start = datetime.fromisoformat(str(params["start"]).replace("Z", "+00:00"))
+    age_h = (datetime.now(timezone.utc) - start).total_seconds() / 3600.0
+    assert 2.5 <= age_h <= 3.5
+    assert rows[0]["obs_time_utc"] == "2026-12-19T22:05:00Z"
+
+    helper = weather_nws.nws_observations_query_params(
+        limit=24,
+        lookback_hours=48.0,
+        now=datetime(2026, 12, 19, 22, 21, tzinfo=timezone.utc),
+    )
+    assert helper == {"limit": 24, "start": "2026-12-17T22:21:00Z"}
 
 
 def test_fetch_live_nws_5min_observations_retries_and_warns_on_failures(monkeypatch, caplog):
@@ -2072,9 +2114,31 @@ def test_passive_salvage_quotes_partial_remainder_below_take_profit_floor() -> N
     assert worth(tp_mode="PASSIVE-SALVAGE", tp_qty=2, expected_exit_val=0.73) is True
     assert worth(tp_mode="PASSIVE-SALVAGE", tp_qty=1, expected_exit_val=0.73) is True
     assert worth(tp_mode="PASSIVE-SALVAGE", tp_qty=0, expected_exit_val=0.73) is False
-    assert worth(tp_mode="PASSIVE-TP-RW", tp_qty=2, expected_exit_val=0.73) is False
+    assert worth(tp_mode="PASSIVE-TP-RW", tp_qty=2, expected_exit_val=0.73) is True
     assert worth(tp_mode="PASSIVE-TP-RW", tp_qty=4, expected_exit_val=0.73) is True
     assert worth(tp_mode="PASSIVE-TP-LOCKED", tp_qty=3, expected_exit_val=1.10) is True
+    # Live SFO leftover 3 YES (~$2.79) and LAX leftover 3 YES still need a close.
+    assert worth(
+        tp_mode="PASSIVE-TP-RW",
+        tp_qty=3,
+        expected_exit_val=0.93,
+    ) is True
+    assert worth(
+        tp_mode="PASSIVE-TP-RW",
+        tp_qty=3,
+        expected_exit_val=0.61,
+        allow_dust=True,
+    ) is True
+    assert worth(tp_mode="PASSIVE-TP-RW", tp_qty=0, expected_exit_val=0.93) is False
+
+
+def test_undersized_take_profit_is_replaced_when_inventory_is_unquoted() -> None:
+    """A cap-clipped SFO close that later fills in part must not leave the rest of the position naked."""
+    leaves = demo_trader.DemoTrader._passive_close_leaves_unquoted_inventory
+    assert leaves(covered_qty=1.55, position_qty=6.55) is True
+    assert leaves(covered_qty=6.55, position_qty=6.55) is False
+    assert leaves(covered_qty=5.0, position_qty=5.4) is False
+    assert leaves(covered_qty=10.0, position_qty=-10.0) is False
 
 
 def test_salvage_preemption_releases_canceled_opening_exposure() -> None:
@@ -2218,6 +2282,20 @@ def test_exit_dead_zone_keeps_profitable_resting_nyc_take_profit() -> None:
     ) is False
 
 
+def test_dead_zone_reprices_stale_sfo_take_profit_instead_of_leaving_inventory_naked() -> None:
+    """SFO T60 leftover YES must rejoin the live ask after a 0.89 close walks out of band."""
+    px = demo_trader.DemoTrader._dead_zone_close_yes_price
+    assert px(qty=5.0, avg_cost=0.75, best_yes_bid=0.69, best_yes_ask=0.78) == pytest.approx(0.78)
+    assert px(qty=5.0, avg_cost=0.75, best_yes_bid=0.68, best_yes_ask=0.77) == pytest.approx(0.77)
+    # Do not dump the long at or below cost.
+    assert px(qty=5.0, avg_cost=0.75, best_yes_bid=0.70, best_yes_ask=0.75) is None
+    # Shorts cover on the bid only when that still beats cost.
+    assert px(qty=-10.0, avg_cost=0.54, best_yes_bid=0.41, best_yes_ask=0.42) == pytest.approx(0.41)
+    assert px(qty=-10.0, avg_cost=0.54, best_yes_bid=0.47, best_yes_ask=0.48) is None
+    # LAX D1 3 YES at cost 0.59 can still join a 0.61/0.62 book.
+    assert px(qty=3.0, avg_cost=0.59, best_yes_bid=0.61, best_yes_ask=0.62) == pytest.approx(0.62)
+
+
 def test_confirmed_exit_cancel_can_replace_same_cycle_when_inventory_holds() -> None:
     """A confirmed stale-exit cancel may reprice immediately if live qty did not shrink."""
     live_qty = demo_trader.DemoTrader._live_position_qty_for_ticker
@@ -2276,3 +2354,331 @@ def test_http_get_text_with_deadline_aborts_slow_chunked_stream(monkeypatch) -> 
         )
         is None
     )
+
+
+def test_hourly_metar_stations_get_one_cycle_of_d0_freshness(prod_settings):
+    """KNYC-style hourly METARs must not go dark for 15 minutes before the next :51 report."""
+    now = datetime(2026, 12, 19, 21, 47, tzinfo=timezone.utc)
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        trader.storage.insert_nws_observations(
+            [
+                {"station_icao": "KNYC", "obs_time_utc": "2026-12-19T18:51:00Z", "temp_f": 39.9},
+                {"station_icao": "KNYC", "obs_time_utc": "2026-12-19T19:51:00Z", "temp_f": 39.9},
+                {"station_icao": "KNYC", "obs_time_utc": "2026-12-19T20:51:00Z", "temp_f": 39.0},
+                {"station_icao": "KATL", "obs_time_utc": "2026-12-19T21:10:00Z", "temp_f": 48.2},
+                {"station_icao": "KATL", "obs_time_utc": "2026-12-19T21:15:00Z", "temp_f": 48.2},
+                {"station_icao": "KATL", "obs_time_utc": "2026-12-19T21:20:00Z", "temp_f": 48.2},
+            ]
+        )
+        assert trader._station_obs_cadence_minutes("KNYC", now) == pytest.approx(60.0)
+        assert trader._d0_obs_age_limit_for_station("KNYC", now, 45.0) == pytest.approx(75.0)
+        nyc_age = trader._get_latest_station_obs_age_minutes("KNYC", now)
+        assert nyc_age == pytest.approx(56.0)
+        assert nyc_age < trader._d0_obs_age_limit_for_station("KNYC", now, 45.0)
+
+        assert trader._station_obs_cadence_minutes("KATL", now) == pytest.approx(5.0)
+        assert trader._d0_obs_age_limit_for_station("KATL", now, 45.0) == pytest.approx(45.0)
+        # A 5-minute station that goes quiet for 50 minutes still fails the original cap.
+        trader.storage.insert_nws_observations(
+            [{"station_icao": "KATL", "obs_time_utc": "2026-12-19T20:57:00Z", "temp_f": 48.0}]
+        )
+        # Cadence stays 5 minutes because the newer 5-min rows remain in the latest-5 window.
+        assert trader._d0_obs_age_limit_for_station("KATL", now, 45.0) == pytest.approx(45.0)
+
+
+def test_five_min_obs_refresh_runs_on_each_three_minute_cycle(prod_settings, monkeypatch):
+    """A 3-minute live cycle must not skip the 5-min ASOS pull because of a 180s throttle."""
+    calls = {"n": 0, "timeout": None}
+
+    def _ok_5m(icaos, *, failures_out=None, timeout_seconds=None, **_kw):
+        calls["n"] += 1
+        calls["timeout"] = timeout_seconds
+        return [
+            {
+                "station_icao": "KSAT",
+                "obs_time_utc": "2026-12-19T21:20:00Z",
+                "temp_f": 55.0,
+            }
+        ]
+
+    monkeypatch.setattr(demo_trader, "fetch_live_asos_metars", lambda *_a, **_kw: [])
+    monkeypatch.setattr(demo_trader, "fetch_live_nws_dsm_reports", lambda *_a, **_kw: [])
+    monkeypatch.setattr(demo_trader, "fetch_live_nws_cli_reports", lambda *_a, **_kw: [])
+    monkeypatch.setattr(demo_trader, "fetch_live_nws_5min_observations", _ok_5m)
+    monkeypatch.setattr(demo_trader.time, "sleep", lambda *_a, **_kw: None)
+
+    from kalshi_weather.stations import StationMapping
+
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        trader.storage.upsert_station_mapping(
+            StationMapping(
+                target_key="KXHIGHTSATX",
+                series_ticker="KXHIGHTSATX",
+                city_name="San Antonio",
+                cli_code="SAT",
+                icao_station="KSAT",
+                station_name="San Antonio",
+                latitude=29.53,
+                longitude=-98.47,
+                timezone="America/Chicago",
+                settlement_source="NWS CLI",
+                rules_excerpt="test",
+                is_non_obvious_station=False,
+                non_obvious_reason=None,
+                dst_lst_note="LST",
+            )
+        )
+        trader._refresh_live_asos_metars()
+        assert calls["n"] == 1
+        assert calls["timeout"] == pytest.approx(10.0)
+        trader._last_5min_obs_refresh_monotonic = demo_trader.time.monotonic() - 100.0
+        trader._refresh_live_asos_metars()
+        assert calls["n"] == 2
+        trader._last_5min_obs_refresh_monotonic = demo_trader.time.monotonic() - 30.0
+        trader._refresh_live_asos_metars()
+        assert calls["n"] == 2
+
+
+def test_live_informed_alpha_keeps_candidate_ev_under_markout_extra_margin() -> None:
+    assert demo_trader.DemoTrader._markout_extra_margin_blocks(
+        use_live_informed_alpha=True,
+        net_ev_per_contract=0.015,
+        extra_margin_dollars=0.02,
+    ) is False
+    assert demo_trader.DemoTrader._markout_extra_margin_blocks(
+        use_live_informed_alpha=False,
+        net_ev_per_contract=0.015,
+        extra_margin_dollars=0.02,
+    ) is True
+
+
+def test_dropped_actionable_proposal_is_persisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(httpx.Client, "send", MagicMock(side_effect=AssertionError("Network forbidden")))
+    cfg = BotSettings(
+        _env_file=None,
+        db_path=tmp_path / "dropped.sqlite",
+        trading_base_url=DEMO,
+        mirror_public_makers=False,
+        safety=SafetyLimits(
+            _env_file=None,
+            trading_env="demo",
+            kill_switch=False,
+            kill_switch_file=tmp_path / "KS",
+        ),
+        strategy=StrategyConfig(_env_file=None, enable_ws_toxic_guard=False),
+    )
+    from kalshi_weather.strategy import TradeProposal
+
+    proposal = TradeProposal(
+        market_ticker="KXLOWTHOU-26DEC20-T49",
+        series_ticker="KXLOWTHOU",
+        event_ticker="KXLOWTHOU-26DEC20",
+        station_icao="KHOU",
+        region="south",
+        target_date_lst="2026-12-20",
+        model_prob=0.814,
+        yes_bid=0.80,
+        yes_ask=0.81,
+        action="PLACE_MAKER",
+        side="bid",
+        is_maker=True,
+        limit_price=0.80,
+        contracts=10,
+        fair_edge=0.014,
+        fee_estimate=0.0,
+        net_ev_per_contract=0.014,
+        max_loss_dollars=8.0,
+        reason="ALPHA KXLOWT_FAV_BUY",
+    )
+    with demo_trader.DemoTrader(cfg, dry_run=True) as trader:
+        trader._record_dropped_actionable_proposal(
+            proposal,
+            decision_ts="2026-12-20T00:31:25Z",
+            reason="MARKOUT extra-margin TEMP_FAVORITE_BUY: ev=$0.0140 < $0.0200 (DEFENSIVE).",
+        )
+        row = trader.storage.conn.execute(
+            "SELECT action, contracts, reason FROM trade_decisions WHERE market_ticker=?",
+            (proposal.market_ticker,),
+        ).fetchone()
+    assert row is not None
+    assert row["action"] == "SKIP"
+    assert int(row["contracts"]) == 0
+    assert "MARKOUT extra-margin" in str(row["reason"])
+
+
+def test_passive_tp_joins_touch_when_behind_and_still_beats_cost() -> None:
+    join = demo_trader.DemoTrader._tp_join_touch_if_behind
+    # Live MIN rain short: TP 0.28/0.29 sat 8c behind the $0.36 bid; cover at 0.36 still beats cost 0.536.
+    assert join(
+        qty=-10.0,
+        avg_cost=0.536,
+        target_tp_yes=0.28,
+        best_yes_bid=0.36,
+        best_yes_ask=0.38,
+    ) == pytest.approx(0.36)
+    # Joining a 0.50 bid would lock a loss versus NO cost 0.536.
+    assert join(
+        qty=-10.0,
+        avg_cost=0.536,
+        target_tp_yes=0.28,
+        best_yes_bid=0.50,
+        best_yes_ask=0.52,
+    ) is None
+    # Quote already within 3c of touch stays put.
+    assert join(
+        qty=-10.0,
+        avg_cost=0.536,
+        target_tp_yes=0.34,
+        best_yes_bid=0.36,
+        best_yes_ask=0.38,
+    ) is None
+    # Long YES ask 3c+ above the live ask joins down if the ask still beats cost.
+    assert join(
+        qty=5.0,
+        avg_cost=0.75,
+        target_tp_yes=0.97,
+        best_yes_bid=0.92,
+        best_yes_ask=0.93,
+    ) == pytest.approx(0.93)
+    # After the 4h expiry, live MIN re-quoted 10 @ 0.25 while the bid was $0.33.
+    assert join(
+        qty=-10.0,
+        avg_cost=0.536,
+        target_tp_yes=0.25,
+        best_yes_bid=0.33,
+        best_yes_ask=0.34,
+    ) == pytest.approx(0.33)
+
+
+def test_closing_order_refreshes_before_four_hour_deadman() -> None:
+    now = datetime(2026, 12, 20, 2, 0, 0, tzinfo=timezone.utc)
+    needs = demo_trader.DemoTrader._closing_order_needs_deadman_refresh
+    live_min = {
+        "created_time": "2026-12-19T22:07:11Z",
+        "expiration_time": "2026-12-20T02:07:11Z",
+    }
+    assert needs(live_min, datetime(2026, 12, 20, 1, 50, 0, tzinfo=timezone.utc)) is False
+    assert needs(live_min, datetime(2026, 12, 20, 1, 58, 0, tzinfo=timezone.utc)) is True
+    assert needs(live_min, datetime(2026, 12, 20, 2, 7, 12, tzinfo=timezone.utc)) is True
+    fresh = {
+        "created_time": "2026-12-20T02:10:18Z",
+        "expiration_time": "2026-12-20T06:10:18Z",
+    }
+    assert needs(fresh, now) is False
+    aged_without_expiry = {"created_time": "2026-12-19T22:07:11Z"}
+    assert needs(aged_without_expiry, datetime(2026, 12, 20, 1, 50, 0, tzinfo=timezone.utc)) is False
+    assert needs(aged_without_expiry, datetime(2026, 12, 20, 1, 58, 0, tzinfo=timezone.utc)) is True
+    source = Path(demo_trader.__file__).read_text()
+    assert "_closing_order_needs_deadman_refresh(ro, now)" in source
+
+
+def test_salvage_clips_to_single_market_cap_before_preempting() -> None:
+    # Live DEN D1 24 YES reserved $18.24; a 24-lot salvage then projected $26.16
+    # after PHIL D1 16 @ 0.58 was preempted for total headroom.
+    room = demo_trader.DemoTrader._single_market_exit_room(
+        current_market_exposure=18.24,
+        max_single_market_exposure=25.0,
+    )
+    assert room == pytest.approx(6.76)
+    cost_pc = 0.33
+    fit_qty = int(room // cost_pc)
+    assert fit_qty == 20
+    assert 18.24 + fit_qty * cost_pc <= 25.0 + 1e-9
+    assert demo_trader.DemoTrader._salvage_preemption_can_free_room(
+        tp_mode="PASSIVE-SALVAGE",
+        tp_risk=20 * cost_pc,
+        tp_rem_total=8.0,
+        tp_rem_mkt=room,
+        tp_cost_pc=cost_pc,
+        tp_rem_reg=20.0,
+        tp_rem_cash=40.0,
+    ) is False
+    assert demo_trader.DemoTrader._salvage_preemption_can_free_room(
+        tp_mode="PASSIVE-SALVAGE",
+        tp_risk=20 * cost_pc,
+        tp_rem_total=2.0,
+        tp_rem_mkt=room,
+        tp_cost_pc=cost_pc,
+        tp_rem_reg=20.0,
+        tp_rem_cash=40.0,
+    ) is True
+    assert demo_trader.DemoTrader._salvage_preemption_can_free_room(
+        tp_mode="PASSIVE-SALVAGE",
+        tp_risk=7.92,
+        tp_rem_total=2.0,
+        tp_rem_mkt=0.20,
+        tp_cost_pc=cost_pc,
+        tp_rem_reg=20.0,
+        tp_rem_cash=40.0,
+    ) is False
+    source = Path(demo_trader.__file__).read_text()
+    assert "tp_rem_mkt" in source
+    assert "_salvage_preemption_can_free_room(" in source
+
+
+def test_high_hold_take_profit_still_quotes_at_the_96c_cap() -> None:
+    target = demo_trader.DemoTrader._real_world_tp_exit_target
+    # Live MKE rain short hold $0.945 vs cost $0.77: 0.96 is below hold+5.5c,
+    # but a 4c cover still beats cost by more than 8c.
+    assert target(safe_hold_floor=0.945, avg_cost=0.77) == pytest.approx(0.96)
+    # Ordinary rain cover still wants hold+6c when that fits under the cap.
+    assert target(safe_hold_floor=0.83, avg_cost=0.51) == pytest.approx(0.89)
+    # A 0.96 quote that would not beat cost+8c stays unquoted.
+    assert target(safe_hold_floor=0.94, avg_cost=0.90) is None
+    source = Path(demo_trader.__file__).read_text()
+    assert "_real_world_tp_exit_target(" in source
+
+
+def test_unconfirmed_salvage_preemption_does_not_abort_cycle() -> None:
+    # Live NY D1 20 @ 0.64 filled 11.75 while salvage tried to preempt it at 01:37Z.
+    assert demo_trader.DemoTrader._unconfirmed_salvage_preemption_should_abort() is False
+
+
+def test_unconfirmed_cancel_does_not_abort_cycle() -> None:
+    assert demo_trader.DemoTrader._unconfirmed_cancel_should_abort() is False
+
+
+def test_remaining_silent_actionable_continues_persist_skip_rows() -> None:
+    # Live cycles 268/270/271 evaluated 376 markets and stored 375 decisions.
+    source = Path(demo_trader.__file__).read_text()
+    l2_block = source.split("live L2 depth vanished or repriced.", 1)[1][:700]
+    assert "_record_dropped_actionable_proposal(" in l2_block
+    tiny_block = source.split("Skipping low-slot-value TAKER", 1)[1][:900]
+    assert "_record_dropped_actionable_proposal(" in tiny_block
+    stale_block = source.split("due to stale station data", 1)[1][:500]
+    assert "_record_dropped_actionable_proposal(" in stale_block
+    recheck_block = source.split("after public maker recheck", 1)[1][:500]
+    assert "_record_dropped_actionable_proposal(" in recheck_block
+    evidence_block = source.split("after mirror evidence check", 1)[1][:500]
+    assert "_record_dropped_actionable_proposal(" in evidence_block
+
+
+def test_confirmed_ioc_exit_reconciles_before_new_quotes() -> None:
+    # Live CHI D0 6 @ 0.96 filled at 01:55Z, then cycle 83 ended with markets_evaluated=0.
+    assert demo_trader.DemoTrader._confirmed_ioc_exit_should_abort_before_reconcile() is False
+    source = Path(demo_trader.__file__).read_text()
+    exit_block = source.split("if exit_sent:", 1)[1][:1800]
+    assert "_reconcile_account()" in exit_block
+    assert "_open_exposure_maps(" in exit_block
+
+
+def test_open_exposure_maps_rebuild_after_autoexit() -> None:
+    trader = demo_trader.DemoTrader.__new__(demo_trader.DemoTrader)
+    maps = trader._open_exposure_maps(
+        positions=[{"ticker": "KXHIGHCHI-26DEC19-B40.5", "position_fp": "0", "market_exposure_dollars": "0"}],
+        active_resting=[
+            {
+                "ticker": "KXHIGHPHIL-26DEC20-B47.5",
+                "side": "bid",
+                "yes_price_dollars": "0.58",
+                "remaining_count_fp": "16",
+            }
+        ],
+        ticker_region=lambda _tk: "northeast",
+        ticker_event_and_city_day=lambda tk: (tk.split("-")[0] + "-26DEC20", ("KPHL", "2026-12-20")),
+    )
+    assert maps["pos_qty_by_ticker"]["KXHIGHCHI-26DEC19-B40.5"] == pytest.approx(0.0)
+    assert maps["resting_tickers"] == {"KXHIGHPHIL-26DEC20-B47.5"}
+    assert maps["total_exposure"] == pytest.approx(9.28)

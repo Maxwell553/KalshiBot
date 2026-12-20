@@ -12,6 +12,9 @@ Run research modules from the repository root. They are source-checkout tools an
 | How much size was actually available? | [Quote capacity](quote_capacity.py), [liquid quotes](liquid_quotes.py), [inventory replay](inventory_replay.py) |
 | Can the same decisions be reproduced? | [Frozen observer](frozen_observer.py), [forward signals](forward_signal.py), [receipt replay](receipt_replay.py) |
 | Which live-informed maker rules improve the $100 tape replay? | [Live alpha search](live_alpha_search.py), [round-2 live search](live_alpha_search_round2.py) |
+| Which tape candidate keeps edge as bankroll grows toward $10k? | [Scaled-capacity candidate](scale_alpha_candidate.py) |
+| How is the long full-universe public tape built? | [Long tape fetch](scale_alpha_long_tape.py), [long replay cache](scale_alpha_long_cache.py) |
+| Does guarded top-up stay significant across bankrolls? | [Guard curve](scale_alpha_guard_curve.py), [transition](scale_alpha_guard_transition.py), [neighborhood](scale_alpha_guard_neighborhood.py) |
 
 ## Recording a study
 

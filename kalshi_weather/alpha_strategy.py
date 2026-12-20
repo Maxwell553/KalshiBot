@@ -19,13 +19,18 @@ read-only analysis of the $100 production run and strictly causal historical rep
    favorite clips use `24%` of bankroll after tape search recycled blind-ask collateral
    into the higher-ROI favorite channel, while rain stays at `15%`. Live-informed alpha
    quotes a single maker rung.
+
+Optional capacity knobs (liquidity clips, dollar caps, extra rain/mid channels) stay
+disabled by default. The opt-in `AlphaStrategyConfig.scaled_capacity` profile is
+bankroll-aware: small books clip to displayed depth, larger books shrink favorites
+and recycle capital into stricter rain asks, and restacks skip a worse quote.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from heapq import heappop, heappush
@@ -139,6 +144,18 @@ class AlphaStrategyConfig:
     rain_ask_min_fair_edge: float = 0.018
     rain_ask_min_raw_edge: float = 0.04
     rain_ask_max_raw_prob: float = 0.45
+    enable_rain_buy_expansion: bool = False
+    rain_buy_min_price: float = 0.60
+    rain_buy_max_price: float = 0.96
+    rain_buy_min_fair_edge: float = 0.020
+    rain_buy_min_raw_prob: float = 0.70
+
+    # Optional extra temperature breadth for larger bankrolls. Off by default.
+    enable_temp_mid_buy: bool = False
+    temp_mid_min_price: float = 0.35
+    temp_mid_max_price: float = 0.54
+    temp_mid_min_fair_edge: float = 0.030
+    temp_mid_min_raw: float = 0.28
 
     # Anti-toxic microstructure thresholds
     max_mid_delta: float = 0.0101
@@ -152,12 +169,126 @@ class AlphaStrategyConfig:
     temp_ask_kelly: float = 0.85
     fav_priority_mult: float = 2.0
     rain_priority_mult: float = 2.0
+    mid_priority_mult: float = 1.0
     lowt_ask_priority_mult: float = 0.5
     allow_partial_topup: bool = True
+    # Off by default. When top-up is on, skip a restack if the new quote is worse
+    # than the last fill: a lower YES ask or a higher YES bid.
+    topup_require_non_worsening_price: bool = False
+
+    # Optional capacity controls. None / 0 keeps the $100 candidate unchanged.
+    fav_max_dollars: float | None = None
+    rain_max_dollars: float | None = None
+    temp_max_dollars: float | None = None
+    liquidity_clip_mult: float | None = None
+    rain_liquidity_clip_mult: float | None = None
+    min_liquidity_clip_contracts: int = 1
 
     # Replay settings
     use_settle_ts: bool = True
     dev_cutoff_date: str = "2026-12-12"
+
+    @classmethod
+    def scaled_capacity(cls, bankroll_dollars: float) -> "AlphaStrategyConfig":
+        """Opt-in bankroll-aware profile. Does not change $100 live defaults.
+
+        Fitted on the full-universe Dec 8-18 public tape. Small books keep the
+        favorite channel and clip to displayed depth. Above $100, restacks are
+        allowed only when the new quote is not worse than the last fill. From
+        $1,000 favorites shrink to 2% and rain uses a stricter ask. Above $15k
+        the remaining temperature edge is dropped and rain carries the book.
+        """
+        b = float(bankroll_dollars)
+        strict = {
+            "rain_ask_max_price": 0.45,
+            "rain_ask_min_raw_edge": 0.06,
+            "rain_ask_min_fair_edge": 0.025,
+        }
+        if b <= 100.0:
+            return cls(
+                bankroll_dollars=b,
+                max_region_pct=0.40,
+                liquidity_clip_mult=2.0,
+                rain_liquidity_clip_mult=4.0,
+                min_liquidity_clip_contracts=3,
+            )
+        if b <= 250.0:
+            return cls(
+                bankroll_dollars=b,
+                max_region_pct=0.23,
+                liquidity_clip_mult=2.5,
+                rain_liquidity_clip_mult=5.0,
+                min_liquidity_clip_contracts=3,
+                topup_require_non_worsening_price=True,
+            )
+        if b <= 900.0:
+            return cls(
+                bankroll_dollars=b,
+                max_region_pct=0.23,
+                liquidity_clip_mult=3.0,
+                rain_liquidity_clip_mult=6.0,
+                min_liquidity_clip_contracts=3,
+                allow_partial_topup=True,
+                topup_require_non_worsening_price=True,
+            )
+        large = {
+            "max_market_pct": 0.25,
+            "rain_target_pct": 0.25,
+            "fav_allow_lowt": False,
+            "rain_flb_gamma": 1.19,
+            "allow_partial_topup": True,
+            "topup_require_non_worsening_price": True,
+            **strict,
+        }
+        if b <= 10000.0:
+            return cls(
+                bankroll_dollars=b,
+                max_region_pct=0.22,
+                fav_target_pct=0.02,
+                **large,
+            )
+        if b <= 12500.0:
+            return cls(
+                bankroll_dollars=b,
+                max_region_pct=0.17,
+                fav_target_pct=0.02,
+                **large,
+            )
+        return cls(
+            bankroll_dollars=b,
+            max_region_pct=0.16,
+            enable_temp_favorite_buy=False,
+            fav_target_pct=0.02,
+            **large,
+        )
+
+
+def build_live_alpha_config(
+    *,
+    account_equity: float,
+    include_rain: bool,
+    enable_temp_favorite_buy: bool,
+    ladder_levels: int,
+    min_minutes_to_close: float,
+    enable_scaled_capacity: bool,
+) -> AlphaStrategyConfig:
+    """Build the live quoting profile. Scaled capacity stays off unless opted in."""
+    if enable_scaled_capacity:
+        cfg = AlphaStrategyConfig.scaled_capacity(account_equity)
+    else:
+        cfg = AlphaStrategyConfig()
+    return replace(
+        cfg,
+        include_rain=bool(include_rain),
+        enable_temp_favorite_buy=bool(
+            enable_temp_favorite_buy and cfg.enable_temp_favorite_buy
+        ),
+        ladder_levels=int(ladder_levels),
+        min_minutes_to_close=float(min_minutes_to_close),
+        bankroll_dollars=(
+            float(account_equity) if enable_scaled_capacity else cfg.bankroll_dollars
+        ),
+    )
 
 
 def evaluate_alpha_opportunity(
@@ -402,8 +533,50 @@ def evaluate_alpha_opportunity(
                 ):
                     candidates.append((ev / max(q_bid, 0.05), "bid", q_bid, f"{grp}_FAV_BUY"))
 
+    # 4. Optional rain favorite BUY YES for deeper books. Disabled on the $100 candidate.
+    if grp == "KXRAIN" and alpha_cfg.include_rain and alpha_cfg.enable_rain_buy_expansion and anti_buy:
+        q_bid = round(min(bid + 0.01, ask - 0.01), 2) if spread >= 0.019 else round(bid, 2)
+        if alpha_cfg.rain_buy_min_price <= q_bid <= alpha_cfg.rain_buy_max_price and q_bid < ask:
+            ev = net_ev_per_contract(
+                model_prob_yes=fair,
+                yes_price=q_bid,
+                side="bid",
+                contracts=1,
+                is_maker=True,
+                fee_type=fee_type,
+                fee_multiplier=fee_multiplier,
+            )
+            if ev >= alpha_cfg.rain_buy_min_fair_edge - 1e-9 and raw >= alpha_cfg.rain_buy_min_raw_prob - 1e-9:
+                candidates.append((ev / max(q_bid, 0.05), "bid", q_bid, "KXRAIN_BID_EXP"))
+
+    # 5. Optional mid-price temperature bids. Disabled on the $100 candidate.
+    if alpha_cfg.enable_temp_mid_buy and grp in ("KXHIGH", "KXLOWT") and anti_buy:
+        q_bid = round(min(bid + 0.01, ask - 0.01), 2) if spread >= 0.019 else round(bid, 2)
+        if alpha_cfg.temp_mid_min_price <= q_bid <= alpha_cfg.temp_mid_max_price and q_bid < ask:
+            ev = net_ev_per_contract(
+                model_prob_yes=fair,
+                yes_price=q_bid,
+                side="bid",
+                contracts=1,
+                is_maker=True,
+                fee_type=fee_type,
+                fee_multiplier=fee_multiplier,
+            )
+            if ev >= alpha_cfg.temp_mid_min_fair_edge - 1e-9 and raw >= alpha_cfg.temp_mid_min_raw - 1e-9:
+                candidates.append((ev / max(q_bid, 0.05), "bid", q_bid, f"{grp}_MID_BUY"))
+
     if not candidates:
-        return _skip(f"No qualifying live-informed alpha maker setup (fair={fair:.3f}, bk={bid:.2f}/{ask:.2f}).", fair, fair - mid)
+        guards: list[str] = []
+        if not anti_buy:
+            guards.append(f"anti_buy(md={buy_md:+.3f},imb={imb:+.2f})")
+        if not anti_sell:
+            guards.append(f"anti_sell(md={sell_md:+.3f},imb={imb:+.2f})")
+        extra = f" {' '.join(guards)}" if guards else ""
+        return _skip(
+            f"No qualifying live-informed alpha maker setup (fair={fair:.3f}, bk={bid:.2f}/{ask:.2f}{extra}).",
+            fair,
+            fair - mid,
+        )
 
     candidates.sort(key=lambda c: -c[0])
     _, side, limit_price, seg = candidates[0]
@@ -428,6 +601,13 @@ def evaluate_alpha_opportunity(
     rem_open = max(0.0, max_open_exposure_dollars - current_total_exposure)
     budget = min(rem_mkt, rem_reg, rem_open)
     qty = min(int(math.floor(budget / max(cost_pc, 0.01))), max_contracts_per_order)
+    displayed = yes_ask_size if side == "ask" else yes_bid_size
+    qty = apply_alpha_liquidity_clip(
+        qty,
+        displayed_size=displayed,
+        series_ticker=series_ticker,
+        alpha_cfg=alpha_cfg,
+    )
     if qty <= 0:
         return _skip(f"Sized to 0 under risk-tier caps (budget=${budget:.2f}, cost=${cost_pc:.2f}).", fair, win_p - cost_pc)
 
@@ -490,16 +670,41 @@ def compute_alpha_market_budget(
     cost_f = limit_price if side == "bid" else (1.0 - limit_price)
     fk = max(0.0, (win_p - cost_f) / max(1.0 - cost_f, 0.02))
 
-    if "FAV_BUY" in segment:
+    if "FAV_BUY" in segment or "MID_BUY" in segment:
         tier_cap = min(alpha_cfg.max_market_pct, alpha_cfg.fav_target_pct)
         pct = tier_cap
+        dollar_cap = alpha_cfg.fav_max_dollars
     elif grp == "KXRAIN":
         tier_cap = min(alpha_cfg.max_market_pct, alpha_cfg.rain_target_pct)
         pct = min(tier_cap, max(tier_cap * 0.70, 1.2 * fk))
+        dollar_cap = alpha_cfg.rain_max_dollars
     else:
         tier_cap = min(alpha_cfg.max_market_pct, alpha_cfg.temp_ask_max_pct)
         pct = min(tier_cap, alpha_cfg.temp_ask_kelly * fk)
-    return D(str(round(max(0.0, eff_bankroll * pct), 6)))
+        dollar_cap = alpha_cfg.temp_max_dollars
+    budget = max(0.0, eff_bankroll * pct)
+    if dollar_cap is not None:
+        budget = min(budget, float(dollar_cap))
+    return D(str(round(budget, 6)))
+
+
+def apply_alpha_liquidity_clip(
+    qty: int,
+    *,
+    displayed_size: float | None,
+    series_ticker: str,
+    alpha_cfg: AlphaStrategyConfig,
+) -> int:
+    """Cap contracts to a multiple of displayed size when liquidity clips are enabled."""
+    if qty <= 0:
+        return 0
+    grp = _series_group(series_ticker)
+    mult = alpha_cfg.rain_liquidity_clip_mult if grp == "KXRAIN" else alpha_cfg.liquidity_clip_mult
+    if mult is None:
+        return int(qty)
+    shown = 0.0 if displayed_size is None else max(0.0, float(displayed_size))
+    cap = max(int(alpha_cfg.min_liquidity_clip_contracts), int(math.floor(shown * float(mult))))
+    return max(0, min(int(qty), cap))
 
 
 def score_alpha_proposal(
@@ -522,6 +727,8 @@ def score_alpha_proposal(
         p_mult = alpha_cfg.fav_priority_mult
     elif grp == "KXRAIN":
         p_mult = alpha_cfg.rain_priority_mult
+    elif "MID_BUY" in segment:
+        p_mult = alpha_cfg.mid_priority_mult
     elif grp == "KXLOWT" and side == "ask":
         p_mult = alpha_cfg.lowt_ask_priority_mult
     else:
@@ -554,6 +761,7 @@ def simulate_alpha_tape_portfolio(
     mkt_filled_col: Counter[str] = Counter()
     mkt_resting: set[str] = set()
     mkt_done: set[str] = set()
+    mkt_last_fill_px: dict[str, tuple[str, float]] = {}
     pending: list[tuple[Any, ...]] = []
 
     all_days = list(calendar_days)
@@ -584,6 +792,7 @@ def simulate_alpha_tape_portfolio(
                 if mkt_filled_col[tk] <= D("1e-6"):
                     mkt_filled_col.pop(tk, None)
                     mkt_done.discard(tk)
+                    mkt_last_fill_px.pop(tk, None)
                 if won:
                     wins += 1
                 if day in daily:
@@ -682,6 +891,13 @@ def simulate_alpha_tape_portfolio(
                 continue
             if (not alpha_cfg.allow_partial_topup) and tk in mkt_done:
                 continue
+            if alpha_cfg.topup_require_non_worsening_price and tk in mkt_last_fill_px:
+                last_side, last_px = mkt_last_fill_px[tk]
+                if last_side == side:
+                    if side == "ask" and px1 + 1e-9 < last_px:
+                        continue
+                    if side == "bid" and px1 - 1e-9 > last_px:
+                        continue
             exp = min(ready + case.ttl, it["close_ts"] - int(alpha_cfg.min_minutes_to_close * 60))
             if not (ready < exp <= it["settle_ts"]):
                 continue
@@ -720,6 +936,12 @@ def simulate_alpha_tape_portfolio(
             for r_px, r_ahead, r_w in rungs:
                 cost_pc = D(str(r_px if side == "bid" else round(1.0 - r_px, 4))) + D(case.cost_cents) / D(100)
                 qty = int((mkt_budget * D(str(r_w))) // cost_pc)
+                qty = apply_alpha_liquidity_clip(
+                    qty,
+                    displayed_size=top_sz,
+                    series_ticker=it["series_ticker"],
+                    alpha_cfg=alpha_cfg,
+                )
                 if qty <= 0:
                     continue
                 any_sent = True
@@ -764,6 +986,7 @@ def simulate_alpha_tape_portfolio(
                 total_contracts += total_fq
                 total_collateral += total_fcol
                 mkt_filled_col[tk] += total_fcol
+                mkt_last_fill_px[tk] = (side, float(px1))
                 if not alpha_cfg.allow_partial_topup:
                     mkt_done.add(tk)
             seq += 1

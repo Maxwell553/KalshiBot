@@ -618,8 +618,9 @@ def test_reproduces_austin_auto_exit_one_fill_ahead_lag(tmp_path, monkeypatch):
     with _configure_austin_demo_trader(tmp_path, monkeypatch, exchange=exchange, max_contracts_per_order=1) as trader:
         exchange.seed_short_entry(trader.storage, contracts=2)
 
-        # Negative control reproduces the old pipeline with the new hook disabled.
+        # Negative control reproduces the old pipeline with the new hooks disabled.
         monkeypatch.setattr(trader, '_reconcile_submission', lambda ack: None)
+        monkeypatch.setattr(trader, '_confirmed_ioc_exit_should_abort_before_reconcile', lambda: True)
         # Cycle 1: Austin auto-exit #1 fills immediately (-2 -> -1), returns without post-submit reconcile
         c1 = trader.run_cycle()
         assert c1.orders_submitted == 1
