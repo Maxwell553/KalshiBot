@@ -528,22 +528,32 @@ class LiveTrader(DemoTrader):
         wakeup = self._fill_wakeup
         deadline = time.monotonic() + delay
         last_check = time.monotonic()
+        retry_pending = retry_used = False
         sync_at = publish_at = 0.
         backoff = 3.
         if health:
             health.state["next_scan"] = time.time() + delay
         while not self._stop_requested and (now := time.monotonic()) < deadline:
             if wakeup:
-                interval = 60 if wakeup.online.is_set() else 15
+                # Keep the signed connection usable inside its 60s idle lifetime.
+                interval = 55 if wakeup.online.is_set() and not retry_pending else 15
                 if now - last_check >= interval and not wakeup.pending and deadline - now > 10:
+                    retry_pending = False
                     try:
                         # Cover silent stream loss. This page can only trigger a full read.
                         for row in self.demo_client.get_fills(limit=100, paginate=False):
                             wakeup.notify(row)
                     except Exception as exc:
+                        # Expedite one transport failure per idle period. The next
+                        # poll still uses the shared budget and yields to a scan.
+                        if (wakeup.online.is_set() and not retry_used
+                                and isinstance(exc, (httpx.TimeoutException, httpx.NetworkError,
+                                                     httpx.RemoteProtocolError))):
+                            retry_pending = retry_used = True
                         logger.warning("Fill fallback unavailable (%s)", type(exc).__name__)
                     last_check = time.monotonic()
                 if wakeup.pending and now >= sync_at and not self._stop_requested:
+                    retry_pending = False
                     health.publish("syncing", pending=True, fill_stream=wakeup.online.is_set())
                     try:
                         *_, count, _ = self._reconcile_account()

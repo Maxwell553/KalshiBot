@@ -379,3 +379,66 @@ def test_racing_working_and_historical_reads(account, monkeypatch, case):
         assert t._account_session is None
     client.create_order.assert_not_called()
     client.cancel_order.assert_not_called()
+
+
+@pytest.mark.parametrize("fault, delay, expected", [
+    (None, 155, [55, 110]),
+    ("transport", 155, [55, 70, 125]),
+    ("transport", 80, [55]),
+    ("budget", 155, [55, 110]),
+    ("http", 155, [55, 110]),
+    ("stop", 155, [55]),
+    ("offline", 61, [15, 30, 45]),
+])
+def test_fill_checks_before_idle_expiry_and_one_early_retry(account, monkeypatch, fault, delay, expected):
+    t, *_ = account
+    t._fill_wakeup = w = FillWakeup()
+    if fault != "offline":
+        w.online.set()
+    clock = Clock()
+    monkeypatch.setattr(live_trader, "time", clock)
+    times = []
+
+    def poll(**kwargs):
+        assert kwargs == dict(limit=100, paginate=False)
+        times.append(clock.now - 1000)
+        if fault == "stop":
+            t._stop_requested = True
+        if fault in ("stop", "transport"):
+            raise httpx.ConnectTimeout("cold connection")
+        if fault == "budget":
+            raise TimeoutError("read deferred")
+        if fault == "http":
+            raise httpx.HTTPStatusError("busy", request=httpx.Request("GET", "https://example.invalid"),
+                                        response=httpx.Response(429))
+        return []
+
+    t.demo_client.get_fills.side_effect = poll
+    LiveTrader._wait_for_scan(t, delay, ExecutionHealth(t.settings.db_path))
+    assert times == expected
+    t.demo_client.get_balance.assert_not_called()
+    t.demo_client.create_order.assert_not_called()
+    t.demo_client.cancel_order.assert_not_called()
+
+
+def test_fill_notification_preempts_early_poll(account, monkeypatch):
+    t, row, *_ = account
+    partial(t, row)
+    t._fill_wakeup = w = FillWakeup()
+    w.online.set()
+    clock = Clock()
+    monkeypatch.setattr(live_trader, "time", clock)
+    reads = []
+
+    def poll(**kwargs):
+        reads.append((clock.now - 1000, kwargs.get("paginate", True)))
+        if not reads[-1][1]:
+            w.notify(dict(order_id="o", trade_id="f"))
+            raise httpx.ConnectTimeout("timeout while hint arrived")
+        return t.demo_client.get_fills.return_value
+
+    t.demo_client.get_fills.side_effect = poll
+    LiveTrader._wait_for_scan(t, 100, ExecutionHealth(t.settings.db_path))
+    assert reads == [(55, False), (55, True)]
+    assert not w.pending and order(t) == ("canceled", .25, 0)
+    t.demo_client.create_order.assert_not_called()
