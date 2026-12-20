@@ -242,3 +242,28 @@ def test_temperature_added_to_five_minute_report_is_not_backdated(trader, monkey
     after = NOW + timedelta(seconds=1)
     assert trader._get_latest_station_obs_age_minutes("KDFW", after) == pytest.approx(10 + 1/60)
     assert db.conn.execute("SELECT count(*) FROM nws_observation_revisions").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("close", [None, "invalid", iso(NOW + timedelta(minutes=30))])
+def test_passive_exit_cannot_override_unsafe_market_deadline(trader, close):
+    trader._live_close_by_ticker[TICKER] = close
+    with pytest.raises(SafetyViolationError, match="closing order deadline"):
+        trader._submit_order_idempotent(ticker=TICKER, cycle_bucket="test-passivetp", post_only=True,
+                                        expiration_time=int(NOW.timestamp()) + 3600)
+    trader.dispatch.assert_not_called()
+
+
+def test_passive_exit_preserves_shorter_market_cutoff(trader):
+    trader._observe_market_close(TICKER, iso(NOW + timedelta(minutes=30, seconds=20)))
+    trader._submit_order_idempotent(ticker=TICKER, cycle_bucket="test-passivetp", post_only=True,
+                                    expiration_time=int(NOW.timestamp()) + 3600)
+    assert trader.dispatch.call_args.kwargs["expiration_time"] == int(NOW.timestamp()) + 20
+
+
+def test_explicit_gtc_has_a_deadline_even_without_post_only(trader):
+    trader._submit_order_idempotent(ticker="KXRAIN-TEST", post_only=False,
+                                    time_in_force="immediate_or_cancel", reduce_only=True)
+    assert "expiration_time" not in trader.dispatch.call_args.kwargs
+    with pytest.raises(SafetyViolationError, match="opening order deadline"):
+        trader._submit_order_idempotent(ticker="UNKNOWN", post_only=False, time_in_force="good_till_canceled")
+    assert trader.dispatch.call_count == 1

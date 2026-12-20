@@ -317,6 +317,7 @@ class DemoTrader:
         self._stream_required = settings.strategy.enable_ws_toxic_guard
         if self.demo_client is not None:
             self.demo_client.before_opening_dispatch = self._check_opening_dispatch
+            self.demo_client.stop_requested = lambda: self._stop_requested
             if self._stream_required:
                 self._init_ws_supervisor()
 
@@ -675,6 +676,8 @@ class DemoTrader:
         Prevents double-submission if the process crashes or a network timeout occurs mid-POST.
         """
         assert self.demo_client is not None
+        if getattr(self, "_stop_requested", False):
+            raise SafetyViolationError("Shutdown requested before order submission")
         coid = self.storage.make_deterministic_client_order_id(
             trading_env=self._trading_env,
             market_ticker=ticker,
@@ -1939,14 +1942,7 @@ class DemoTrader:
             age_m = _order_age_minutes(o.get("created_time"), now)
             mins_left = minutes_until_close(market_close_by_ticker.get(tk), now=now)
 
-            rem = parse_float(o.get("remaining_count_fp") or o.get("remaining_count")) or 0.0
-            action = str(o.get("action") or "").lower()
-            side = str(o.get("side") or "bid").lower()
-            is_sell_yes = (action == "sell") or (side == "ask")
-            pos_qty = pos_qty_by_ticker.get(tk, 0.0)
-            is_closing_order = (pos_qty > 0 and is_sell_yes and rem <= pos_qty + 1e-6) or (
-                pos_qty < 0 and (not is_sell_yes) and rem <= abs(pos_qty) + 1e-6
-            )
+            is_closing_order = self._resting_exit(o, pos_qty_by_ticker.get(tk, 0.0))
 
             cancel_reason: str | None = None
             if mins_left is not None and mins_left < cfg.min_minutes_to_close:
@@ -1963,7 +1959,7 @@ class DemoTrader:
                             "order_id": oid,
                             "client_order_id": o.get("client_order_id"),
                             "market_ticker": tk,
-                            "side": str(o.get("book_side") or o.get("side") or "bid"),
+                            "side": self._markout_side(o) or str(o.get("side") or "bid"),
                             "price": parse_float(o.get("yes_price_dollars") or o.get("price")) or 0.0,
                             "count": parse_float(o.get("initial_count_fp") or o.get("count")) or 0.0,
                             "fill_count": parse_float(o.get("fill_count_fp") or o.get("fill_count")) or 0.0,
@@ -2301,7 +2297,28 @@ class DemoTrader:
         position) are still opening/adding orders that consume collateral and require toxic/stale hygiene.
         """
         side = str(order_side or "").lower()
-        return (pos_qty >= 1.0 and side == "ask") or (pos_qty <= -1.0 and side == "bid")
+        return (pos_qty > 0 and side == "ask") or (pos_qty < 0 and side == "bid")
+
+    @classmethod
+    def _resting_exit(cls, order: dict[str, Any], pos_qty: float) -> bool:
+        """Only exempt the order from opening checks when the full remainder offsets inventory."""
+        side = cls._markout_side(order)
+        remaining = parse_float(order.get("remaining_count_fp", order.get("remaining_count")))
+        return (side is not None and cls._is_closing_order_for_position(side, pos_qty)
+                and remaining is not None and 0 < remaining <= abs(pos_qty) + 1e-6)
+
+    @staticmethod
+    def _excess_exit_ids(closes: list[dict[str, Any]], qty: float) -> set[str]:
+        """Earlier resting quotes claim inventory first. Do not exempt a net reversal."""
+        room = abs(qty)
+        excess = set()
+        for order in sorted(closes, key=lambda o: (str(o.get("created_time") or ""), str(o["order_id"]))):
+            rem = parse_float(order.get("remaining_count_fp", order.get("remaining_count")))
+            if rem is None or not 0 < rem <= room + 1e-6:
+                excess.add(order["order_id"])
+            else:
+                room -= rem
+        return excess
 
     @staticmethod
     def _release_canceled_resting_exposure(
@@ -3616,8 +3633,9 @@ class DemoTrader:
                 existing_closes = [
                     ro
                     for ro in all_resting_for_tk
-                    if str(ro.get("book_side") or ro.get("side") or "").lower() == tp_side
+                    if self._markout_side(ro) == tp_side
                 ]
+                excess_exits = self._excess_exit_ids(existing_closes, qty)
                 tp_expiry = _passive_exit_expiry(
                     close_by_ticker.get(tk), self.settings.strategy.min_minutes_to_close
                 )
@@ -3799,7 +3817,7 @@ class DemoTrader:
                     # Hold can sit between salvage and take-profit while the book
                     # walks away from an old close. Live SFO T60 canceled 5 @ 0.89
                     # at 22:46Z and then left the remaining YES unquoted.
-                    keepable_dead_zone_close = bool(existing_closes) and all(
+                    keepable_dead_zone_close = bool(existing_closes) and not excess_exits and all(
                         (
                             (parse_float(ro.get("remaining_count_fp") or ro.get("remaining_count")) or 0.0)
                             <= abs(qty) + 1e-6
@@ -3875,7 +3893,7 @@ class DemoTrader:
                             qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.15
                         )
 
-                if (not tp_mode) and existing_closes:
+                if (not tp_mode) and existing_closes and not excess_exits:
                     keep_dead_zone = True
                     for ro in existing_closes:
                         ro_px = parse_float(ro.get("yes_price_dollars") or ro.get("price"))
@@ -3916,7 +3934,7 @@ class DemoTrader:
                     roid = str(ro.get("order_id") or "")
                     ro_px = parse_float(ro.get("yes_price_dollars") or ro.get("price"))
                     ro_rem = parse_float(ro.get("remaining_count_fp") or ro.get("remaining_count")) or 0.0
-                    stale_or_bad = (not valid_tp_keep) or (ro_px is None) or (ro_rem > abs(qty) + 1e-6)
+                    stale_or_bad = not valid_tp_keep or ro_px is None or roid in excess_exits
                     if (
                         not stale_or_bad
                         and ro_px is not None
@@ -4076,7 +4094,7 @@ class DemoTrader:
                     else:
                         qty = safe_qty
                         had_resting_order = any(
-                            str(ro.get("book_side") or ro.get("side") or "").lower() == tp_side
+                            self._markout_side(ro) == tp_side
                             for ro in resting_by_ticker.get(tk, [])
                         )
 
@@ -4163,8 +4181,8 @@ class DemoTrader:
                             ro_b
                             for ro_b in active_resting
                             if ro_b.get("order_id")
-                            and not self._is_closing_order_for_position(
-                                str(ro_b.get("book_side") or ro_b.get("side") or ""),
+                            and not self._resting_exit(
+                                ro_b,
                                 pos_qty_b.get(str(ro_b.get("ticker") or ro_b.get("market_ticker") or ""), 0.0),
                             )
                         ]
@@ -4399,12 +4417,12 @@ class DemoTrader:
             for ro in list(active_resting):
                 rtk = str(ro.get("ticker") or ro.get("market_ticker") or "")
                 roid = str(ro.get("order_id") or "")
-                ro_side = str(ro.get("book_side") or ro.get("side") or "").lower()
+                ro_side = self._markout_side(ro)
                 if (
                     not rtk
                     or not roid
                     or ro_side not in ("bid", "ask")
-                    or self._is_closing_order_for_position(ro_side, pos_qty_by_ticker_live.get(rtk, 0.0))
+                    or self._resting_exit(ro, pos_qty_by_ticker_live.get(rtk, 0.0))
                 ):
                     continue
                 ro_px = parse_float(ro.get("yes_price_dollars") or ro.get("price"))
@@ -4489,8 +4507,7 @@ class DemoTrader:
         reclaimable_maker_exposure = 0.0
         for ro in active_resting:
             rtk = str(ro.get("ticker") or ro.get("market_ticker") or "")
-            ro_side = str(ro.get("book_side") or ro.get("side") or "").lower()
-            if not rtk or self._is_closing_order_for_position(ro_side, pos_qty_by_ticker_live.get(rtk, 0.0)):
+            if not rtk or self._resting_exit(ro, pos_qty_by_ticker_live.get(rtk, 0.0)):
                 continue
             r_exp = resting_principal(ro)
             r_reg = _ticker_region(rtk)
@@ -4811,8 +4828,8 @@ class DemoTrader:
         current_resting_count = sum(
             1
             for ro in active_resting
-            if not self._is_closing_order_for_position(
-                str(ro.get("book_side") or ro.get("side") or ""),
+            if not self._resting_exit(
+                ro,
                 pos_qty_by_ticker_live.get(str(ro.get("ticker") or ro.get("market_ticker") or ""), 0.0),
             )
         )

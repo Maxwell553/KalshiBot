@@ -989,11 +989,25 @@ class WeatherStorage:
                     fetched_at = excluded.fetched_at,
                     temp_c = excluded.temp_c,
                     temp_f = excluded.temp_f,
+                    dewpoint_c = excluded.dewpoint_c,
+                    precip_last_hour_mm = excluded.precip_last_hour_mm,
+                    precip_6h_mm = excluded.precip_6h_mm,
+                    wind_speed_kmh = excluded.wind_speed_kmh,
                     raw_text = excluded.raw_text
                 -- Repeat polls must not erase when these values became known.
                 -- A correction, including a revised remark, gets its own later time.
                 -- A bulk cache must never roll back a correction from a direct source.
-                WHERE ? = 0 AND (
+                -- A whole-degree fallback yields to a precise aviation remark,
+                -- or valid direct weather evidence. Replace the whole payload
+                -- so retained rain cannot invalidate the new temperature receipt.
+                WHERE (nws_observations.raw_text = 'MADIS ASOS TEMP'
+                    AND excluded.temp_f BETWEEN -55 AND 135
+                    AND (excluded.raw_text LIKE '%RMK%' OR (? = 0 AND (
+                        excluded.temp_f IS NOT nws_observations.temp_f
+                        OR excluded.precip_last_hour_mm IS NOT NULL
+                        OR (length(trim(excluded.raw_text)) > 0
+                            AND excluded.raw_text IS NOT nws_observations.raw_text)))))
+                OR (? = 0 AND (
                     (excluded.raw_text LIKE '%RMK%' AND (
                         excluded.raw_text IS NOT nws_observations.raw_text OR
                         (excluded.temp_c IS NOT NULL AND excluded.temp_c IS NOT nws_observations.temp_c) OR
@@ -1006,9 +1020,9 @@ class WeatherStorage:
                         AND excluded.raw_text IS nws_observations.raw_text
                         AND excluded.precip_last_hour_mm IS nws_observations.precip_last_hour_mm
                     )
-                )
+                ))
                 """,
-                (row + (int(new_times_only),) for row in rows),
+                (row + (int(new_times_only),) * 2 for row in rows),
             )
             # A matching new poll can corroborate a legacy value only from now on.
             # Do not certify a retained field absent from the incoming payload.

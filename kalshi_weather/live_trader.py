@@ -310,7 +310,9 @@ class LiveTrader(DemoTrader):
             ttl_sec = min(LIMITS.ttl_seconds, int(cfg.stale_order_minutes * 60))
         close_cutoff = int(close_dt.timestamp()) - int(cfg.min_minutes_to_close * 60)
         expiry = min(now_ts + ttl_sec, close_cutoff)
-        return expiry if expiry > now_ts + 30 else None
+        # Passive exits already use the five-second minimum in _passive_exit_expiry.
+        margin = 5 if self._full_strategy and is_closing else 30
+        return expiry if expiry > now_ts + margin else None
 
     def _submit_order_idempotent(self, **kwargs: Any) -> dict[str, Any]:
         if self.dry_run:
@@ -318,13 +320,16 @@ class LiveTrader(DemoTrader):
         self._assert_execution_environment()
         tk = kwargs.get("ticker")
         if self._full_strategy:
-            if kwargs.get("post_only", True) and kwargs.get("time_in_force") in (None, "good_till_canceled"):
+            tif = kwargs.get("time_in_force")
+            if tif == "good_till_canceled" or (tif is None and kwargs.get("post_only", True)):
                 is_closing = bool(kwargs.get("reduce_only", False)) or str(
                     kwargs.get("cycle_bucket") or ""
                 ).endswith("-passivetp")
                 expiry = self._compute_deadman_expiry(tk, is_closing=is_closing)
                 requested = kwargs.get("expiration_time")
-                if expiry is not None and type(requested) is int:
+                if requested is not None and type(requested) is not int:
+                    raise SafetyViolationError("Invalid requested order deadline")
+                if expiry is not None and requested is not None:
                     expiry = min(expiry, requested)
                 if not is_closing:
                     if expiry is None:
@@ -338,8 +343,9 @@ class LiveTrader(DemoTrader):
                         return super()._submit_order_idempotent(**kwargs)
                     finally:
                         _opening_deadline.reset(token)
-                if expiry is not None:
-                    kwargs["expiration_time"] = expiry
+                if expiry is None or expiry <= time.time() + 5:
+                    raise SafetyViolationError("Missing or unsafe live closing order deadline")
+                kwargs["expiration_time"] = expiry
             return super()._submit_order_idempotent(**kwargs)
         launch_review.require_order_scope(
             side=kwargs.get("side"), price=kwargs.get("yes_price"), contracts=kwargs.get("contracts"),

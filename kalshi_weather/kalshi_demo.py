@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass
@@ -43,7 +44,6 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
 from kalshi_weather import order_receipts
 from kalshi_weather.stations import is_celsius_contract
-from kalshi_weather.kalshi_public import parse_float
 from kalshi_weather.safety import (
     OrderSafetyContext,
     SafetyGuard,
@@ -107,6 +107,7 @@ class KalshiDemoClient:
     """Authenticated Kalshi DEMO V2 client with hard demo-host and safety-limit enforcement."""
 
     before_opening_dispatch: Callable[[str], None] | None = None
+    stop_requested: Callable[[], bool] | None = None
 
     def __init__(
         self,
@@ -238,6 +239,10 @@ class KalshiDemoClient:
             if self.base_url != base:
                 raise SafetyViolationError("Trading endpoint changed during dispatch")
             self.safety_guard.assert_venue(base)
+            # A graceful stop may arrive during signing, pacing or a status read.
+            # Keep DELETE and reconciliation available while draining.
+            if m_up == "POST" and self.stop_requested is not None and self.stop_requested():
+                raise SafetyViolationError("Shutdown requested before order dispatch")
             resp = self._client.request(
                 m_up,
                 url,
@@ -254,11 +259,11 @@ class KalshiDemoClient:
                     resp.raise_for_status()
             retry_codes = (429, 502, 504) if m_up in ("GET", "DELETE") else (429,)
             if resp.status_code in retry_codes and attempt < max_attempts:
-                retry_after = resp.headers.get("Retry-After")
-                try:
-                    wait_s = min(max(float(retry_after), 0.5), 10.0) if retry_after else 1.5 * attempt
-                except ValueError:
-                    wait_s = 1.5 * attempt
+                wait_s = retry_delay(resp.headers, 1.5 * attempt)
+                # A long server hold exceeds this request's retry budget.
+                # Surface the failure instead of sending an early retry.
+                if wait_s > 10:
+                    resp.raise_for_status()
                 logger.warning(
                     "Kalshi %s %s returned %d; retrying in %.1fs (%d/%d)",
                     m_up,
@@ -272,17 +277,13 @@ class KalshiDemoClient:
                 continue
             break
         assert resp is not None
-        if resp.status_code >= 400:
-            # Log status & error code without ever logging auth headers
-            logger.error(
-                "Kalshi %s %s failed (%d): %s",
-                m_up,
-                endpoint_path,
-                resp.status_code,
-                resp.text[:400],
-            )
+        if not 200 <= resp.status_code < 300:
+            logger.error("Kalshi %s %s failed (%d)", m_up, endpoint_path, resp.status_code)
             resp.raise_for_status()
-        return dict(resp.json())
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("Expected an object from the authenticated API")
+        return data
 
     # ------------------------------------------------------------------
     # Portfolio Reads (with full cursor pagination)
@@ -339,17 +340,25 @@ class KalshiDemoClient:
             "/portfolio/balance",
             params={"subaccount": subaccount},
         )
-        bal = parse_float(data.get("balance_dollars"))
-        if bal is None and data.get("balance") is not None:
-            bal = float(data["balance"]) / 100.0
-        pv = parse_float(data.get("portfolio_value_dollars"))
-        if pv is None and data.get("portfolio_value") is not None:
-            pv = float(data["portfolio_value"]) / 100.0
-        if bal is None:
-            raise RuntimeError(f"Malformed /portfolio/balance payload (missing balance): {data!r}")
+
+        def dollars(name: str) -> float:
+            # Prefer the precise field. Never coerce an invalid position mark
+            # into zero or silently fall back to a deprecated rounded amount.
+            key = name + "_dollars"
+            raw = data[key] if key in data else data.get(name)
+            try:
+                if isinstance(raw, bool) or (key not in data and type(raw) is not int):
+                    raise ValueError
+                amount = float(raw) if key in data else raw / 100.0
+                if not math.isfinite(amount):
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                raise RuntimeError(f"Malformed /portfolio/balance field: {name}") from None
+            return amount
+
         return DemoBalance(
-            balance_dollars=bal,
-            portfolio_value_dollars=pv or 0.0,
+            balance_dollars=dollars("balance"),
+            portfolio_value_dollars=dollars("portfolio_value"),
             updated_ts=data.get("updated_ts"),
         )
 
@@ -530,7 +539,8 @@ class KalshiDemoClient:
         if expiration_time is not None:
             if (tif != "good_till_canceled" or type(expiration_time) is not int
                     or expiration_time <= time.time()):
-                raise ValueError("An expiring order requires GTC and a future Unix timestamp")
+                # A proven local rejection must not strand a pending intent.
+                raise SafetyViolationError("An expiring order requires GTC and a future Unix timestamp")
             body["expiration_time"] = expiration_time
 
         resp = self._request_json("POST", "/portfolio/events/orders", json_body=body, write_ctx=safety_ctx)
