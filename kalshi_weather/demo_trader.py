@@ -1061,16 +1061,35 @@ class DemoTrader:
             waiting = order_transitions.awaiting_account(self.storage.conn, self._trading_env)
             recovering = any(not i["post_only"] for i in
                              self.storage.get_pending_order_intents(trading_env=self._trading_env))
-            session, started, bal, positions, resting_orders, fills_raw, settlements_raw = self._read_account_snapshot()
-            if not isinstance(positions, list) or not isinstance(resting_orders, list) or not isinstance(fills_raw, list) or not isinstance(settlements_raw, list):
-                raise RuntimeError("Reconciliation returned non-list payload.")
-            fills_raw = order_transitions.fill_history(
-                self.demo_client, self.storage.conn, self._trading_env, fills_raw)
-            # The isolated pilot returns its own validated, stricter history.
-            all_recent_orders = self._validate_account_rows(positions, resting_orders, fills_raw, settlements_raw)
-            if all_recent_orders is None:
-                all_recent_orders = order_transitions.check_account(self.demo_client, self.storage.conn,
-                    self._trading_env, resting_orders, fills_raw, positions, settlements_raw)
+            # The working list and history are separate GETs. During a known
+            # fill they can straddle the transition. Discard the entire sample
+            # before any writes, retaining the original stream and cash fences.
+            for attempt in range(2):
+                session, started, bal, positions, resting_orders, fills_raw, settlements_raw = self._read_account_snapshot()
+                if not all(isinstance(rows, list) for rows in
+                           (positions, resting_orders, fills_raw, settlements_raw)):
+                    raise RuntimeError("Reconciliation returned non-list payload.")
+                fills_raw = order_transitions.fill_history(
+                    self.demo_client, self.storage.conn, self._trading_env, fills_raw)
+                # The isolated pilot returns its own validated, stricter history.
+                all_recent_orders = self._validate_account_rows(positions, resting_orders, fills_raw, settlements_raw)
+                if all_recent_orders is not None:
+                    break
+                try:
+                    all_recent_orders = order_transitions.check_account(
+                        self.demo_client, self.storage.conn, self._trading_env,
+                        resting_orders, fills_raw, positions, settlements_raw)
+                    break
+                except order_transitions.WorkingOrderMismatch as exc:
+                    if (attempt or not getattr(self, "_full_strategy", False) or not wakeup
+                            or not wakeup.covers(exc.order_ids) or self._stop_requested
+                            or time.monotonic() - started[0] >= 25 or time.time() - started[1] >= 25):
+                        raise
+                    logger.warning("Working orders and history differ during a pending fill. "
+                                   "Discarding snapshot and repeating all account reads once.")
+                    time.sleep(.5)
+                    if self._stop_requested:
+                        raise
             if waiting or recovering:
                 after = self.demo_client.get_balance(subaccount=0)
                 order_transitions.confirm_cash(self.storage.conn, self._trading_env, waiting,

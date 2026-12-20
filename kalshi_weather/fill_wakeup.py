@@ -30,6 +30,11 @@ class FillWakeup:
         with self._lock:
             return self._gap != self._checked or bool(self._pending)
 
+    def covers(self, order_ids):
+        """A pending hint may justify a fresh read, never an account update."""
+        with self._lock:
+            return bool(order_ids) and order_ids <= {oid for oid, _ in self._pending}
+
     def begin(self):
         with self._lock:
             return self._gap

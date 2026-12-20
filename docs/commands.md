@@ -53,7 +53,7 @@ For an isolated rehearsal, use [simulation](simulation.md). A dry run can still 
 
 ### Live execution health
 
-The full production loop listens for private fills independently of the optional depth guard. A fill or a gap in that stream blocks new submissions until a complete account read verifies the evidence. The trading thread handles reconciliation between scans and checks for missed notifications every minute, or every 15 seconds while disconnected. These checks cannot submit orders. An interrupted connection can be warmed before a new account snapshot. Opening orders still require fresh exchange status within two seconds.
+The full production loop listens for private fills independently of the optional depth guard. A fill or a gap in that stream blocks new submissions until a complete account read verifies the evidence. The trading thread handles reconciliation between scans and checks for missed notifications every minute, or every 15 seconds while disconnected. These checks cannot submit orders. If the working order list and history disagree only on orders with pending fill notifications, the full trader discards the snapshot and repeats all account reads once after half a second. A persistent disagreement keeps submissions blocked. An interrupted connection can be warmed before a new account snapshot. Opening orders still require fresh exchange status within two seconds.
 
 A scan interrupted by a network failure or fill update can retry after 15 seconds without waiting for the normal three-minute interval. Repeated interruptions back off to 30, 60 and 120 seconds, bounded by the configured interval. A retry starts from current inputs. It never repeats an order request. Normal scans that find no trade keep their regular cadence.
 

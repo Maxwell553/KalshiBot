@@ -312,3 +312,70 @@ def test_gateway_failure_can_warm_only_before_a_new_read(bot, code):
     assert c.recover_connection()
     assert old is not c.trading_session
     c._client.request.assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "caught_up", "lagging_history", "another_fill", "persistent", "missing_position",
+    "unrelated", "multiple", "gap_only", "stop", "stop_during_wait", "disabled", "fees",
+])
+def test_racing_working_and_historical_reads(account, monkeypatch, case):
+    from kalshi_weather import demo_trader
+
+    t, row, history, working = account
+    t._full_strategy = case != "disabled"
+    t._stop_requested = case == "stop"
+    t._fill_wakeup = w = FillWakeup()
+    if case == "gap_only":
+        w.event(dict(type="subscribed", msg=dict(sid=1, channel="fill")))
+    else:
+        w.notify(dict(order_id="other" if case == "unrelated" else "o", trade_id="f"))
+    partial(t, row)
+    client = t.demo_client
+    old = dict(row, status="resting", remaining_count_fp="1", fill_count_fp="0")
+    if case == "lagging_history":
+        history[:] = [old]
+    elif case == "fees":
+        row["maker_fees_dollars"] = "1"
+    else:
+        working.append(old)
+    if case == "multiple":
+        working.append(dict(old, order_id="other"))
+    if case == "caught_up":
+        client.get_positions.side_effect = [[], client.get_positions.return_value]
+        client.get_fills.side_effect = [[], client.get_fills.return_value]
+    clock = Clock()
+    monkeypatch.setattr(demo_trader, "time", clock)
+    sleeps = []
+
+    def wait(seconds):
+        sleeps.append(seconds)
+        assert order(t) == ("resting", 0, 1)
+        assert not t.storage.conn.execute("SELECT 1 FROM demo_fills").fetchall()
+        assert t._account_session is None and w.pending
+        if case == "stop_during_wait":
+            t._stop_requested = True
+        if case == "another_fill":
+            w.notify(dict(order_id="other", trade_id="f2"))
+        if case == "missing_position":
+            client.get_positions.return_value = []
+        if case != "persistent":
+            working.clear()
+            history[:] = [row]
+
+    clock.sleep = wait
+    t._reconcile_account()
+    resolved = case in ("caught_up", "lagging_history", "another_fill")
+    retry = resolved or case in ("persistent", "missing_position")
+    assert sleeps == ([.5] if retry or case == "stop_during_wait" else [])
+    for read in (client.is_trading_active, client.get_balance, client.get_positions,
+                 client.get_fills, client.get_settlements):
+        assert read.call_count == 1 + int(retry)
+    assert client.list_orders.call_count == 2 * (1 + int(retry))
+    assert t._last_reconciliation_ok == resolved
+    assert order(t) == (("canceled", .25, 0) if resolved else ("resting", 0, 1))
+    assert t.storage.conn.execute("SELECT COUNT(*) FROM demo_fills").fetchone()[0] == int(resolved)
+    assert w.pending == (not resolved or case == "another_fill")
+    if w.pending:
+        assert t._account_session is None
+    client.create_order.assert_not_called()
+    client.cancel_order.assert_not_called()

@@ -10,6 +10,14 @@ from .order_receipts import quantity, UncertainOrder
 from .order_changes import effective
 
 
+class WorkingOrderMismatch(UncertainOrder):
+    """Working and historical views disagree on the resting order IDs."""
+
+    def __init__(self, order_ids):
+        super().__init__("Working order list and history disagree")
+        self.order_ids = frozenset(order_ids)
+
+
 def require(ok, reason):
     if not ok:
         raise UncertainOrder(reason)
@@ -115,8 +123,9 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
     pending = keyed(db.execute("SELECT * FROM order_intents WHERE trading_env=? AND state='PENDING'",
                                (env,)), "client_order_id")
     remote, active = keyed(orders, "order_id"), keyed(working, "order_id")
-    require(active.keys() == {k for k,v in remote.items() if v["status"] == "resting"},
-            "Working order list and history disagree")
+    different = active.keys() ^ {k for k, v in remote.items() if v["status"] == "resting"}
+    if different:
+        raise WorkingOrderMismatch(different)
     paid = keyed(settlements, "ticker")
     settled_before = keyed(db.execute(
         "SELECT * FROM demo_settlements WHERE trading_env=?", (env,)), "market_ticker")
