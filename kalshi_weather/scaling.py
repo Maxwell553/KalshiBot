@@ -176,6 +176,13 @@ def classify_strategy_segment(
     return f"TAKER_{base}" if is_taker else base
 
 
+def alpha_feedback_groups(segment: str, price: float) -> tuple[str, ...]:
+    """Retain both legacy risk gates and pool the 55–96 cent alpha favorite range."""
+    if segment in ('TEMP_FAVORITE_BUY', 'TEMP_MID_BUY') and 0.55 <= price <= 0.96:
+        return segment, 'ALPHA_FAVORITE_BUY'
+    return (segment,)
+
+
 class MarkoutMonitor:
     """Tracks rolling post-fill markout and settlement PnL per segment to auto-protect edge at scale."""
 
@@ -313,12 +320,22 @@ class MarkoutMonitor:
             rec.settlement_pnl_pc = mark
         return len(pending)
 
+    def entry_throttle(self, segment, *, price, alpha, **kwargs):
+        groups = alpha_feedback_groups(segment, price) if alpha else (segment,)
+        if 'ALPHA_FAVORITE_BUY' in groups and segment != 'TEMP_FAVORITE_BUY':
+            # A halt on the historical favorite group must cover its lower-priced proposals too.
+            groups += ('TEMP_FAVORITE_BUY',)
+        return min((self.get_segment_throttle(group, **kwargs) for group in groups),
+                   key=lambda throttle: (throttle.size_multiplier, -throttle.extra_margin_dollars))
+
     def get_segment_throttle(
         self,
         segment: str,
         *,
         window: int = 50,
         exclude_fill_ids: set[str] | frozenset[str] | None = None,
+        include_fill_ids: set[str] | None = None,
+        loss_bounds: dict[tuple[str, int], float] | None = None,
         now: datetime | None = None,
         cooldown_probe_hours: float | None = None,
     ) -> SegmentThrottle:
@@ -327,12 +344,23 @@ class MarkoutMonitor:
             raise ValueError("Invalid feedback window")
         observed = []
         for r in self._records:
-            if r.segment != segment:
+            if r.segment != segment and not (
+                segment == 'ALPHA_FAVORITE_BUY'
+                and segment in alpha_feedback_groups(r.segment, r.fill_price)
+            ):
                 continue
             if exclude_fill_ids and r.fill_id and r.fill_id in exclude_fill_ids:
                 continue
-            v = next((x for x in (r.settlement_pnl_pc, r.markout_30m, r.markout_5m,
-                                   r.markout_1m, r.fill_book_markout) if x is not None), None)
+            if include_fill_ids is not None and r.fill_id not in include_fill_ids:
+                continue
+            v = r.settlement_pnl_pc
+            for minutes, mid in ((30, r.markout_30m), (5, r.markout_5m), (1, r.markout_1m)):
+                if v is not None:
+                    break
+                bound = loss_bounds.get((r.fill_id, minutes)) if loss_bounds else None
+                v = mid if mid is not None else bound
+            if v is None:
+                v = r.fill_book_markout
             if v is not None:
                 if not math.isfinite(v):
                     raise ValueError("Non-finite fill mark")

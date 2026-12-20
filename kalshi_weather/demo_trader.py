@@ -35,7 +35,7 @@ from kalshi_weather.weather_snapshot import WeatherSnapshot
 from kalshi_weather.collector import parse_event_target_date
 from kalshi_weather import order_receipts, order_transitions, post_submit_check
 from kalshi_weather.config import BotSettings
-from kalshi_weather import mirror_evidence, public_makers
+from kalshi_weather import maker_feedback, mirror_evidence, public_makers
 from kalshi_weather.fees import compute_fee, net_ev_per_contract
 from kalshi_weather.http_client import RateLimitedHttpClient
 from kalshi_weather.kalshi_demo import KalshiDemoClient
@@ -2919,6 +2919,16 @@ class DemoTrader:
             return False
         return True
 
+    def _observe_market_close(self, ticker: str, close: str | None) -> None:
+        """Live-mode hook for the current complete market response."""
+
+    @staticmethod
+    def _can_expand_close(*, qty, covered, unit_cost, max_contracts, room):
+        """Only sacrifice queue priority for a size refresh if a larger clip can fit."""
+        needed = int(covered) + 1
+        return (0 < unit_cost < 1 and needed <= min(int(abs(qty)), max_contracts)
+                and needed * unit_cost <= room + 1e-9)
+
     def _run_trading_cycle(self) -> DemoCycleSummary:
         self._assert_execution_environment()
         self.safety_guard.assert_venue(self.settings.trading_base_url)
@@ -2982,6 +2992,7 @@ class DemoTrader:
         demo_markets_by_series: dict[str, list[dict[str, Any]]] = {}
         demo_market_by_ticker: dict[str, dict[str, Any]] = {}
         quote_batches = []
+        one_sided = []
         close_by_ticker: dict[str, str | None] = {}
         for st in series_tickers:
             if is_celsius_contract(st) or st == "KXSNOW":
@@ -3000,14 +3011,21 @@ class DemoTrader:
             if mkts:
                 demo_markets_by_series[st] = mkts
                 mids = {}
+                bounds = {}
                 for m in mkts:
                     mtk = str(m["ticker"])
                     demo_market_by_ticker[mtk] = m
                     close_by_ticker[mtk] = m.get("close_time")
+                    if mtk.split("-", 1)[0] == st:
+                        self._observe_market_close(mtk, close_by_ticker[mtk])
                     bid = parse_float(m.get("yes_bid_dollars"))
                     ask = parse_float(m.get("yes_ask_dollars"))
                     if bid is not None and ask is not None and 0 < bid < ask < 1:
                         mids[mtk] = (bid + ask) / 2
+                    elif bid is not None and ask is not None and (bid == 0 or ask == 1):
+                        bounds[mtk] = (bid, ask)
+                if bounds:
+                    one_sided.append((started, received, bounds))
                 if mids:
                     quote_batches.append((started, received, mids))
 
@@ -3257,6 +3275,19 @@ class DemoTrader:
 
         # Update 1m/5m/30m & settlement markouts across all live fills and persist
         self._sync_markouts_and_persist(quote_batches=quote_batches)
+        try:
+            entry_ids, resting_entries = maker_feedback.opening_evidence(
+                self.storage.conn, self._trading_env
+            )
+            entries = [r for r in self.markout_monitor.records if r.fill_id in entry_ids]
+            maker_feedback.observe_bounds(self.storage.conn, self._trading_env, entries, one_sided)
+            loss_bounds = maker_feedback.load_bounds(self.storage.conn, self._trading_env, entries)
+        except (sqlite3.Error, TypeError, ValueError) as exc:
+            # Keep exits available even if feedback is unreadable. Never size as healthy on a DB failure.
+            logger.error("Maker entry feedback unavailable (%s)", type(exc).__name__)
+            entry_ids = None
+            resting_entries = {}
+            loss_bounds = {}
 
         # Precompute Real-World event-normalized shrunk posteriors BEFORE Step B so exits and entries
         # share a consistent probability model (preventing buy-on-shrunk / salvage-on-raw churn).
@@ -3896,6 +3927,7 @@ class DemoTrader:
                         not stale_or_bad
                         and tp_mode == "PASSIVE-SALVAGE"
                         and ro_px is not None
+                        and abs(ro_px - target_tp_yes) > 1e-9
                         and self._salvage_quote_is_behind_touch(
                             qty, ro_px, best_yes_bid, best_yes_ask
                         )
@@ -3905,6 +3937,7 @@ class DemoTrader:
                         not stale_or_bad
                         and tp_mode == "PASSIVE-TP-RW"
                         and ro_px is not None
+                        and abs(ro_px - target_tp_yes) > 1e-9
                         and self._tp_join_touch_if_behind(
                             qty=qty,
                             avg_cost=avg_cost,
@@ -3926,9 +3959,32 @@ class DemoTrader:
                             position_qty=qty,
                         )
                     ):
-                        # A cap-clipped take-profit can fill in part and leave the rest of
-                        # the position unquoted even after exposure headroom returns.
-                        stale_or_bad = True
+                        # A clipped close can otherwise be canceled and re-posted at
+                        # identical terms every cycle. This projection releases nothing.
+                        released = resting_principal(ro)
+                        region = _ticker_region(tk)
+                        room = min(
+                            self._single_market_exit_room(
+                                current_market_exposure=exposure_by_ticker[tk] - released,
+                                max_single_market_exposure=self.settings.safety.max_single_market_exposure_dollars,
+                            ),
+                            self.settings.strategy.max_region_exposure_dollars - exposure_by_region[region] + released,
+                            self.settings.strategy.max_dollars_per_trade,
+                            balance - self.settings.safety.min_cash_reserve_dollars,
+                            effective_max_exposure - total_exposure + released,
+                        )
+                        stale_or_bad = (
+                            valid_tp and not exit_sent and len(existing_closes) == 1
+                            and self._passive_exit_slot_available(
+                                tp_mode=tp_mode, passive_submitted_this_cycle=passive_submitted_this_cycle,
+                            )
+                            and hourly_orders_used < max(int(self.settings.safety.max_orders_per_hour * 0.55), 5)
+                            and self._can_expand_close(
+                                qty=qty, covered=covered_close_qty, room=room,
+                                unit_cost=target_tp_yes if tp_side == "bid" else 1 - target_tp_yes,
+                                max_contracts=self.settings.safety.max_contracts_per_order,
+                            )
+                        )
                     if (
                         not stale_or_bad
                         and self._closing_order_needs_deadman_refresh(ro, now)
@@ -4349,6 +4405,18 @@ class DemoTrader:
                 cur_ask = parse_float(mkt_cur.get("yes_ask_dollars"))
                 age_m = _order_age_minutes(ro.get("created_time"), now)
                 cancel_why = self._d0_opening_obs_stale_reason(rtk, now)
+                if (not cancel_why and ro_px is not None
+                        and resting_entries.get(roid) == (rtk, ro_side, ro_px)):
+                    segment = classify_strategy_segment(
+                        series_ticker=rtk.split("-", 1)[0], side=ro_side, limit_price=ro_px,
+                    )
+                    throttle = self.markout_monitor.entry_throttle(
+                        segment, price=ro_px, alpha=self.settings.strategy.enable_live_informed_alpha,
+                        include_fill_ids=entry_ids, loss_bounds=loss_bounds,
+                        now=now, cooldown_probe_hours=2.0,
+                    )
+                    if throttle.size_multiplier <= 0:
+                        cancel_why = f"Markout disabled opening segment {throttle.segment}"
                 if not cancel_why:
                     cancel_why = self._opening_order_stale_or_toxic_reason(
                         side=ro_side,
@@ -4931,6 +4999,11 @@ class DemoTrader:
                 item["shrunk_hold_val"] = p_shrunk_yes if item["is_yes"] else (1.0 - p_shrunk_yes)
 
         for p in actionable:
+            if p.is_maker and entry_ids is None:
+                self._record_dropped_actionable_proposal(
+                    p, decision_ts=now_iso, reason="Maker entry feedback unavailable."
+                )
+                continue
             if p.is_maker and (maker_submitted_this_cycle >= max_makers_per_cycle or current_resting_count >= max_total_resting):
                 # Live HOU T49 / SEA D0 proposals vanished from cycle 55 with no SKIP row.
                 self._record_dropped_actionable_proposal(
@@ -5171,31 +5244,14 @@ class DemoTrader:
                 obs_physically_locked=bool(phys_locked_by_ticker.get(p.market_ticker, False)),
                 is_taker=(not p.is_maker),
             )
-            exclude_taker_ids: set[str] | None = None
-            if p.is_maker:
-                try:
-                    exclude_taker_ids = {
-                        str(r["fill_id"])
-                        for r in self.storage.conn.execute(
-                            """
-                            SELECT f.fill_id
-                            FROM demo_fills f
-                            LEFT JOIN demo_orders o ON o.order_id = f.order_id AND o.trading_env = f.trading_env
-                            WHERE f.trading_env = ?
-                              AND (f.is_taker = 1 OR COALESCE(o.client_order_id, '') LIKE '%-passivetp%')
-                            """,
-                            (self._trading_env,),
-                        ).fetchall()
-                        if r["fill_id"]
-                    }
-                except Exception:
-                    exclude_taker_ids = None
-            seg_throttle = self.markout_monitor.get_segment_throttle(
-                seg_name,
-                exclude_fill_ids=exclude_taker_ids,
+            seg_throttle = self.markout_monitor.entry_throttle(
+                seg_name, price=eff_limit, alpha=use_live_informed_alpha and p.is_maker,
+                include_fill_ids=entry_ids if p.is_maker else None,
+                loss_bounds=loss_bounds if p.is_maker else None,
                 now=now,
                 cooldown_probe_hours=2.0,
             )
+            seg_name = seg_throttle.segment
             if seg_throttle.status == "DISABLED" or seg_throttle.size_multiplier <= 0.0:
                 logger.warning(
                     "MARKOUT AUTO-DISABLE skipped %s (%s): rolling markout=$%.4f/ct across %d fills",

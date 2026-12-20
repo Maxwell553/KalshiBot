@@ -415,6 +415,18 @@ CREATE TABLE IF NOT EXISTS order_intents (
 CREATE INDEX IF NOT EXISTS idx_order_intents_env_state
     ON order_intents(trading_env, state);
 
+CREATE TABLE IF NOT EXISTS maker_loss_bounds (
+    trading_env TEXT NOT NULL,
+    fill_id TEXT NOT NULL,
+    market_ticker TEXT NOT NULL,
+    minutes INTEGER NOT NULL CHECK (minutes IN (1,5,30)),
+    started TEXT NOT NULL,
+    observed TEXT NOT NULL,
+    bid REAL NOT NULL,
+    ask REAL NOT NULL,
+    PRIMARY KEY (trading_env,fill_id,minutes)
+);
+
 CREATE TABLE IF NOT EXISTS live_fill_markouts (
     fill_id TEXT PRIMARY KEY,
     trading_env TEXT NOT NULL DEFAULT 'demo',

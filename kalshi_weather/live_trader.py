@@ -431,6 +431,20 @@ class LiveTrader(DemoTrader):
         except Exception as exc:
             logger.debug("Live activity JSONL write suppressed error: %s", exc)
 
+    def _observe_market_close(self, ticker: str, close: str | None) -> None:
+        """A new listing can precede the collector. Never extend an existing deadline."""
+        if not self._full_strategy:
+            return
+        known = self._live_close_by_ticker
+        try:
+            fresh = datetime.fromisoformat(close)
+            prior = datetime.fromisoformat(known[ticker]) if ticker in known else fresh
+            if fresh.tzinfo is None or prior.tzinfo is None:
+                raise ValueError("Missing time zone")
+            known[ticker] = min(fresh, prior).isoformat()
+        except (TypeError, ValueError):
+            known[ticker] = None
+
     def run_cycle(self) -> DemoCycleSummary:
         self._live_close_by_ticker = {}
         self._pricing_observations.clear()
