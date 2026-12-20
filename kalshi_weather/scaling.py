@@ -320,12 +320,13 @@ class MarkoutMonitor:
             rec.settlement_pnl_pc = mark
         return len(pending)
 
-    def entry_throttle(self, segment, *, price, alpha, **kwargs):
+    def entry_throttle(self, segment, *, price, alpha, sizing_only=False, **kwargs):
         groups = alpha_feedback_groups(segment, price) if alpha else (segment,)
         if 'ALPHA_FAVORITE_BUY' in groups and segment != 'TEMP_FAVORITE_BUY':
-            # A halt on the historical favorite group must cover its lower-priced proposals too.
+            # Historical favorite losses also apply to the lower-priced proposals.
             groups += ('TEMP_FAVORITE_BUY',)
-        return min((self.get_segment_throttle(group, **kwargs) for group in groups),
+        return min((self.get_segment_throttle(group, sizing_only=alpha and sizing_only, **kwargs)
+                    for group in groups),
                    key=lambda throttle: (throttle.size_multiplier, -throttle.extra_margin_dollars))
 
     def get_segment_throttle(
@@ -338,6 +339,7 @@ class MarkoutMonitor:
         loss_bounds: dict[tuple[str, int], float] | None = None,
         now: datetime | None = None,
         cooldown_probe_hours: float | None = None,
+        sizing_only: bool = False,
     ) -> SegmentThrottle:
         """Return size multiplier & extra margin based on rolling markout / realized PnL."""
         if type(window) is not int or window <= 0:
@@ -407,14 +409,16 @@ class MarkoutMonitor:
                         extra_margin_dollars=0.01 if recent_tail_ok else 0.02,
                         status="THROTTLED" if recent_tail_ok else "DEFENSIVE",
                     )
-            return SegmentThrottle(
-                segment=segment,
-                sample_count=n,
-                mean_markout_dollars=round(mean_v, 5),
-                size_multiplier=0.0,
-                extra_margin_dollars=0.05,
-                status="DISABLED",
-            )
+            # In sizing-only mode use the existing severe-loss tier below.
+            if not sizing_only:
+                return SegmentThrottle(
+                    segment=segment,
+                    sample_count=n,
+                    mean_markout_dollars=round(mean_v, 5),
+                    size_multiplier=0.0,
+                    extra_margin_dollars=0.05,
+                    status="DISABLED",
+                )
         if mean_v <= self.profile.markout_severe_cents:
             return SegmentThrottle(
                 segment=segment,

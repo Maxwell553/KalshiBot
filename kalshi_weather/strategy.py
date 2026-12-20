@@ -189,6 +189,7 @@ def evaluate_market_opportunity(
     allow_real_world_taker: bool = False,
     latest_obs_age_minutes: float | None = None,
     max_d0_obs_age_minutes: float | None = None,
+    max_maker_spread: float | None = 0.40,
 ) -> TradeProposal:
     """Evaluate one market and return a fully auditable `TradeProposal`."""
     region = get_station_region(station_icao)
@@ -497,12 +498,13 @@ def evaluate_market_opportunity(
     # --- Step 2: Preferred resting MAKER limit orders (post_only=True, $0 fee on quadratic) ---
     # In real-world Production markets, $0-fee passive quoting inside wide spreads captures
     # both physical model edge AND structural YES longshot overround without paying taker fees.
-    two_sided_liquid = (not same_day_confirmed_only) and (bid >= 0.01) and (ask <= 0.99) and (book_spread <= 0.40)
+    spread_ok = max_maker_spread is None or book_spread <= max_maker_spread
+    two_sided_liquid = (not same_day_confirmed_only) and (bid >= 0.01) and (ask <= 0.99) and spread_ok
     two_sided_liquid_sell = (
         (not same_day_confirmed_only or allow_rw_d0_longshot)
         and (bid >= 0.01)
         and (ask <= 0.99)
-        and (book_spread <= 0.40)
+        and spread_ok
     )
 
     # Anti-toxic microstructure guards (verified to add +6% to +11% ROI out-of-sample across H1/H2):
@@ -595,7 +597,7 @@ def evaluate_market_opportunity(
     # 1. High-certainty Temperature Favorite BUY YES (>= 70c, sp >= 3c, p_raw >= 80%, 1.8x tail margin)
     # 2. Official 1-minute ASOS DSM-confirmed Physical Lock-In Bond BUY YES (win_prob >= 96%)
     # 3. Remaining-hours KXRAIN BUY YES (>= 60c, p_raw >= 72%, raw edge >= 6c, or ASOS already_rained)
-    if is_real_world_mode and anti_tox_buy_ok and (bid >= 0.01) and (ask <= 0.99) and (book_spread <= 0.40):
+    if is_real_world_mode and anti_tox_buy_ok and (bid >= 0.01) and (ask <= 0.99) and spread_ok:
         # 1c price improvement inside spread when spread >= 2c, else join bid on liquid 1c rain books
         cand_bid_px = (
             round(min(bid + 0.01, ask - 0.01), 2)
@@ -710,7 +712,7 @@ def evaluate_market_opportunity(
     # Scaled Real-World SELL YES channels:
     # 1. Calibrated Remaining-Hours KXRAIN SELL YES (<= 45c, p_raw <= 28%, raw edge >= 6c; +29% ROI verified)
     # 2. Official 1-minute ASOS DSM-confirmed Physical Lock-In Bond SELL YES (model_prob <= 4%)
-    if is_real_world_mode and anti_tox_sell_ok and (bid >= 0.01) and (ask <= 0.99) and (book_spread <= 0.40):
+    if is_real_world_mode and anti_tox_sell_ok and (bid >= 0.01) and (ask <= 0.99) and spread_ok:
         cand_ask_px = (
             round(max(ask - 0.01, bid + 0.01), 2)
             if book_spread >= 0.02 - 1e-9

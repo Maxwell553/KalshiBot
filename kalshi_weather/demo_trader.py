@@ -2769,6 +2769,19 @@ class DemoTrader:
             }
         )
 
+    def _maker_quote_limits(self, *, full_alpha, use_prod_oracle, total_exposure,
+                            effective_max_exposure, ladder_levels):
+        """Additional cycle and resting limits, independent of funded risk checks."""
+        if use_prod_oracle:
+            return (2 if total_exposure < .30 * effective_max_exposure else 0), 2
+        if full_alpha:
+            # Funded hourly, market, event, city-day, region, cash and total
+            # limits still apply at execution, including existing commitments.
+            return math.inf, math.inf
+        if self.settings.enable_diversified_maker:
+            return 6, max(12, 8 * int(ladder_levels))
+        return 4, 10
+
     @staticmethod
     def _markout_extra_margin_blocks(
         *,
@@ -4448,6 +4461,14 @@ class DemoTrader:
             if not use_prod_oracle:
                 rw_shrunk_by_ticker, event_mid_sum_by_evt, by_evt_recs = _compute_rw_shrunk(market_eval_records)
 
+        use_live_informed_alpha = bool(
+            self.settings.strategy.enable_live_informed_alpha
+            and not use_prod_oracle
+            and not mirror
+        )
+        full_alpha = bool(use_live_informed_alpha and getattr(self, "_full_strategy", False)
+                          and self._trading_env == "production")
+
         # Identify opening/adding maker orders (strictly excluding opposite-side $0-collateral
         # closing/TP orders on held positions, while STILL covering same-side partially filled
         # opening orders that consume collateral and remain exposed to adverse selection).
@@ -4494,6 +4515,7 @@ class DemoTrader:
                     )
                     throttle = self.markout_monitor.entry_throttle(
                         segment, price=ro_px, alpha=self.settings.strategy.enable_live_informed_alpha,
+                        sizing_only=full_alpha,
                         include_fill_ids=entry_ids, loss_bounds=loss_bounds,
                         now=now, cooldown_probe_hours=2.0,
                     )
@@ -4595,16 +4617,12 @@ class DemoTrader:
         )
         obs_age_by_station: dict[str, float | None] = {}
         obs_age_limit_by_station: dict[str, float | None] = {}
-        use_live_informed_alpha = bool(
-            self.settings.strategy.enable_live_informed_alpha
-            and not use_prod_oracle
-            and not mirror
-        )
         # Live-informed alpha quotes one maker rung; other modes keep the env ladder.
         effective_ladder_levels = (
             1 if use_live_informed_alpha else int(self.settings.strategy.ladder_levels)
         )
         alpha_cfg = build_live_alpha_config(
+            full_alpha=full_alpha,
             account_equity=account_equity,
             include_rain=bool(self.settings.strategy.trade_rain_markets),
             enable_temp_favorite_buy=bool(self.settings.strategy.enable_favorite_buy_maker),
@@ -4866,19 +4884,12 @@ class DemoTrader:
             )
 
         # Execute (or dry-run log) ranked actionable proposals while updating live regional/total budgets.
-        # In Real-World Mode (use_prod_oracle=False), $0-fee passive MAKER quotes are a primary source of
-        # edge on wide spreads (avoiding both taker fees and crossing 10-30c spreads), so we allow up to
-        # 4 new makers/cycle and 10 resting makers total!
         maker_submitted_this_cycle = 0
-        if use_prod_oracle:
-            max_makers_per_cycle = 2 if total_exposure < (0.30 * effective_max_exposure) else 0
-            max_total_resting = 2
-        elif self.settings.enable_diversified_maker:
-            max_makers_per_cycle = 6
-            max_total_resting = max(12, 8 * int(effective_ladder_levels))
-        else:
-            max_makers_per_cycle = 4
-            max_total_resting = 10
+        max_makers_per_cycle, max_total_resting = self._maker_quote_limits(
+            full_alpha=full_alpha, use_prod_oracle=use_prod_oracle,
+            total_exposure=total_exposure, effective_max_exposure=effective_max_exposure,
+            ladder_levels=effective_ladder_levels,
+        )
         # Only count OPENING/ADDING maker orders against max_total_resting so $0-collateral passive
         # closing orders on held positions never starve out new $0-fee opening maker quotes!
         current_resting_count = sum(
@@ -5327,6 +5338,7 @@ class DemoTrader:
             )
             seg_throttle = self.markout_monitor.entry_throttle(
                 seg_name, price=eff_limit, alpha=use_live_informed_alpha and p.is_maker,
+                sizing_only=full_alpha,
                 include_fill_ids=entry_ids if p.is_maker else None,
                 loss_bounds=loss_bounds if p.is_maker else None,
                 now=now,

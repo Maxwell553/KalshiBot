@@ -775,3 +775,50 @@ def test_optional_mid_buy_stays_off_unless_enabled() -> None:
     assert prop_on.action == "PLACE_MAKER"
     assert seg_on == "KXHIGH_MID_BUY"
 
+
+
+@pytest.mark.parametrize("fault", ["valid", "crossed", "missing", "one_sided", "no_edge",
+                                   "committed", "stale", "duplicate", "momentum", "near_close"])
+def test_full_alpha_wide_market_still_needs_an_executable_signal(fault):
+    cfg = build_live_alpha_config(account_equity=100, include_rain=True, enable_temp_favorite_buy=True,
+                                  ladder_levels=1, min_minutes_to_close=90,
+                                  enable_scaled_capacity=True, full_alpha=True)
+    args = dict(market_ticker="KXHIGHTNYC-26DEC14-B45.5", series_ticker="KXHIGHTNYC",
+                event_ticker="KXHIGHTNYC-26DEC14", station_icao="KNYC", target_date_lst="2026-12-14",
+                model_prob_yes=.72, raw_model_prob_yes=.64, yes_bid=.55, yes_ask=.99,
+                close_time_iso="2026-12-15T05:00:00Z", fee_type="quadratic", fee_multiplier=1.,
+                bankroll_dollars=100., current_region_exposure=0., current_total_exposure=0.,
+                max_open_exposure_dollars=95., max_contracts_per_order=3, cfg=_base_strat_cfg(),
+                now=datetime(2026, 12, 14, 16, tzinfo=timezone.utc), tz_name="America/New_York",
+                yes_bid_size=50., yes_ask_size=50., latest_obs_age_minutes=3, max_d0_obs_age_minutes=30)
+    legacy, _ = evaluate_alpha_opportunity(**args)
+    assert legacy.action == "SKIP" and "Spread too wide" in legacy.reason
+    args.update({
+        "valid": {}, "crossed": dict(yes_ask=.50), "missing": dict(yes_ask=None),
+        "one_sided": dict(yes_bid=0.), "no_edge": dict(model_prob_yes=.55),
+        "committed": dict(current_total_exposure=95.), "stale": dict(latest_obs_age_minutes=35),
+        "duplicate": dict(has_existing_position_or_order=True), "momentum": dict(prev_mid_price=.85),
+        "near_close": dict(close_time_iso="2026-12-14T16:12:00Z"),
+    }[fault])
+    proposal, _ = evaluate_alpha_opportunity(**args, alpha_cfg=cfg)
+    if fault == "valid":
+        assert proposal.action == "PLACE_MAKER" and proposal.is_maker
+        assert proposal.side == "bid" and proposal.limit_price == .56 and proposal.contracts == 3
+    else:
+        assert proposal.action == "SKIP" and proposal.contracts == 0
+
+
+def test_full_alpha_uses_funded_limits_without_extra_count_ceiling():
+    import math
+    from types import SimpleNamespace
+    from kalshi_weather.demo_trader import DemoTrader
+
+    t = SimpleNamespace(settings=SimpleNamespace(enable_diversified_maker=True))
+    kw = dict(use_prod_oracle=False, total_exposure=32., effective_max_exposure=95., ladder_levels=1)
+    limits = DemoTrader._maker_quote_limits
+    assert limits(t, full_alpha=True, **kw) == (math.inf, math.inf)
+    assert limits(t, full_alpha=False, **kw) == (6, 12)
+    t.settings.enable_diversified_maker = False
+    assert limits(t, full_alpha=False, **kw) == (4, 10)
+    kw["use_prod_oracle"] = True
+    assert limits(t, full_alpha=False, **kw) == (0, 2)

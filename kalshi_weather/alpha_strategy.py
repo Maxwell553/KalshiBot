@@ -187,6 +187,7 @@ class AlphaStrategyConfig:
     # Replay settings
     use_settle_ts: bool = True
     dev_cutoff_date: str = "2026-12-12"
+    max_maker_spread: float | None = 0.40
 
     @classmethod
     def scaled_capacity(cls, bankroll_dollars: float) -> "AlphaStrategyConfig":
@@ -271,6 +272,7 @@ def build_live_alpha_config(
     ladder_levels: int,
     min_minutes_to_close: float,
     enable_scaled_capacity: bool,
+    full_alpha: bool = False,
 ) -> AlphaStrategyConfig:
     """Build the live quoting profile. Scaled capacity stays off unless opted in."""
     if enable_scaled_capacity:
@@ -280,6 +282,7 @@ def build_live_alpha_config(
     return replace(
         cfg,
         include_rain=bool(include_rain),
+        max_maker_spread=None if full_alpha else cfg.max_maker_spread,
         enable_temp_favorite_buy=bool(
             enable_temp_favorite_buy and cfg.enable_temp_favorite_buy
         ),
@@ -376,8 +379,8 @@ def evaluate_alpha_opportunity(
     if not (0.01 <= bid < ask <= 0.99):
         return _skip("Book not two-sided or invalid quotes.")
     spread = ask - bid
-    if spread > 0.40 + 1e-9:
-        return _skip(f"Spread too wide ({spread:.2f} > 0.40).")
+    if alpha_cfg.max_maker_spread is not None and spread > alpha_cfg.max_maker_spread + 1e-9:
+        return _skip(f"Spread too wide ({spread:.2f} > {alpha_cfg.max_maker_spread:.2f}).")
 
     if close_time_iso:
         try:
@@ -460,6 +463,7 @@ def evaluate_alpha_opportunity(
         window_max_mid_price=window_max_mid_price,
         obs_is_dsm_confirmed=obs_is_dsm_confirmed,
         allow_real_world_taker=False,
+        max_maker_spread=alpha_cfg.max_maker_spread,
         latest_obs_age_minutes=latest_obs_age_minutes,
         max_d0_obs_age_minutes=max_d0_obs_age_minutes,
     )

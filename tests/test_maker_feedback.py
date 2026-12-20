@@ -124,3 +124,39 @@ def test_alpha_favorite_guard_covers_both_price_bands_without_relabeling():
     assert monitor.entry_throttle('TEMP_MID_BUY', price=.60, alpha=False).size_multiplier == 1
     assert monitor.entry_throttle('KXRAIN_BUY', price=.60, alpha=True).size_multiplier == 1
     assert monitor.summary_by_segment()['TEMP_MID_BUY']['fills'] == 3
+
+
+@pytest.mark.parametrize("group,price", [
+    ("TEMP_FAVORITE_BUY", .70), ("TEMP_MID_BUY", .60), ("KXRAIN_SELL", .20),
+])
+def test_alpha_sizing_only_preserves_feedback_and_recovery(group, price):
+    monitor = MarkoutMonitor(ScalingProfile(markout_min_samples=2))
+    source = "TEMP_FAVORITE_BUY" if group.startswith("TEMP") else group
+    for i in range(4):
+        rec = monitor.record_fill(market_ticker="T", segment=source,
+                                  side="ask" if group.endswith("SELL") else "bid",
+                                  fill_price=.70 if group.startswith("TEMP") else price,
+                                  contracts=2, model_prob=.7, fill_ts=AT.isoformat(), fill_id=str(i))
+        rec.markout_5m = -.09
+    kwargs = dict(price=price, alpha=True, now=AT, cooldown_probe_hours=2.0)
+    original = monitor.entry_throttle(group, **kwargs)
+    assert original.status == "DISABLED"
+    sized = monitor.entry_throttle(group, sizing_only=True, **kwargs)
+    assert sized.status == "DEFENSIVE" and sized.size_multiplier == .25
+    assert sized.sample_count == original.sample_count == 4
+    assert sized.mean_markout_dollars == original.mean_markout_dollars == -.09
+    kwargs["now"] = AT + timedelta(hours=2)
+    recovered = monitor.entry_throttle(group, sizing_only=True, **kwargs)
+    assert recovered == monitor.entry_throttle(group, **kwargs)
+    assert recovered.size_multiplier == .4
+    kwargs.update(alpha=False, now=AT)
+    assert monitor.entry_throttle(source, sizing_only=True, **kwargs).status == "DISABLED"
+
+
+def test_alpha_sizing_only_does_not_accept_invalid_feedback():
+    monitor = MarkoutMonitor(ScalingProfile(markout_min_samples=1))
+    rec = monitor.record_fill(market_ticker="T", segment="TEMP_FAVORITE_BUY", side="bid",
+                              fill_price=.7, contracts=1, model_prob=.7, fill_ts=AT.isoformat(), fill_id="f")
+    rec.markout_5m = float("nan")
+    with pytest.raises(ValueError, match="Non-finite"):
+        monitor.entry_throttle("TEMP_FAVORITE_BUY", price=.7, alpha=True, sizing_only=True)
