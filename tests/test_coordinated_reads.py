@@ -161,3 +161,110 @@ def test_public_collector_and_signed_pages_are_independent(clock, tmp_path):
             signed.acquire("signed-markets", .30, max_wait=5)
         signed.acquire("balance", 1.1)
         assert clock.monotonic() == pytest.approx(.95)
+
+
+@pytest.fixture
+def background(tmp_path, clock, monkeypatch):
+    from kalshi_weather import http_client
+    from kalshi_weather.kalshi_public import KalshiPublicClient
+
+    monkeypatch.setattr(http_client, "time", clock)
+    path = tmp_path / "isolated.sqlite"
+    public = ReadBudget(path, role="collector")
+    trader = ReadBudget(path, role="trader")
+    with KalshiPublicClient(base_url="https://example.test", budget=public) as api:
+        api._http._client.get = Mock()
+        yield api._http, trader
+
+
+def market_page(code=200, **headers):
+    return httpx.Response(code, headers=headers, json={"markets": [], "cursor": ""},
+                          request=httpx.Request("GET", "https://example.test/markets"))
+
+
+def test_background_yields_through_burst_and_does_not_delay_private_reads(background, clock):
+    http, trader = background
+    trader.acquire("signed-markets", .30)
+    send = http._client.get
+    send.return_value = market_page()
+    sleep = clock.sleep
+    times = []
+
+    def overlap(delay):
+        # Actual separate SQLite connection. A lock held across sleep would fail.
+        sleep(delay)
+        if len(times) < 6:
+            before = clock.monotonic()
+            trader.acquire("signed-markets", .3)
+            trader.acquire("balance", 1.1)
+            http.budget.acquire("api.weather.gov", .2)
+            assert clock.monotonic() == before
+            times.append(before)
+
+    clock.sleep = overlap
+    http.get_json("https://example.test/markets")
+    assert clock.monotonic() == pytest.approx(times[-1] + 3.30)
+    send.assert_called_once()
+
+
+def test_traffic_grace_does_not_extend_deadline_or_stick_after_long_defer(background, clock):
+    http, trader = background
+    trader.acquire("signed-markets", .30)
+    with pytest.raises(TimeoutError):
+        http.get_json("https://example.test/markets", deadline=clock.monotonic()+2)
+    http._client.get.assert_not_called()
+    trader.defer("signed-markets", 120)
+    http._client.get.return_value = market_page()
+    http.get_json("https://example.test/markets")
+    # The preceding attempt reserved the local 650 ms slot before its deadline check.
+    assert clock.monotonic() == pytest.approx(.65)
+
+
+def test_collector_cannot_starve_on_continuous_signed_activity(background, clock):
+    http, trader = background
+    sleep = clock.sleep
+
+    def traffic(delay):
+        sleep(delay)
+        trader.acquire("signed-markets", .30)
+
+    trader.acquire("signed-markets", .30)
+    clock.sleep = traffic
+    http._client.get.return_value = market_page()
+    http.get_json("https://example.test/markets")
+    assert 60 <= clock.monotonic() < 64
+    http._client.get.assert_called_once()
+
+
+@pytest.mark.parametrize("remaining, cost, reset, expected", [
+    ("19", "10", "2.35", 2.35), ("20", "10", "2.35", .65),
+    ("0", "10", "NaN", .65), ("bad", "10", "3", .65),
+    ("4", "0", "5", .65), ("1", "10", "inf", .65),
+    ("0", "10", "0.01", .65), ("0", "10", "3000", 30),
+])
+def test_low_public_balance_is_local_only(background, clock, remaining, cost, reset, expected):
+    http, trader = background
+    http._client.get.side_effect = [market_page(**{
+        "X-RateLimit-Remaining": remaining, "X-RateLimit-Cost": cost,
+        "X-RateLimit-Reset": reset}), market_page()]
+    http.get_json("https://example.test/markets")
+    trader.acquire("balance", 1.1)
+    assert clock.monotonic() == 0
+    http.get_json("https://example.test/series")
+    assert clock.monotonic() == pytest.approx(expected)
+
+
+def test_repeated_429_adapts_to_bursts_then_resets(background, clock):
+    http, trader = background
+    url = "https://example.test/markets"
+    limited = market_page(429, **{"X-RateLimit-Reset": "0.1"})
+    http._client.get.side_effect = [limited] * 3 + [market_page()] * 4
+    http.get_json(url)
+    assert clock.monotonic() == pytest.approx(7.)
+    http.get_json(url)
+    assert clock.monotonic() == pytest.approx(8.3)
+    clock.sleep(121)
+    http.get_json(url)
+    before = clock.monotonic()
+    http.get_json(url)
+    assert clock.monotonic() - before == pytest.approx(.65)

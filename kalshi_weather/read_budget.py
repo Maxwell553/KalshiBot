@@ -31,20 +31,31 @@ class ReadBudget:
             row = db.execute("SELECT earliest,priority,slow_until FROM slots WHERE bucket=?",
                              (bucket,)).fetchone()
             state = list(row or (0., 0., 0.))
-            yield state
+            yield state, db
             db.execute("INSERT OR REPLACE INTO slots VALUES (?,?,?,?)", (bucket, *state))
 
-    def acquire(self, bucket: str, spacing: float, *, deadline=None, max_wait=10.):
-        stop = time.monotonic() + max_wait
+    def acquire(self, bucket: str, spacing: float, *, deadline=None, max_wait=10.,
+                background_market=False):
+        started = time.monotonic()
+        stop = started + max_wait
         if deadline is not None:
             stop = min(stop, deadline)
         while True:
-            with self._slot(bucket) as slot:
+            with self._slot(bucket) as (slot, db):
                 # UTC is shared across processes and reboots. Monotonic bounds the caller.
                 now = time.time()
                 ready, priority, slow = slot
                 if self.role != 'trader':
                     ready = max(ready, priority)
+                # Signed public market pages can consume the same IP budget.
+                # Recheck under the slot lock after each sleep. The grace period
+                # is local to the collector, never a hold on the trading path.
+                if background_market and self.role == "collector" and time.monotonic() - started < 60:
+                    signed = db.execute(
+                        "SELECT earliest FROM slots WHERE bucket='signed-markets'"
+                    ).fetchone()
+                    if signed and -3 < signed[0] - now <= 1:
+                        ready = max(ready, signed[0] + 3)
                 delay = ready - now
                 if delay > 0 and self.role == 'chart':
                     raise YieldRead('Chart deferred')
@@ -63,7 +74,7 @@ class ReadBudget:
     def defer(self, bucket, seconds):
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError('Invalid backoff')
-        with self._slot(bucket) as slot:
+        with self._slot(bucket) as (slot, _):
             slot[0] = max(slot[0], time.time() + seconds)
             slot[2] = max(slot[2], slot[0] + 60)
 

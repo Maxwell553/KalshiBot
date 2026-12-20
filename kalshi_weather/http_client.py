@@ -53,6 +53,7 @@ class RateLimitedHttpClient:
         self._adaptive = adaptive_pacing
         self._slow_until: dict[str, float] = {}
         self._cooldown: dict[str, float] = {}
+        self._market_penalty: dict[str, float] = {}
 
     def close(self) -> None:
         self._client.close()
@@ -70,7 +71,7 @@ class RateLimitedHttpClient:
             now = time.monotonic()
             last = self._last_request_by_host.get(host, -math.inf)
             # Back off across series in this sweep without lowering the normal floor.
-            factor = 1.25 if now < self._slow_until.get(host, 0) else 1.0
+            factor = self._market_penalty.get(host, 1.25) if now < self._slow_until.get(host, 0) else 1.0
             ready = max(last + self._min_interval * factor, self._cooldown.get(host, 0))
             if deadline is not None and ready >= deadline:
                 raise TimeoutError("Public read deadline would expire during pacing")
@@ -103,6 +104,19 @@ class RateLimitedHttpClient:
         jitter = random.uniform(0.0, base * 0.25)
         return base + jitter
 
+    def _reserve_market_headroom(self, host, headers):
+        """Leave room for two more reads when the venue reports a low IP balance."""
+        try:
+            remaining, cost, reset = (
+                float(headers["X-RateLimit-" + name]) for name in ("Remaining", "Cost", "Reset"))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return
+        if (all(map(math.isfinite, (remaining, cost, reset))) and cost > 0
+                and 0 <= remaining < 2 * cost and reset > 0):
+            with self._lock:
+                until = time.monotonic() + min(reset, self._backoff_max)
+                self._cooldown[host] = max(until, self._cooldown.get(host, 0))
+
     def get_json(
         self,
         url: str,
@@ -113,6 +127,7 @@ class RateLimitedHttpClient:
         """Issue a rate-limited, retried GET request and decode JSON."""
         host = (urlparse(url).hostname or "").lower()
         last_exc: Exception | None = None
+        background = self._adaptive and self.budget is not None and self.budget.role == "collector"
 
         for attempt in range(self._max_retries + 1):
             if deadline is not None and time.monotonic() >= deadline:
@@ -120,7 +135,8 @@ class RateLimitedHttpClient:
             self._pace(host, deadline)
             if self.budget:
                 self.budget.acquire(host, self._min_interval, deadline=deadline,
-                                    max_wait=5 if self.budget.role == "trader" else 35)
+                                    max_wait=70 if background else (5 if self.budget.role == "trader" else 35),
+                                    background_market=background)
             try:
                 if deadline is None:
                     response = self._client.get(url, params=params)
@@ -147,9 +163,16 @@ class RateLimitedHttpClient:
                 time.sleep(delay)
                 continue
 
+            if background and response.is_success:
+                self._reserve_market_headroom(host, response.headers)
+
             if response.status_code in RETRYABLE_STATUS_CODES:
                 delay = self._compute_retry_delay(attempt, response)
                 if self.budget and response.status_code == 429:
+                    if background:
+                        # Server hints are minimum waits. Repeated 429s must still
+                        # back off exponentially when the hint stays constant.
+                        delay = max(delay, min(self._backoff_max, 2. ** min(attempt, 6)))
                     cooldown = retry_delay(response.headers, max(delay, 1.0))
                     self.budget.defer(host, cooldown)
                     if cooldown > self._backoff_max or (self.budget.role == "trader" and cooldown > 5):
@@ -159,7 +182,12 @@ class RateLimitedHttpClient:
                     with self._lock:
                         until = time.monotonic() + delay
                         self._cooldown[host] = max(until, self._cooldown.get(host, 0))
-                        self._slow_until[host] = self._cooldown[host] + 60
+                        if background:
+                            prior = 1.
+                            if time.monotonic() < self._slow_until.get(host, 0):
+                                prior = self._market_penalty.get(host, 1.)
+                            self._market_penalty[host] = min(2., prior * 1.5)
+                        self._slow_until[host] = self._cooldown[host] + (120 if background else 60)
                 if attempt >= self._max_retries or (deadline is not None and time.monotonic() + delay >= deadline):
                     response.raise_for_status()
                 logger.warning(
