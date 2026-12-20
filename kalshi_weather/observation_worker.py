@@ -96,9 +96,10 @@ class Refresh:
         self.attempts = {}
         self.madis = MadisFeed()
         self.gateway = GatewayFeed()
-        self.cache_due = self.nws_due = 0.
+        self.cache_due = self.nws_due = self.slow_nws_until = 0.
 
     def once(self, store, settings, stop):
+        started = time.monotonic()
         stations = {s['icao_station'] for s in store.get_unique_stations()
                     if re.fullmatch(r'K[A-Z0-9]{3}', s['icao_station'] or '')}
         if not stations:
@@ -135,11 +136,16 @@ class Refresh:
             return
         self.attempts.update(dict.fromkeys(batch, now))
         failures = {}
+        # Give slow station responses two waves of up to 10s when earlier
+        # feeds left room in this minute. Never add requests or retry a 429.
+        timeout = 10 if now < self.slow_nws_until and now - started < 20 else 5
         rows = fetch_live_nws_5min_observations(
-            batch, limit=12, timeout_seconds=5, max_workers=4, max_retries=0,
+            batch, limit=12, timeout_seconds=timeout, max_workers=4, max_retries=0,
             user_agent=settings.nws_user_agent, failures_out=failures, budget=self.budget)
         if 'HTTP 429' in failures.values():
             self.nws_due = time.monotonic() + 120
+        elif 2 * sum(reason == "ReadTimeout" for reason in failures.values()) >= len(batch):
+            self.slow_nws_until = time.monotonic() + 180
         store.insert_nws_observations(rows)
         logger.info("Background NWS checked %d stations, %d failures, %d priority",
                     len(batch), len(failures), len(priority.intersection(batch)))

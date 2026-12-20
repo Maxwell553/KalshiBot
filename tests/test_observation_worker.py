@@ -113,3 +113,45 @@ def test_scoped_priority(tmp_path):
                 created_time,raw_json) VALUES('demo','1','KXRAIN-TEST-ABC',1,'2026-12-10T00:00:00Z','{}')""")
         assert worker.priority_stations(db,'demo')=={'KORD','KDFW'}
         assert not worker.priority_stations(db,'other')
+
+
+@pytest.mark.parametrize("failures, expected", [
+    (["ReadTimeout"] * 4, [5, 10, 5, 10, 5]),
+    (["ReadTimeout"] * 3, [5, 5, 5, 5, 5]),
+    (["ConnectTimeout"] * 8, [5, 5, 5, 5, 5]),
+    (["ReadTimeout"] * 7 + ["HTTP 429"], [5, 5, 5, 5]),
+])
+def test_station_latency_budget_is_temporary_without_more_requests(monkeypatch, failures, expected):
+    clock = SimpleNamespace(now=1000.)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, time=lambda: clock.now))
+    refresh = worker.Refresh()
+    refresh.cache_due = 2000.
+    store = Mock()
+    stations = [f"K{i:03}" for i in range(16)]
+    store.get_unique_stations.return_value = [dict(icao_station=s) for s in stations]
+    monkeypatch.setattr(worker, "latest_ages", lambda *_: {})
+    monkeypatch.setattr(worker, "priority_stations", lambda *_: set())
+    settings = SimpleNamespace(nws_user_agent="test", safety=SimpleNamespace(trading_env="demo"),
+                               gateway_observations=True)
+    seen = []
+
+    def earlier_feed(*_):
+        if clock.now == 1120:
+            clock.now += 20
+
+    def direct(batch, **kwargs):
+        assert set(batch) <= set(stations) and len(set(batch)) == len(batch) == 8
+        assert kwargs["max_retries"] == 0 and kwargs["max_workers"] == 4
+        if not seen:
+            kwargs["failures_out"].update(zip(batch, failures))
+            clock.now += 10
+        seen.append(kwargs["timeout_seconds"])
+        return []
+
+    monkeypatch.setattr(worker, "fetch_live_nws_5min_observations", direct)
+    monkeypatch.setattr(refresh.gateway, "refresh", earlier_feed)
+    for start in [1000, 1060, 1120, 1180, 1240]:
+        clock.now = start
+        refresh.once(store, settings, threading.Event())
+    assert seen == expected
