@@ -36,6 +36,14 @@ For a maker ask selling YES at $0.20, each whole contract has $0.80 of downside 
 
 An order intent precedes the network request. If an acknowledgment is lost, reconcile the original client order ID before considering another submission. A cancellation can race with a fill. Agreement across orders, fills, positions, balances and settlements determines what may be released.
 
+### Live temperature order deadlines
+
+With observation freshness enabled, [LiveTrader](../kalshi_weather/live_trader.py) limits opening maker orders in the live alpha strategy from 04:00 local standard time for daily lows and 10:00 for highs. Quotes that would cross that boundary expire there for repricing. Afterward, the trader checks the exact station report and its receipt before creating an intent and again before sending the order. A newer reading requires repricing.
+
+The exchange expiry uses observation time plus the station age limit. For example, a five-minute station reading taken at 05:05 and received at 05:25 with a 30-minute limit expires at 05:35. A 05:38 entry is blocked even if the last poll just succeeded. Hourly stations retain their longer allowance. Earlier market and order deadlines still apply. Closing orders retain separate deadlines.
+
+The [weather regression tests](../tests/test_live_weather_guard.py) cover receipt timing, incomplete reports, dispatch delays and expiry. A warning about old NWS temperatures describes that feed alone. Check the latest eligible reading across both NWS and aviation reports for the settlement station.
+
 ## 5. Interpret the outcome
 
 A fill price, a later market midpoint and a settlement payout answer different questions. The [cost report](cost-pilot.md) records fees and execution shortfall, then measures price movement when a valid later quote exists. Settlement closes economic exposure. A profitable historical replay alone cannot establish future returns.

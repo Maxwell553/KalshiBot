@@ -978,10 +978,17 @@ class WeatherStorage:
                     raw_text = excluded.raw_text
                 -- Repeat polls must not erase when these values became known.
                 -- A correction, including a revised remark, gets its own later time.
-                WHERE excluded.raw_text LIKE '%RMK%' AND (
+                WHERE (excluded.raw_text LIKE '%RMK%' AND (
                     excluded.raw_text IS NOT nws_observations.raw_text OR
                     (excluded.temp_c IS NOT NULL AND excluded.temp_c IS NOT nws_observations.temp_c) OR
                     (excluded.temp_f IS NOT NULL AND excluded.temp_f IS NOT nws_observations.temp_f)
+                )) OR (
+                    -- A five-minute report may gain a temperature after initial
+                    -- publication without gaining a METAR remark. Only complete
+                    -- the matching report, at the time of the new receipt.
+                    nws_observations.temp_f IS NULL AND excluded.temp_f IS NOT NULL
+                    AND excluded.raw_text IS nws_observations.raw_text
+                    AND excluded.precip_last_hour_mm IS nws_observations.precip_last_hour_mm
                 )
                 """,
                 rows,

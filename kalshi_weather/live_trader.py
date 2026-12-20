@@ -12,6 +12,7 @@ Strictly isolated from `demo-trade` / `DemoTrader`:
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from dataclasses import asdict
 import json
 import logging
@@ -19,12 +20,13 @@ import os
 import signal
 import stat
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from kalshi_weather import order_receipts, order_transitions
+from kalshi_weather.collector import parse_event_target_date
 from kalshi_weather.config import BotSettings, LIVE_PRODUCTION_CONFIRM_PHRASE
 from kalshi_weather.demo_trader import (
     DemoCycleSummary,
@@ -35,6 +37,7 @@ from kalshi_weather.kalshi_demo import KalshiDemoClient
 from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
 from kalshi_weather.kalshi_ws import KalshiWebSocketClient
 from kalshi_weather.model import CalibrationParams
+from kalshi_weather.observation_index import decision_time, latest_usable_temperature
 from kalshi_weather.pilot100 import launch_review
 from kalshi_weather.pilot100.policy import LIMITS
 from kalshi_weather.ops import AlertConfig, AlertDispatcher, check_clock_sync
@@ -45,10 +48,11 @@ from kalshi_weather.safety import (
     SafetyViolationError,
     assert_trading_url_allowed,
 )
-from kalshi_weather.stations import is_celsius_contract
+from kalshi_weather.stations import is_celsius_contract, lst_day_utc_bounds
 from kalshi_weather.storage import WeatherStorage, utc_now_iso
 
 logger = logging.getLogger(__name__)
+_opening_deadline: ContextVar[tuple[str, int] | None] = ContextVar("live_opening_deadline", default=None)
 
 
 def assert_production_execution(settings: BotSettings, *, dry_run: bool = False) -> None:
@@ -163,6 +167,7 @@ class LiveTrader(DemoTrader):
                     )
         self.alerts = alerts or AlertDispatcher(AlertConfig.from_env())
         self._live_close_by_ticker: dict[str, str | None] = {}
+        self._pricing_observations: dict[str, tuple[datetime, datetime]] = {}
 
     def _assert_execution_environment(self) -> None:
         assert_production_execution(self.settings, dry_run=self.dry_run)
@@ -188,6 +193,92 @@ class LiveTrader(DemoTrader):
             )
         except Exception as exc:
             logger.debug("Alert dispatch suppressed error: %s", exc)
+
+    def _get_latest_station_obs_age_minutes(self, station_icao: str, as_of: datetime) -> float | None:
+        if not self._full_strategy or not self.settings.strategy.enable_live_informed_alpha:
+            return super()._get_latest_station_obs_age_minutes(station_icao, as_of)
+        station = station_icao.upper()
+        cutoff = as_of.astimezone(timezone.utc)
+        observed = latest_usable_temperature(self.storage.conn, cutoff, station)
+        if observed is None:
+            self._pricing_observations.pop(station, None)
+            return None
+        self._pricing_observations[station] = (cutoff, observed)
+        return (cutoff - observed).total_seconds() / 60
+
+    def _temperature_opening_expiry(self, ticker: str, expiry: int) -> int:
+        """A live maker must not outlast the observation used to price it.
+
+        Expire a pre-gate quote at the gate for a fresh evaluation. After the
+        gate, a later poll cannot extend the life of an already priced quote.
+        The HTTP client checks the resulting deadline again on each POST.
+        """
+        series = ticker.split("-", 1)[0]
+        base_limit = self.settings.d0_max_obs_age_minutes
+        if not (
+            self.settings.strategy.enable_live_informed_alpha
+            and base_limit > 0
+            and series.startswith(("KXHIGH", "KXLOWT"))
+        ):
+            return expiry
+        mapping = self.storage.get_station_mapping_by_target(series)
+        target = parse_event_target_date("-".join(ticker.split("-")[:2]))
+        if not target or not mapping or not mapping.get("icao_station") or not mapping.get("timezone"):
+            raise SafetyViolationError("Missing temperature market date, station or time zone")
+        try:
+            start, _ = lst_day_utc_bounds(date.fromisoformat(target), mapping["timezone"])
+        except (KeyError, ValueError, TypeError) as exc:
+            raise SafetyViolationError("Invalid temperature market date or time zone") from exc
+        # Match the same-day alpha freshness windows in local standard time.
+        gate = start + timedelta(hours=10 if series.startswith("KXHIGH") else 4)
+        if expiry <= gate.timestamp():
+            return expiry
+        station = mapping["icao_station"].upper()
+        snapshot = self._pricing_observations.get(station)
+        if snapshot is None:
+            raise SafetyViolationError("Missing temperature observation at pricing")
+        cutoff, observed = snapshot
+        if cutoff < gate:
+            return int(gate.timestamp())
+        row = self.storage.conn.execute(
+            """
+            SELECT o.obs_time_utc, o.fetched_at, r.recorded_at,
+                   (o.temp_f IS r.temp_f AND o.raw_text IS r.raw_text
+                    AND o.precip_last_hour_mm IS r.precip_last_hour_mm) AS matches
+            FROM nws_observations o LEFT JOIN nws_observation_receipts r
+              USING (station_icao, obs_time_utc)
+            WHERE o.station_icao = ? AND o.temp_f IS NOT NULL
+            ORDER BY o.obs_time_utc DESC LIMIT 1
+            """, (station,),
+        ).fetchone()
+        try:
+            matches = (
+                row and row["matches"] and decision_time(row["obs_time_utc"]) == observed
+                and observed <= decision_time(row["fetched_at"]) <= decision_time(row["recorded_at"])
+                <= cutoff - timedelta(seconds=1)
+            )
+        except ValueError:
+            matches = False
+        if not matches:
+            raise SafetyViolationError("Temperature observation changed or lacks a matching receipt at pricing")
+        # Limit the exchange lifetime independently of the next local cancel
+        # sweep. The station helper still allows one cycle for hourly METARs.
+        limit = self._d0_obs_age_limit_for_station(station, cutoff, min(base_limit, 30))
+        if not limit or limit <= 0:
+            raise SafetyViolationError("Missing station freshness limit")
+        return min(expiry, int(observed.timestamp() + limit * 60))
+
+    def _check_opening_dispatch(self, ticker: str) -> None:
+        super()._check_opening_dispatch(ticker)
+        pending = _opening_deadline.get()
+        if pending is None:
+            return
+        expected, deadline = pending
+        if ticker != expected:
+            raise SafetyViolationError("Live opening ticker changed before dispatch")
+        # Recheck after intent persistence, HTTP pacing and stream checks.
+        if self._temperature_opening_expiry(ticker, deadline) < deadline or deadline <= time.time():
+            raise SafetyViolationError("Live opening deadline changed or expired before dispatch")
 
     def _compute_deadman_expiry(self, ticker: str, *, is_closing: bool = False) -> int | None:
         """Compute a conservative exchange-enforced GTC expiry as a dead-man's-switch backup.
@@ -233,8 +324,22 @@ class LiveTrader(DemoTrader):
                 ).endswith("-passivetp")
                 expiry = self._compute_deadman_expiry(tk, is_closing=is_closing)
                 requested = kwargs.get("expiration_time")
+                if expiry is not None and type(requested) is int:
+                    expiry = min(expiry, requested)
+                if not is_closing:
+                    if expiry is None:
+                        raise SafetyViolationError("Missing or unsafe live opening order deadline")
+                    expiry = self._temperature_opening_expiry(tk, expiry)
+                    if expiry <= time.time() + 30:
+                        raise SafetyViolationError("Entry or station freshness deadline too close for live opening order")
+                    token = _opening_deadline.set((tk, expiry))
+                    try:
+                        kwargs["expiration_time"] = expiry
+                        return super()._submit_order_idempotent(**kwargs)
+                    finally:
+                        _opening_deadline.reset(token)
                 if expiry is not None:
-                    kwargs["expiration_time"] = min(expiry, requested) if isinstance(requested, int) else expiry
+                    kwargs["expiration_time"] = expiry
             return super()._submit_order_idempotent(**kwargs)
         launch_review.require_order_scope(
             side=kwargs.get("side"), price=kwargs.get("yes_price"), contracts=kwargs.get("contracts"),
@@ -328,6 +433,7 @@ class LiveTrader(DemoTrader):
 
     def run_cycle(self) -> DemoCycleSummary:
         self._live_close_by_ticker = {}
+        self._pricing_observations.clear()
         try:
             for row in self.storage.conn.execute(
                 "SELECT ticker, close_time FROM markets WHERE close_time IS NOT NULL"

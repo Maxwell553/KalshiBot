@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -279,41 +280,7 @@ class NWSClient:
             f"{NWS_BASE_URL}/stations/{icao_station}/observations",
             params=nws_observations_query_params(limit=limit, lookback_hours=48.0),
         )
-        rows: list[dict[str, Any]] = []
-        for feat in data.get("features") or []:
-            props = feat.get("properties") or {}
-            obs_ts = props.get("timestamp")
-            if not obs_ts:
-                continue
-            temp_c = (props.get("temperature") or {}).get("value")
-            dew_c = (props.get("dewpoint") or {}).get("value")
-            p1h = (props.get("precipitationLastHour") or {}).get("value")
-            p6h = (props.get("precipitationLast6Hours") or {}).get("value")
-            wind = (props.get("windSpeed") or {}).get("value")
-            raw_norm = _normalize_nws_raw_text(
-                props.get("rawMessage"), props.get("textDescription")
-            )
-            tf_val = c_to_f(float(temp_c)) if temp_c is not None else None
-            tc_val = float(temp_c) if temp_c is not None else None
-            if tf_val is None and raw_norm and "RMK" in raw_norm:
-                tf_exact, _, _ = parse_metar_exact_temps_f(raw_norm)
-                if tf_exact is not None:
-                    tf_val = tf_exact
-                    tc_val = round((tf_exact - 32.0) * 5.0 / 9.0, 2)
-            rows.append(
-                {
-                    "station_icao": icao_station,
-                    "obs_time_utc": obs_ts,
-                    "temp_c": tc_val,
-                    "temp_f": tf_val,
-                    "dewpoint_c": float(dew_c) if dew_c is not None else None,
-                    "precip_last_hour_mm": float(p1h) if p1h is not None else None,
-                    "precip_6h_mm": float(p6h) if p6h is not None else None,
-                    "wind_speed_kmh": float(wind) if wind is not None else None,
-                    "raw_text": raw_norm,
-                }
-            )
-        return rows
+        return _nws_observation_rows(data, icao_station)
 
     def get_cli_reports(
         self,
@@ -531,6 +498,78 @@ def _resolve_metar_obs_time_utc(
     return None
 
 
+def _finite_value(value: Any) -> float | None:
+    """Bad optional fields must not discard a station's other measurements."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _observation_time(timestamp: Any, station: str, raw: str | None) -> str | None:
+    try:
+        dt = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        dt = dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+    if dt > datetime.now(timezone.utc):
+        return None
+    header = re.match(r"^(?:(?:METAR|SPECI)\s+)?([A-Z0-9]{4})\s+(\d{6}Z)\b", raw or "")
+    if header and (header[1] != station or header[2] != dt.strftime("%d%H%MZ")):
+        return None
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _nws_observation_rows(data: Any, station: str) -> list[dict[str, Any]]:
+    """Use the same station, UTC and temperature checks for collector and trader."""
+    features = data.get("features") if isinstance(data, dict) else None
+    if not isinstance(features, list):
+        return []
+    rows = []
+    for feature in features:
+        props = feature.get("properties") if isinstance(feature, dict) else None
+        if not isinstance(props, dict):
+            continue
+        source = props.get("station")
+        if source and str(source).rstrip("/").rsplit("/", 1)[-1].upper() != station:
+            continue
+        raw = _normalize_nws_raw_text(props.get("rawMessage"), props.get("textDescription"))
+        obs_time = _observation_time(props.get("timestamp"), station, raw)
+        if not obs_time:
+            continue
+
+        def measurement(key: str) -> float | None:
+            field = props.get(key)
+            return _finite_value(field.get("value")) if isinstance(field, dict) else None
+
+        temp = props.get("temperature")
+        if isinstance(temp, dict) and temp.get("unitCode") not in (None, "wmoUnit:degC", "unit:degC"):
+            continue
+        tc = measurement("temperature")
+        tf = c_to_f(tc)
+        if tc is None:
+            tf, _, _ = parse_metar_exact_temps_f(raw)
+            if tf is not None:
+                tc = round((tf - 32.0) * 5.0 / 9.0, 2)
+        rows.append({
+            "station_icao": station,
+            "obs_time_utc": obs_time,
+            "temp_c": tc,
+            "temp_f": tf,
+            "dewpoint_c": measurement("dewpoint"),
+            "precip_last_hour_mm": measurement("precipitationLastHour"),
+            "precip_6h_mm": measurement("precipitationLast6Hours"),
+            "wind_speed_kmh": measurement("windSpeed"),
+            "raw_text": raw,
+        })
+    return rows
+
+
 def fetch_live_asos_metars(
     station_icaos: Sequence[str],
     *,
@@ -571,15 +610,21 @@ def fetch_live_asos_metars(
             continue
 
         for item in payload:
+            if not isinstance(item, dict):
+                continue
             icao = str(item.get("icaoId") or "").strip().upper()
             raw_ob = str(item.get("rawOb") or "")
-            obs_ts = _resolve_metar_obs_time_utc(item, raw_ob)
-            if not icao or not obs_ts:
+            try:
+                resolved = _resolve_metar_obs_time_utc(item, raw_ob)
+            except (ValueError, OverflowError, OSError):
+                continue
+            obs_ts = _observation_time(resolved, icao, raw_ob)
+            if icao not in batch or not obs_ts:
                 continue
 
             t_exact_f, max6_f, min6_f = parse_metar_exact_temps_f(raw_ob)
 
-            temp_c = item.get("temp")
+            temp_c = _finite_value(item.get("temp"))
             if t_exact_f is not None:
                 temp_f = t_exact_f
                 temp_c_val = round((t_exact_f - 32.0) * 5.0 / 9.0, 2)
@@ -590,16 +635,16 @@ def fetch_live_asos_metars(
                 temp_c_val = None
                 temp_f = None
 
-            if max6_f is None and item.get("maxT") is not None:
-                max6_f = c_to_f(float(item["maxT"]))
-            if min6_f is None and item.get("minT") is not None:
-                min6_f = c_to_f(float(item["minT"]))
+            if max6_f is None:
+                max6_f = c_to_f(_finite_value(item.get("maxT")))
+            if min6_f is None:
+                min6_f = c_to_f(_finite_value(item.get("minT")))
 
-            dew_c = float(item["dewp"]) if item.get("dewp") is not None else None
-            p1h_in = item.get("precip")
-            p1h_mm = round(float(p1h_in) * 25.4, 3) if p1h_in is not None else None
-            p6h_in = item.get("pcp6hr")
-            p6h_mm = round(float(p6h_in) * 25.4, 3) if p6h_in is not None else None
+            dew_c = _finite_value(item.get("dewp"))
+            p1h_in = _finite_value(item.get("precip"))
+            p1h_mm = round(p1h_in * 25.4, 3) if p1h_in is not None else None
+            p6h_in = _finite_value(item.get("pcp6hr"))
+            p6h_mm = round(p6h_in * 25.4, 3) if p6h_in is not None else None
 
             rows.append(
                 {
@@ -919,16 +964,13 @@ def fetch_live_nws_5min_observations(
     user_agent: str = "kalshi-weather-bot/1.0 (real-world-asos-5min)",
     failures_out: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch latest 5-minute NWS ASOS observations across stations concurrently (~1-2s for 40 stations).
+    """Poll stations concurrently and retain valid rows even during partial outages.
 
-    Closes the 30-55 minute blind spot between hourly `:53Z` METAR drops during peak afternoon
-    heating so the trader sees intra-hour temperature surges before quoting same-day highs.
-    Retries transient timeouts/429/5xx once per station, requests uncached GeoJSON (`limit=6` so
-    incomplete/null-temp rows never hide valid temperatures), and logs per-station or batch
-    failures at WARNING level rather than dropping them silently.
+    Retry missing temperatures within the same budget as transport failures.
+    Report lag separately from transport coverage. An hourly METAR may still
+    be fresher than the latest five-minute NWS response for the same station.
     """
     from concurrent.futures import ThreadPoolExecutor
-    import time
 
     clean = sorted({s.strip().upper() for s in icao_stations if s and s.strip().upper().startswith("K")})
     if not clean:
@@ -938,81 +980,33 @@ def fetch_live_nws_5min_observations(
 
     def _fetch_one(client: httpx.Client, icao: str) -> tuple[str, list[dict[str, Any]], str | None]:
         last_err: str | None = None
-        data: dict[str, Any] | None = None
+        query_limit = limit
+        rows: list[dict[str, Any]] = []
         for attempt in range(1, attempts_max + 1):
             try:
                 resp = client.get(
                     f"{NWS_BASE_URL}/stations/{icao}/observations",
-                    params=nws_observations_query_params(limit=limit, lookback_hours=3.0),
+                    params=nws_observations_query_params(limit=query_limit, lookback_hours=3.0),
                 )
                 if resp.status_code == 200:
-                    payload = resp.json()
-                    if isinstance(payload, dict):
-                        data = payload
-                        last_err = None
-                        break
-                    last_err = f"Unexpected JSON type {type(payload).__name__}"
-                elif resp.status_code in (429, 500, 502, 503, 504) and attempt < attempts_max:
-                    last_err = f"HTTP {resp.status_code}"
-                    time.sleep(0.4 * attempt)
-                    continue
+                    batch = _nws_observation_rows(resp.json(), icao)
+                    # Do not combine fields from different revisions of a report.
+                    stamps = {row["obs_time_utc"] for row in batch}
+                    rows = batch + [row for row in rows if row["obs_time_utc"] not in stamps]
+                    if any(row["temp_f"] is not None for row in rows):
+                        return icao, rows, None
+                    # A longer window can reach past a run of null fields.
+                    query_limit = max(limit, 12)
+                    last_err = "no usable temperature observations"
                 else:
                     last_err = f"HTTP {resp.status_code}"
-                    break
+                    if resp.status_code not in (429, 500, 502, 503, 504):
+                        break
             except Exception as exc:
-                last_err = f"{type(exc).__name__}: {exc}"
-                if attempt < attempts_max:
-                    time.sleep(0.4 * attempt)
-                    continue
-                break
-
-        if data is None:
-            return icao, [], last_err or "empty response"
-
-        rows: list[dict[str, Any]] = []
-        for feat in data.get("features") or []:
-            props = feat.get("properties") or {}
-            obs_ts = props.get("timestamp")
-            if not obs_ts:
-                continue
-            try:
-                dt = datetime.fromisoformat(str(obs_ts).replace("Z", "+00:00"))
-                if dt.tzinfo is None:
-                    continue
-                obs_iso = dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            except ValueError:
-                continue
-            temp_c = (props.get("temperature") or {}).get("value")
-            dew_c = (props.get("dewpoint") or {}).get("value")
-            p1h = (props.get("precipitationLastHour") or {}).get("value")
-            p6h = (props.get("precipitationLast6Hours") or {}).get("value")
-            wind = (props.get("windSpeed") or {}).get("value")
-            raw_norm = _normalize_nws_raw_text(
-                props.get("rawMessage"), props.get("textDescription")
-            )
-            tf_val = c_to_f(float(temp_c)) if temp_c is not None else None
-            tc_val = float(temp_c) if temp_c is not None else None
-            if tf_val is None and raw_norm and "RMK" in raw_norm:
-                tf_exact, _, _ = parse_metar_exact_temps_f(raw_norm)
-                if tf_exact is not None:
-                    tf_val = tf_exact
-                    tc_val = round((tf_exact - 32.0) * 5.0 / 9.0, 2)
-            rows.append(
-                {
-                    "station_icao": icao,
-                    "obs_time_utc": obs_iso,
-                    "temp_c": tc_val,
-                    "temp_f": tf_val,
-                    "dewpoint_c": float(dew_c) if dew_c is not None else None,
-                    "precip_last_hour_mm": float(p1h) if p1h is not None else None,
-                    "precip_6h_mm": float(p6h) if p6h is not None else None,
-                    "wind_speed_kmh": float(wind) if wind is not None else None,
-                    "raw_text": raw_norm,
-                }
-            )
-        if not rows:
-            return icao, [], "no parseable observations returned"
-        return icao, rows, None
+                last_err = type(exc).__name__
+            if attempt < attempts_max:
+                time.sleep(0.4 * attempt)
+        return icao, rows, last_err or "empty response"
 
     results: list[dict[str, Any]] = []
     failed: dict[str, str] = {}
@@ -1034,6 +1028,19 @@ def fetch_live_nws_5min_observations(
         logger.warning("Live NWS 5-min ASOS batch fetch failed: %s", exc)
         for icao in clean:
             failed.setdefault(icao, f"{type(exc).__name__}: {exc}")
+    latest: dict[str, str] = {}
+    for row in results:
+        station = row["station_icao"]
+        if row["temp_f"] is not None:
+            latest[station] = max(latest.get(station, ""), row["obs_time_utc"])
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lagging = sorted(station for station, stamp in latest.items() if stamp < cutoff)
+    if lagging:
+        logger.warning(
+            "NWS temperatures older than 30m at %d/%d responding stations: %s. "
+            "Check combined METAR and station freshness before entry.",
+            len(lagging), len(latest), ", ".join(lagging),
+        )
     if failures_out is not None and failed:
         failures_out.update(failed)
     if failed:
