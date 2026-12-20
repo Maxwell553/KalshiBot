@@ -69,7 +69,14 @@ history in place.
 
 ### Live execution health
 
-In full production with live-informed alpha, loss feedback reduces maker entry size to the existing defensive tier (25% before rounding) instead of disabling the segment or canceling its resting orders solely due to past losses. Existing recovery sizing still applies. There is no fixed 40¢ spread ceiling and no additional per-cycle or resting maker count limit. Two-sided prices, post-only checks, signal thresholds, data freshness, reconciliation, the hourly order budget and funded exposure limits still apply. Demo, pilot and non-alpha profiles retain their previous limits.
+When the overnight profile is **off**, full production live-informed alpha reduces
+maker entry size to 25% before rounding after severe losses. Existing recovery
+sizing still applies. It has no fixed 40¢ spread ceiling or extra order count
+limits per cycle or across resting makers. The overnight profile restores those
+limits and can disable a losing segment. Both profiles enforce two-sided prices,
+post-only entries, signal thresholds, data freshness, reconciliation, the hourly
+order budget and funded exposure limits. Demo, pilot and non-alpha profiles
+retain their previous limits.
 
 The full production loop listens for private fills independently of the optional depth guard. A fill or a gap in that stream blocks new submissions until a complete account read verifies the evidence. The trading thread handles reconciliation between scans and checks for missed notifications every 55 seconds, or every 15 seconds while disconnected. A transport failure while connected can bring one check forward to 15 seconds per idle period. The shared rate limit and scan deadline still apply. These checks cannot submit orders. The full trader can discard a snapshot and repeat all reads once after half a second when each disputed order has a pending fill notification. This covers inconsistent resting membership, balanced partial fills, a short receipt total, or an unsettled position difference explained exactly by new receipts. A persistent disagreement keeps submissions blocked. An interrupted connection can be warmed before a new account snapshot. Opening orders still require fresh exchange status within two seconds.
 
