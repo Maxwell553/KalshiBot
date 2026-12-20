@@ -442,3 +442,49 @@ def test_fill_notification_preempts_early_poll(account, monkeypatch):
     assert reads == [(55, False), (55, True)]
     assert not w.pending and order(t) == ("canceled", .25, 0)
     t.demo_client.create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["partial", "persistent", "unrelated", "price", "owner",
+                                  "unbalanced", "reverse", "fee", "no_hint", "stop"])
+def test_fresh_snapshot_for_partial_fill_only(account, monkeypatch, case):
+    from kalshi_weather import demo_trader
+
+    trader, row, _, working = account
+    trader._full_strategy = True
+    trader._fill_wakeup = w = FillWakeup()
+    if case != "no_hint":
+        w.notify(dict(order_id="different" if case == "unrelated" else "o", trade_id="f"))
+    partial(trader, row)
+    row.update(status="resting", remaining_count_fp=".75", maker_fill_cost_dollars=".20")
+    prior = dict(row, fill_count_fp="0", remaining_count_fp="1", maker_fill_cost_dollars="0")
+    prior.update({
+        "price": dict(yes_price_dollars=".19"), "owner": dict(client_order_id="reused"),
+        "unbalanced": dict(remaining_count_fp=".75"),
+        "reverse": dict(fill_count_fp=".5", remaining_count_fp=".5"),
+    }.get(case, {}))
+    working.append(prior)
+    if case == "fee":
+        row["maker_fees_dollars"] = ".04"
+    trader._stop_requested = case == "stop"
+    clock = Clock()
+    monkeypatch.setattr(demo_trader, "time", clock)
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        assert order(trader) == ("resting", 0, 1)
+        assert not trader.storage.conn.execute("SELECT 1 FROM demo_fills").fetchall()
+        if case == "partial":
+            working[:] = [dict(row)]
+
+    clock.sleep = sleep
+    trader._reconcile_account()
+    ok = case == "partial"
+    assert waits == ([.5] if case in ("partial", "persistent") else [])
+    assert trader._last_reconciliation_ok == ok
+    assert order(trader) == (("resting", .25, .75) if ok else ("resting", 0, 1))
+    assert trader.demo_client.get_balance.call_count == 1 + len(waits)
+    assert trader.storage.conn.execute("SELECT COUNT(*) FROM demo_fills").fetchone()[0] == int(ok)
+    assert w.pending == (case not in ("partial", "no_hint"))
+    trader.demo_client.create_order.assert_not_called()
+    trader.demo_client.cancel_order.assert_not_called()

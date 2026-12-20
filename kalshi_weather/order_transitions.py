@@ -11,7 +11,7 @@ from .order_changes import effective
 
 
 class WorkingOrderMismatch(UncertainOrder):
-    """Working and historical views disagree on the resting order IDs."""
+    """Working and historical views may straddle a fill. Neither is authoritative alone."""
 
     def __init__(self, order_ids):
         super().__init__("Working order list and history disagree")
@@ -21,6 +21,18 @@ class WorkingOrderMismatch(UncertainOrder):
 def require(ok, reason):
     if not ok:
         raise UncertainOrder(reason)
+
+
+def _earlier_partial(working, history, filled, initial):
+    """A balanced, earlier quantity can justify a reread, never release risk."""
+    mutable = {"fill_count_fp", "fill_count", "remaining_count_fp", "remaining_count",
+               "maker_fill_cost_dollars", "taker_fill_cost_dollars",
+               "maker_fees_dollars", "taker_fees_dollars", "last_update_time"}
+    if ({k: v for k, v in working.items() if k not in mutable}
+            != {k: v for k, v in history.items() if k not in mutable}):
+        return False
+    earlier = quantity(working, "fill_count")
+    return earlier < filled and earlier + quantity(working, "remaining_count") == initial
 
 
 def position_risk(row):
@@ -188,6 +200,7 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
     required.update(owned)
     required.update(oid for oid,o in remote.items()
                     if o.get("client_order_id") in pending or quantity(o, "fill_count"))
+    partial_changes = set()
     for oid in required | active.keys() | by_order.keys():
         require(oid in remote, "Missing terminal order evidence")
         row = remote[oid]
@@ -224,7 +237,10 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
             require(prior["status"] == "resting" or prior["status"] == row["status"],
                     "Previously terminal order changed")
         if oid in active:
-            require(active[oid] == row and tk not in paid, "Changed or settled working order")
+            require(tk not in paid, "Changed or settled working order")
+            if active[oid] != row:
+                require(_earlier_partial(active[oid], row, filled, initial), "Changed or settled working order")
+                partial_changes.add(oid)
         receipts = by_order[oid]
         require(sum((quantity(f,"count") for f in receipts),D(0)) == filled, "Missing fill receipt")
         for f in receipts:
@@ -236,6 +252,8 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
                     (px <= price if side == "bid" else px >= price)
                     and not (original["post_only"] and f["is_taker"]), "Fill conflicts with order terms")
         economics(row, receipts, now)
+    if partial_changes:
+        raise WorkingOrderMismatch(partial_changes)
 
 
 def check_account(client, db, env, working, fills, positions, settlements):
