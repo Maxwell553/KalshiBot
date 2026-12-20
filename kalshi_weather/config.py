@@ -220,6 +220,8 @@ class BotSettings(BaseSettings):
     )
 
     # Execution venue & concurrency controls deliberately outside frozen strategy profiles.
+    coordinated_reads: bool = Field(default=False, alias="KALSHI_COORDINATED_READS")
+    background_observations: bool = Field(default=False, alias="KALSHI_BACKGROUND_OBSERVATIONS")
     mirror_public_makers: bool = Field(default=False, alias="KALSHI_MIRROR_PUBLIC_MAKERS")
     enable_diversified_maker: bool = Field(
         default=False, alias="KALSHI_ENABLE_DIVERSIFIED_MAKER"
@@ -309,6 +311,8 @@ class BotSettings(BaseSettings):
             and bool(self.api_key_id.get_secret_value().strip()),
             "private_key_path_configured": self.private_key_path is not None,
             "db_path": str(self.db_path),
+            "coordinated_reads": self.coordinated_reads,
+            "background_observations": self.background_observations,
             "poll_interval_minutes": self.poll_interval_minutes,
             "open_meteo_models": self.open_meteo_models,
             "fetch_orderbooks": self.fetch_orderbooks,

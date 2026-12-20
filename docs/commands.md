@@ -28,6 +28,15 @@ The general form is `python -m kalshi_weather [--env-file PATH] COMMAND [OPTIONS
 | `prod-readiness`, `live-smoke-test` | Inspect the configured environment and exchange connectivity |
 | `cost-pilot --verify-account` | Read the dedicated production account using authenticated GET requests |
 
+### Optional observation and request coordination
+
+Both settings default to false. Neither changes the strategy, order sizes, risk caps or venue selection. Existing processes read settings at launch. These switches do not authorize restarting, trading or scaling.
+
+* `KALSHI_COORDINATED_READS=true` shares read timing across the collector, trader and chart using the same resolved database path on one host. Keep all three settings consistent. The adjacent `*.reads.sqlite` file holds request timing only. Allow its creation in the ledger directory. Never remove it while clients are using it. No account data or market responses are cached there. The trader still requests a fresh balance and rechecks deadlines before submission. The chart can defer a tick and display the existing timestamped ledger snapshot. Independent tools, other machines and other ledger paths do not participate.
+* `KALSHI_BACKGROUND_OBSERVATIONS=true` runs a worker inside the existing `collect --loop` process lock. Use with coordinated reads. Once per minute it checks the [AviationWeather bulk METAR cache](https://aviationweather.gov/data/api/) and schedules up to eight additional NWS stations with four concurrent workers. Half the slots rotate by oldest attempt. Remaining slots prioritize working quotes, unsettled markets and stations nearing the age limit. Unsettled activity may include closed positions. Reports under eight minutes old need no supplemental station poll. Existing direct feeds, including corrections, continue. Bulk data can only add new timestamps. Stopping the collector stops its worker.
+
+For a trial, start with an isolated demo ledger. Compare station coverage and receipt age at pricing, missing reports, cooldowns, API retries, sweep duration, and skips due to aging account or weather data. Check that the per-station polling budget is adequate as the universe changes. Keep direct order checks and the clock limits intact. Disable the flags at the next authorized launch to revert. Do not change the ledger or historical evidence.
+
 ## Order-capable commands
 
 | Command | Effect |

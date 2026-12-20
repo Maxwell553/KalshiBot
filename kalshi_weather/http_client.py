@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from kalshi_weather.read_budget import ReadBudget, retry_delay
+
 logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
@@ -31,6 +33,7 @@ class RateLimitedHttpClient:
         backoff_base_seconds: float = 0.6,
         backoff_max_seconds: float = 30.0,
         adaptive_pacing: bool = False,
+        budget: ReadBudget | None = None,
     ) -> None:
         headers = {"User-Agent": user_agent}
         if default_headers:
@@ -46,6 +49,7 @@ class RateLimitedHttpClient:
         self._backoff_max = backoff_max_seconds
         self._lock = threading.Lock()
         self._last_request_by_host: dict[str, float] = {}
+        self.budget = budget
         self._adaptive = adaptive_pacing
         self._slow_until: dict[str, float] = {}
         self._cooldown: dict[str, float] = {}
@@ -114,6 +118,9 @@ class RateLimitedHttpClient:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("Public read deadline expired")
             self._pace(host, deadline)
+            if self.budget:
+                self.budget.acquire(host, self._min_interval, deadline=deadline,
+                                    max_wait=5 if self.budget.role == "trader" else 35)
             try:
                 if deadline is None:
                     response = self._client.get(url, params=params)
@@ -142,6 +149,12 @@ class RateLimitedHttpClient:
 
             if response.status_code in RETRYABLE_STATUS_CODES:
                 delay = self._compute_retry_delay(attempt, response)
+                if self.budget and response.status_code == 429:
+                    cooldown = retry_delay(response.headers, max(delay, 1.0))
+                    self.budget.defer(host, cooldown)
+                    if cooldown > self._backoff_max or (self.budget.role == "trader" and cooldown > 5):
+                        response.raise_for_status()
+                    delay = cooldown
                 if self._adaptive and response.status_code == 429:
                     with self._lock:
                         until = time.monotonic() + delay

@@ -34,6 +34,8 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 import httpx
+
+from kalshi_weather.read_budget import ReadBudget, YieldRead, retry_delay
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -115,6 +117,7 @@ class KalshiDemoClient:
         safety_guard: SafetyGuard,
         timeout_seconds: float = 20.0,
         min_request_interval_seconds: float = 0.20,
+        budget: ReadBudget | None = None,
     ) -> None:
         # HARD SAFETY CHECK: enforce demo host lock (or verified two-key production lock)
         safety_guard.assert_venue(trading_base_url)
@@ -134,6 +137,7 @@ class KalshiDemoClient:
         self._private_key = load_private_key(private_key_path)
         self.safety_guard = safety_guard
         self._base_path = urlparse(self.base_url).path.rstrip("/")
+        self.budget = budget
         self._min_interval = max(0.0, float(min_request_interval_seconds))
         self._last_req_mono: float = 0.0
         self.trading_session = object()
@@ -194,6 +198,10 @@ class KalshiDemoClient:
         resp: httpx.Response | None = None
         for attempt in range(1, max_attempts + 1):
             self._pace()
+            balance = m_up == "GET" and endpoint_path == "/portfolio/balance"
+            if balance and self.budget:
+                self.budget.acquire("balance", 1.1, max_wait=3)
+                self._last_req_mono = time.monotonic()
             self.safety_guard.assert_venue(base)
             headers = self._auth_headers(m_up, endpoint_path)
             if m_up == "POST":
@@ -237,6 +245,13 @@ class KalshiDemoClient:
                 json=json_body,
                 headers=headers,
             )
+            if balance and self.budget and resp.status_code == 429:
+                cooldown = retry_delay(resp.headers, 1.5 * attempt)
+                self.budget.defer("balance", cooldown)
+                if self.budget.role == "chart":
+                    raise YieldRead("Chart deferred after throttling")
+                if cooldown > 10:
+                    resp.raise_for_status()
             retry_codes = (429, 502, 504) if m_up in ("GET", "DELETE") else (429,)
             if resp.status_code in retry_codes and attempt < max_attempts:
                 retry_after = resp.headers.get("Retry-After")

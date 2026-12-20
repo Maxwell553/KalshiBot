@@ -37,6 +37,7 @@ from kalshi_weather import order_receipts, order_transitions, post_submit_check
 from kalshi_weather.config import BotSettings
 from kalshi_weather import maker_feedback, mirror_evidence, public_makers
 from kalshi_weather.fees import compute_fee, net_ev_per_contract
+from kalshi_weather.read_budget import ReadBudget
 from kalshi_weather.http_client import RateLimitedHttpClient
 from kalshi_weather.kalshi_demo import KalshiDemoClient
 from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
@@ -267,10 +268,11 @@ class DemoTrader:
         self.safety_guard.assert_startup_safe()
 
         self.storage = WeatherStorage(settings.db_path)
+        self.read_budget = ReadBudget(settings.db_path, role="trader") if settings.coordinated_reads else None
         # Read open demo books via public DEMO read-only client
-        self.demo_public = KalshiPublicClient(base_url=settings.trading_base_url)
+        self.demo_public = KalshiPublicClient(base_url=settings.trading_base_url, budget=self.read_budget)
         # Strictly read-only public Production market data client for fresh Bayesian reference priors
-        self.prod_public = KalshiPublicClient(base_url=settings.market_data_base_url)
+        self.prod_public = KalshiPublicClient(base_url=settings.market_data_base_url, budget=self.read_budget)
         self.demo_client: KalshiDemoClient | None = None
         if not dry_run:
             api_key = (
@@ -288,6 +290,7 @@ class DemoTrader:
                 api_key_id=api_key,
                 private_key_path=settings.private_key_path,
                 safety_guard=self.safety_guard,
+                budget=self.read_budget,
             )
         self._stop_requested = False
         self._trading_env = (settings.safety.trading_env or "demo").strip().lower()
@@ -1236,6 +1239,7 @@ class DemoTrader:
             # The collector can retry in the background. A trader is holding
             # an account snapshot and must return promptly to risk checks.
             with (RateLimitedHttpClient(user_agent="kalshi-weather-demo/0.2",
+                                        budget=getattr(self, "read_budget", None),
                                         timeout_seconds=3, max_retries=0) as http,
                   OpenMeteoEnsembleClient(http_client=http) as om):
                 batch = om.fetch_highres_conus_batch(
@@ -1293,14 +1297,16 @@ class DemoTrader:
         if not icaos:
             return 0
         try:
-            obs = fetch_live_asos_metars(icaos, hours=6, timeout_seconds=10.0)
+            budget = getattr(self, "read_budget", None)
+            options = {"budget": budget} if budget else {}
+            obs = fetch_live_asos_metars(icaos, hours=6, timeout_seconds=10.0, **options)
             if not obs:
                 logger.warning(
                     "Live 0.1°C ASOS METAR refresh returned 0 observations across %d stations; retrying once.",
                     len(icaos),
                 )
                 time.sleep(0.35)
-                obs = fetch_live_asos_metars(icaos, hours=6, timeout_seconds=10.0)
+                obs = fetch_live_asos_metars(icaos, hours=6, timeout_seconds=10.0, **options)
             stored = 0
             if obs:
                 stored = self.storage.insert_nws_observations(obs)
@@ -1383,6 +1389,7 @@ class DemoTrader:
                         max_workers=10,
                         user_agent=self.settings.nws_user_agent,
                         failures_out=failures_5m,
+                        **options,
                     )
                     if obs_5m:
                         stored_5m = self.storage.insert_nws_observations(obs_5m)
@@ -1468,6 +1475,7 @@ class DemoTrader:
                     user_agent=self.settings.nws_user_agent,
                     default_headers={"Accept": "application/geo+json"},
                     min_interval_seconds=0.2,
+                    budget=getattr(self, "read_budget", None),
                     timeout_seconds=8.0,
                     max_retries=0,
                 ) as http,

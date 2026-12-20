@@ -12,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from kalshi_weather.config import DEFAULT_PUBLIC_MARKET_DATA_BASE_URL
+from kalshi_weather.read_budget import ReadBudget
 from kalshi_weather.http_client import RateLimitedHttpClient
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,7 @@ class KalshiPublicClient:
         self,
         base_url: str = DEFAULT_PUBLIC_MARKET_DATA_BASE_URL,
         http_client: RateLimitedHttpClient | None = None,
+        budget: ReadBudget | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self._owns_http = http_client is None
@@ -111,6 +113,7 @@ class KalshiPublicClient:
             user_agent="kalshi-weather-collector/0.1",
             min_interval_seconds=0.42,
             adaptive_pacing=True,
+            budget=budget,
         )
 
     def close(self) -> None:

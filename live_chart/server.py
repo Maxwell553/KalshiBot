@@ -16,6 +16,7 @@ Architecture:
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import logging
 import os
@@ -347,6 +348,7 @@ class KalshiLivePoller:
         self._resting_orders: int | None = None
         self._last_poll_ms: int | None = None
         self._last_error: str | None = None
+        self._snapshot_path: Path | None = None
         self._active: bool = False
         self._trading_env: str = "production"
 
@@ -426,12 +428,14 @@ class KalshiLivePoller:
             }
 
     def _build_readonly_client(self) -> Any:
+        from kalshi_weather.read_budget import ReadBudget
         from kalshi_weather.config import load_settings
         from kalshi_weather.kalshi_demo import KalshiDemoClient
         from kalshi_weather.safety import SafetyGuard
 
         settings = load_settings(self.env_file)
         self._trading_env = settings.safety.trading_env.strip().lower()
+        self._snapshot_path = settings.db_path if settings.coordinated_reads else None
         api_key = settings.api_key_id.get_secret_value().strip() if settings.api_key_id else ""
         if not api_key or settings.private_key_path is None or not settings.private_key_path.is_file():
             raise RuntimeError("Missing Kalshi API credentials in env file for live polling")
@@ -443,9 +447,30 @@ class KalshiLivePoller:
             safety_guard=guard,
             timeout_seconds=10.0,
             min_request_interval_seconds=0.25,
+            budget=ReadBudget(settings.db_path, role="chart") if settings.coordinated_reads else None,
         )
 
+    def _recent_snapshot(self) -> bool:
+        """The SQLite overlay already has this tick. Only defer for a real, recent receipt."""
+        if self._snapshot_path is None:
+            return False
+        try:
+            with closing(_open_readonly(self._snapshot_path)) as db:
+                row = db.execute("""
+                    SELECT snapshot_ts FROM demo_account_snapshots
+                    WHERE trading_env=? AND balance_dollars IS NOT NULL
+                      AND portfolio_value_dollars IS NOT NULL
+                    ORDER BY snapshot_ts DESC LIMIT 1""", (self._trading_env,)).fetchone()
+            if row:
+                stamp = datetime.fromisoformat(row[0])
+                return stamp.tzinfo is not None and 0 <= time.time()-stamp.timestamp() < self.balance_interval_sec
+        except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+            pass
+        return False
+
     def _run_loop(self) -> None:
+        from kalshi_weather.read_budget import YieldRead
+
         client = None
         last_fills_mono = 0.0
         last_cash: float | None = None
@@ -456,6 +481,8 @@ class KalshiLivePoller:
             try:
                 if client is None:
                     client = self._build_readonly_client()
+                if self._recent_snapshot():
+                    raise YieldRead("Using recent timestamped snapshot")
                 bal = client.get_balance()
                 now_ms = int(time.time() * 1000)
                 cash = round(float(bal.balance_dollars), 4)
@@ -522,6 +549,12 @@ class KalshiLivePoller:
                 tick_added = self._append_tick(tick)
                 if (tick_added or fills_added) and self._on_update is not None:
                     self._on_update()
+            except YieldRead:
+                # The ledger overlay already carries the trader's timestamped snapshot.
+                # Never advance the tick clock with cached values.
+                with self._lock:
+                    self._active = False
+                    self._open_positions = self._resting_orders = None
             except Exception as exc:
                 with self._lock:
                     self._last_error = str(exc)

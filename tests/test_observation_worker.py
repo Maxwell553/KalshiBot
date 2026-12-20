@@ -1,0 +1,115 @@
+from datetime import datetime, timezone
+import gzip
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from kalshi_weather import observation_worker as worker
+from kalshi_weather.observation_index import latest_usable_temperature
+from kalshi_weather.storage import WeatherStorage
+from kalshi_weather import storage
+
+HEADER = 'station_id,observation_time,raw_text,temp_c,precip_in\n'
+LINE = 'KDFW,2026-12-10T10:53:00.000Z,METAR KDFW 101053Z RMK T01220083,12,0.1\n'
+
+
+def rows(text):
+    return worker.cache_rows(gzip.compress((HEADER+text).encode()), {'KDFW'})
+
+
+def test_archive_station_timestamp_and_ambiguity():
+    row, = rows(LINE)
+    assert row['temp_f'] == pytest.approx(53.96)
+    assert row['precip_last_hour_mm'] == pytest.approx(2.54)
+    assert not rows(LINE.replace('METAR KDFW', 'METAR KORD'))
+    assert not rows(LINE.replace('101053Z', '101054Z'))
+    assert not rows(LINE.replace('2026-', '2999-'))
+    assert not rows(LINE+LINE.replace('T0122','T0111'))
+    assert not rows(LINE.replace('T01220083,12','NAN,nan'))
+    with pytest.raises(gzip.BadGzipFile):
+        worker.cache_rows(b'uncompressed', {'KDFW'})
+
+
+def test_bulk_cannot_undo_correction_or_change_receipt(tmp_path, monkeypatch):
+    with WeatherStorage(tmp_path/'weather.sqlite') as store:
+        t = ['2026-12-10T11:00:00Z']
+        monkeypatch.setattr(storage,'utc_now_iso',lambda:t[0])
+        assert store.insert_nws_observations(rows(LINE), new_times_only=True) == 1
+        assert latest_usable_temperature(store.conn,datetime.fromisoformat(t[0]),'KDFW') is None
+        t[0] = '2026-12-10T11:01:00Z'
+        assert store.insert_nws_observations(rows(LINE), new_times_only=True) == 0
+        assert store.insert_nws_observations(rows(LINE.replace('T0122','T0111'))) == 1
+        t[0] = '2026-12-10T11:02:00Z'
+        assert store.insert_nws_observations(rows(LINE), new_times_only=True) == 0
+        old, = store.conn.execute('select fetched_at from nws_observation_revisions')
+        assert old[0]=='2026-12-10T11:00:00Z'
+        new, = store.conn.execute('select fetched_at,temp_f from nws_observations')
+        assert new[0]=='2026-12-10T11:01:00Z' and new[1]==pytest.approx(51.98)
+
+
+def test_rotation_is_bounded_even_when_priority_is_saturated():
+    stations = {f'K{i:03}' for i in range(200)}
+    priority = {'K198','K199'}
+    attempts = {}
+    for minute in range(50):
+        batch = worker.select_stations(stations,priority,{'K199':26},attempts,60*minute)
+        assert len(batch)==len(set(batch))==8
+        assert priority <= set(batch)
+        attempts.update(dict.fromkeys(batch,60*minute))
+    assert set(attempts)==stations
+
+
+def test_cache_backoff_does_not_stop_other_feed(monkeypatch,tmp_path):
+    with WeatherStorage(tmp_path/'weather.sqlite') as store:
+        store.get_unique_stations = lambda:[dict(icao_station='KDFW')]
+        bulk = Mock(return_value=httpx.Response(
+            429, headers={'Retry-After':'150'}, request=httpx.Request('GET',worker.CACHE)))
+        monkeypatch.setattr(worker.httpx,'get',bulk)
+        direct = Mock(return_value=rows(LINE))
+        monkeypatch.setattr(worker,'fetch_live_nws_5min_observations',direct)
+        refresh = worker.Refresh()
+        settings = SimpleNamespace(nws_user_agent='test',safety=SimpleNamespace(trading_env='demo'))
+        for _ in range(2):
+            refresh.once(store,settings,threading.Event())
+        bulk.assert_called_once()
+        assert direct.call_args_list[0].args[0]==['KDFW']
+        assert store.conn.execute('select count(*) from nws_observations').fetchone()[0]==1
+
+
+def test_lifecycle(monkeypatch):
+    started = threading.Event()
+    done = threading.Event()
+    def run(settings, stop, budget):
+        started.set()
+        if stop.wait(3):
+            done.set()
+    monkeypatch.setattr(worker,'_run',run)
+    with worker.observation_worker(SimpleNamespace(background_observations=False)):
+        assert not started.is_set()
+    with worker.observation_worker(SimpleNamespace(background_observations=True)):
+        assert started.wait(2)
+    assert done.is_set()
+
+
+def test_recent_network_refresh_spares_top_up_budget():
+    assert worker.select_stations({'KLAS','KDFW'}, {'KLAS'}, {'KLAS':5, 'KDFW':21}, {},100)==['KDFW']
+
+
+def test_scoped_priority(tmp_path):
+    with WeatherStorage(tmp_path/'weather.sqlite') as store:
+        db=store.conn
+        with db:
+            for k,station in [('KXHIGHX','KORD'),('KXRAIN:ABC','KDFW')]:
+                db.execute("""INSERT INTO station_mappings(target_key,series_ticker,icao_station,
+                city_name,settlement_source,rules_excerpt,is_non_obvious_station,dst_lst_note,verified_at)
+                VALUES(?,?,?,'Test','test','test',0,'test','2026-12-10T00:00:00Z')""",(k,k,station))
+            db.execute("""INSERT INTO demo_orders(trading_env, order_id,market_ticker,side,price,
+                count,status,created_at,updated_at) VALUES('demo','1','KXHIGHX-TEST','bid',.5,
+                1,'resting','2026-12-10T00:00:00Z','2026-12-10T00:00:00Z')""")
+            db.execute("""INSERT INTO demo_fills(trading_env,fill_id,market_ticker,count,
+                created_time,raw_json) VALUES('demo','1','KXRAIN-TEST-ABC',1,'2026-12-10T00:00:00Z','{}')""")
+        assert worker.priority_stations(db,'demo')=={'KORD','KDFW'}
+        assert not worker.priority_stations(db,'other')

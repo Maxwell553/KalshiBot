@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from kalshi_weather.read_budget import ReadBudget
 from kalshi_weather.http_client import RateLimitedHttpClient
 from kalshi_weather.stations import standard_utc_offset
 
@@ -163,12 +164,14 @@ class OpenMeteoEnsembleClient:
     def __init__(
         self,
         http_client: RateLimitedHttpClient | None = None,
+        budget: ReadBudget | None = None,
     ) -> None:
         self._owns_http = http_client is None
         self._http = http_client or RateLimitedHttpClient(
             user_agent="kalshi-weather-collector/0.1",
             min_interval_seconds=0.2,
             timeout_seconds=30.0,
+            budget=budget,
         )
 
     def close(self) -> None:

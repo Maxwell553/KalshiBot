@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from kalshi_weather.read_budget import ReadBudget
 from kalshi_weather.config import BotSettings
+from kalshi_weather.observation_worker import observation_worker
 from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
 from kalshi_weather.safety import ProcessLock
 from kalshi_weather import settlement_queue
@@ -89,9 +91,11 @@ class Stage1Collector:
     def __init__(self, settings: BotSettings) -> None:
         self.settings = settings
         self.storage = WeatherStorage(settings.db_path)
-        self.kalshi = KalshiPublicClient(base_url=settings.market_data_base_url)
-        self.nws = NWSClient(user_agent=settings.nws_user_agent)
-        self.open_meteo = OpenMeteoEnsembleClient()
+        budget = ReadBudget(settings.db_path, role="collector") if settings.coordinated_reads else None
+        self.read_budget = budget
+        self.kalshi = KalshiPublicClient(base_url=settings.market_data_base_url, budget=budget)
+        self.nws = NWSClient(user_agent=settings.nws_user_agent, budget=budget)
+        self.open_meteo = OpenMeteoEnsembleClient(budget=budget)
         self._stop_requested = False
 
     def close(self) -> None:
@@ -575,7 +579,8 @@ class Stage1Collector:
         icaos = [str(s["icao_station"]) for s in stations if str(s.get("icao_station") or "").startswith("K")]
         if icaos:
             try:
-                asos_rows = fetch_live_asos_metars(icaos, hours=24, timeout_seconds=12.0)
+                asos_rows = fetch_live_asos_metars(icaos, hours=24, timeout_seconds=12.0,
+                                                   budget=self.read_budget)
                 obs_inserted += self.storage.insert_nws_observations(asos_rows)
             except Exception as exc:
                 logger.warning("AviationWeather 24h ASOS batch failed: %s", exc)
@@ -756,7 +761,7 @@ class Stage1Collector:
         signal.signal(signal.SIGTERM, _handle_signal)
 
         lock_path = self.settings.db_path.parent / ".collector.lock"
-        with ProcessLock(lock_path):
+        with ProcessLock(lock_path), observation_worker(self.settings, self.read_budget):
             cycle = 0
             while not self._stop_requested:
                 cycle_start = time.monotonic()
