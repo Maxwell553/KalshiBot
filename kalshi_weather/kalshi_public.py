@@ -111,7 +111,8 @@ class KalshiPublicClient:
         self._owns_http = http_client is None
         self._http = http_client or RateLimitedHttpClient(
             user_agent="kalshi-weather-collector/0.1",
-            min_interval_seconds=0.42,
+            # Keep the slower, unauthenticated background sweep off the trading path.
+            min_interval_seconds=0.65 if budget and budget.role == "collector" else 0.42,
             adaptive_pacing=True,
             budget=budget,
         )

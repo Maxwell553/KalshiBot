@@ -252,3 +252,50 @@ def test_isolated_pilot_finds_archived_execution_and_rejects_later_omission(pilo
     with pytest.raises(SafetyViolationError):
         trader._reconcile_account()
     assert not trader._ready
+
+
+@pytest.mark.parametrize("fault", ["none", "delay", "missing", "history", "resting", "cancel"])
+def test_graceful_drain_verifies_fill_since_previous_cycle(account, monkeypatch, fault):
+    from kalshi_weather import live_trader
+    from types import SimpleNamespace
+    trader, row, history, working = account
+    trader._full_strategy = trader._stop_requested = True
+    monkeypatch.setattr(live_trader, "time", SimpleNamespace(sleep=lambda _: None))
+    partial(trader, row)
+    working.append(dict(row, status="resting", remaining_count_fp=".75"))
+    client = trader.demo_client
+
+    def cancel(**kwargs):
+        if fault == "cancel":
+            raise RuntimeError("no acknowledgement")
+        if fault != "resting":
+            working.clear()
+        return dict(order_id="o", ticker=TK, reduced_by_fp=".75")
+
+    client.cancel_order.side_effect = cancel
+    if fault == "history":
+        history.clear()
+    receipts = client.get_fills.return_value
+    attempts = []
+
+    def fills(**kwargs):
+        # No terminal upsert while the individual receipt is still in flight.
+        assert order(trader) == ("resting", 0, 1)
+        attempts.append(1)
+        if fault == "missing" or (fault == "delay" and len(attempts) == 1):
+            return []
+        return receipts
+
+    client.get_fills.side_effect = fills
+    if fault in ("none", "delay"):
+        result = live_trader.LiveTrader._drain_resting_quotes(trader)
+        assert result.canceled == 1 and not result.failed
+        assert order(trader) == ("canceled", .25, 0)
+        assert trader.storage.conn.execute("SELECT sum(count) FROM demo_fills").fetchone()[0] == .25
+        assert len(attempts) == (2 if fault == "delay" else 1)
+    else:
+        with pytest.raises(SafetyViolationError, match="unverified"):
+            live_trader.LiveTrader._drain_resting_quotes(trader)
+        assert order(trader) == ("resting", 0, 1)
+    client.cancel_order.assert_called_once()
+    client.create_order.assert_not_called()

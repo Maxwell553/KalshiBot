@@ -14,6 +14,7 @@ import httpx
 
 from kalshi_weather.read_budget import retry_delay
 from kalshi_weather.stations import build_target_key
+from kalshi_weather.weather_gateway import GatewayFeed
 from kalshi_weather.weather_madis import MadisFeed
 from kalshi_weather.storage import WeatherStorage
 from kalshi_weather.weather_nws import _metar_rows, fetch_live_nws_5min_observations
@@ -94,6 +95,7 @@ class Refresh:
         self.budget = budget
         self.attempts = {}
         self.madis = MadisFeed()
+        self.gateway = GatewayFeed()
         self.cache_due = self.nws_due = 0.
 
     def once(self, store, settings, stop):
@@ -120,9 +122,12 @@ class Refresh:
                 logger.warning("Bulk METAR unavailable (%s). Retaining direct feeds.", type(exc).__name__)
         if getattr(settings, "madis_observations", False):
             self.madis.refresh(store, stations, settings.nws_user_agent, self.budget, stop)
+        ages = latest_ages(store.conn, time.time())
+        if getattr(settings, "gateway_observations", False):
+            self.gateway.refresh(store, {s: a for s, a in ages.items() if s in stations},
+                                 settings.nws_user_agent, self.budget, stop)
         if stop.is_set() or time.monotonic() < self.nws_due:
             return
-        ages = latest_ages(store.conn, time.time())
         priority = priority_stations(store.conn, settings.safety.trading_env)
         now = time.monotonic()
         batch = select_stations(stations, priority, ages, self.attempts, now)

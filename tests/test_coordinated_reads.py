@@ -141,3 +141,23 @@ def test_chart_uses_only_recent_matching_ledger_snapshot(tmp_path, monkeypatch):
     for delta in (-1,6):
         monkeypatch.setattr(server,'time',SimpleNamespace(time=lambda:stamp+delta))
         assert not chart._recent_snapshot()
+
+
+def test_public_collector_and_signed_pages_are_independent(clock, tmp_path):
+    from kalshi_weather.kalshi_public import KalshiPublicClient
+    path = tmp_path / 'ledger.sqlite'
+    public = ReadBudget(path, role='collector')
+    signed = ReadBudget(path, role='trader')
+    with KalshiPublicClient(base_url="https://example.test", budget=public) as client:
+        public.acquire("example.test", client._http._min_interval)
+        public.acquire("example.test", client._http._min_interval)
+        assert clock.monotonic() == pytest.approx(.65)
+        public.defer("example.test", 30)
+        signed.acquire("signed-markets", .30)
+        signed.acquire("signed-markets", .30)
+        assert clock.monotonic() == pytest.approx(.95)
+        signed.defer("signed-markets", 30)
+        with pytest.raises(TimeoutError):
+            signed.acquire("signed-markets", .30, max_wait=5)
+        signed.acquire("balance", 1.1)
+        assert clock.monotonic() == pytest.approx(.95)

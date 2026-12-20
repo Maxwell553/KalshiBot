@@ -221,6 +221,7 @@ class BotSettings(BaseSettings):
 
     # Execution venue & concurrency controls deliberately outside frozen strategy profiles.
     coordinated_reads: bool = Field(default=False, alias="KALSHI_COORDINATED_READS")
+    gateway_observations: bool = Field(default=False, alias="KALSHI_GATEWAY_OBSERVATIONS")
     madis_observations: bool = Field(default=False, alias="KALSHI_MADIS_OBSERVATIONS")
     background_observations: bool = Field(default=False, alias="KALSHI_BACKGROUND_OBSERVATIONS")
     mirror_public_makers: bool = Field(default=False, alias="KALSHI_MIRROR_PUBLIC_MAKERS")
@@ -314,6 +315,7 @@ class BotSettings(BaseSettings):
             "db_path": str(self.db_path),
             "coordinated_reads": self.coordinated_reads,
             "background_observations": self.background_observations,
+            "gateway_observations": self.gateway_observations,
             "madis_observations": self.madis_observations,
             "poll_interval_minutes": self.poll_interval_minutes,
             "open_meteo_models": self.open_meteo_models,

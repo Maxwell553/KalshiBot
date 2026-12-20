@@ -637,9 +637,12 @@ class DemoTrader:
         """Fail-safe cancel-all hook for all resting orders on Kalshi's book."""
         if self.dry_run or self.demo_client is None:
             return EmergencyCancelResult(reason=reason)
+        # A stop can interrupt a cycle before the final drain. In both paths
+        # defer terminal status to the full strategy's verified account scan.
+        draining = getattr(self, "_full_strategy", False) and self._stop_requested
         res = cancel_all_resting_orders(
             self.demo_client,
-            storage=self.storage,
+            storage=None if draining else self.storage,
             trading_env=self._trading_env,
             reason=reason,
         )
@@ -3026,9 +3029,13 @@ class DemoTrader:
                 continue
             try:
                 started = datetime.now(timezone.utc)
-                mkts = self.demo_public.list_markets(
-                    series_ticker=st, status="open", limit=200, require_complete=True
-                )
+                if (getattr(self, "_full_strategy", False) and self._trading_env == "production"
+                        and self.demo_client is not None and self.settings.coordinated_reads):
+                    mkts = self.demo_client.open_market_pages(st)
+                else:
+                    mkts = self.demo_public.list_markets(
+                        series_ticker=st, status="open", limit=200, require_complete=True
+                    )
                 received = datetime.now(timezone.utc)
             except Exception as exc:
                 logger.warning("Market fetch failed for %s: %s", st, exc)

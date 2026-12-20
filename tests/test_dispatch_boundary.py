@@ -190,3 +190,49 @@ def test_fractional_remainder_cannot_mask_new_exposure(qty, book):
     assert DemoTrader._resting_exit(dict(book_side=book, remaining_count_fp=".75"), qty)
     assert not DemoTrader._resting_exit(dict(book_side=book, remaining_count_fp=".76"), qty)
     assert not DemoTrader._resting_exit(dict(book_side=book), qty)
+
+
+def test_signed_market_cursor_and_rate_limit(bot):
+    api = bot.demo_client
+    api.budget = Mock()
+    req = httpx.Request("GET", "https://example.invalid/markets")
+    first = {"ticker": "KXHIGH-A"}
+    second = {"ticker": "KXHIGH-B"}
+    api._client.request.side_effect = [
+        httpx.Response(429, request=req, headers={"Retry-After": "3"}),
+        httpx.Response(200, request=req, json={"cursor": "next", "markets": [first]}),
+        httpx.Response(200, request=req, json={"cursor": "", "markets": [first, second]}),
+    ]
+    assert api.open_market_pages("KXHIGH") == [first, second]
+    api.budget.defer.assert_called_once_with("signed-markets", 3)
+    assert api.budget.acquire.call_count == 3
+    for call in api._client.request.call_args_list:
+        assert call.args == ("GET", str(req.url))
+        assert call.kwargs["params"]["status"] == "open"
+        assert call.kwargs["params"]["series_ticker"] == "KXHIGH"
+    assert api._client.request.call_args.kwargs["params"]["cursor"] == "next"
+
+
+@pytest.mark.parametrize("last", [
+    {}, {"cursor": "next", "markets": []}, {"cursor": "", "markets": [None]},
+    {"cursor": "", "markets": [{"ticker": "KXLOW-A"}]},
+    {"cursor": "", "markets": [{"ticker": "KXHIGH-A", "different": True}]},
+])
+def test_bad_signed_sweep_cannot_return_first_page(bot, last):
+    api = bot.demo_client
+    api._request_json = Mock(side_effect=[
+        {"cursor": "next", "markets": [{"ticker": "KXHIGH-A"}]}, last])
+    with pytest.raises((ValueError, RuntimeError)):
+        api.open_market_pages("KXHIGH")
+
+
+def test_long_market_cooldown_blocks_subsequent_series(bot):
+    api = bot.demo_client
+    api.budget = Mock()
+    api._client.request.side_effect = [httpx.Response(
+        429, request=httpx.Request("GET", "https://example.invalid/markets"),
+        headers={"Retry-After": "45"})]
+    with pytest.raises(httpx.HTTPStatusError):
+        api.open_market_pages("KXHIGH")
+    api.budget.defer.assert_called_once_with("signed-markets", 45)
+    api._client.request.assert_called_once()

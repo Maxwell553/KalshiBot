@@ -1000,7 +1000,10 @@ class WeatherStorage:
                 -- A whole-degree fallback yields to a precise aviation remark,
                 -- or valid direct weather evidence. Replace the whole payload
                 -- so retained rain cannot invalidate the new temperature receipt.
-                WHERE (nws_observations.raw_text = 'MADIS ASOS TEMP'
+                WHERE (nws_observations.raw_text = 'NWS TG TEMP'
+                    AND excluded.temp_f BETWEEN -55 AND 135
+                    AND (excluded.raw_text LIKE 'METAR %' OR excluded.raw_text LIKE 'SPECI %'))
+                OR (nws_observations.raw_text IN ('MADIS ASOS TEMP', 'NWS TG TEMP')
                     AND excluded.temp_f BETWEEN -55 AND 135
                     AND (excluded.raw_text LIKE '%RMK%' OR (? = 0 AND (
                         excluded.temp_f IS NOT nws_observations.temp_f

@@ -473,6 +473,37 @@ class LiveTrader(DemoTrader):
             )
         return summary
 
+    def _drain_resting_quotes(self):
+        """Keep the last confirmed ledger state until order history and fills agree."""
+        reason = "Live trader graceful shutdown"
+        result = self.cancel_all_resting_orders(reason=reason)
+        if not self._full_strategy:
+            return result
+        logger.info("Shutdown cancellation requests finished. Checking terminal orders and fills.")
+        for attempt in range(2):
+            if attempt:
+                time.sleep(1)
+            _, _, _, resting, _, _ = self._reconcile_account()
+            if not self._last_reconciliation_ok or resting:
+                continue
+            # An unowned, missing or still-working order cannot pass on ACK alone.
+            terminal = {row[0] for row in self.storage.conn.execute(
+                """SELECT order_id FROM demo_orders WHERE trading_env=?
+                   AND status IN ('canceled','executed') AND remaining_count=0""",
+                (self._trading_env,))}
+            if not result.failed and terminal.issuperset(result.order_ids_canceled):
+                with self.storage.conn:
+                    self.storage.conn.executemany(
+                        """UPDATE demo_orders SET canceled_reason=?
+                           WHERE trading_env=? AND order_id=? AND status='canceled'
+                           AND canceled_reason IS NULL""",
+                        [(f"EMERGENCY_CANCEL_ALL: {reason}", self._trading_env, oid)
+                         for oid in result.order_ids_canceled],
+                    )
+                logger.info("Shutdown verified against terminal history, fills and positions.")
+                return result
+        raise SafetyViolationError("Shutdown cancellation or final account reconciliation unverified")
+
     def run_loop(
         self,
         *,
@@ -561,7 +592,14 @@ class LiveTrader(DemoTrader):
                         time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
             finally:
                 if self._stop_requested and not self.dry_run:
-                    cancel_res = self.cancel_all_resting_orders(reason="Live trader graceful shutdown")
+                    try:
+                        cancel_res = self._drain_resting_quotes()
+                    except Exception:
+                        logger.error("Live shutdown unverified. Reconcile before restarting.")
+                        self._send_alert(category="SAFETY_STOP", title="Live shutdown unverified",
+                                         message="Check resting orders, fills and positions before restart.",
+                                         severity="ERROR")
+                        raise
                     logger.info(
                         "Live trader graceful shutdown cancel-all: attempted=%d canceled=%d failed=%d",
                         cancel_res.attempted,

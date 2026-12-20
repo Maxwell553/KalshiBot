@@ -200,6 +200,11 @@ class KalshiDemoClient:
         for attempt in range(1, max_attempts + 1):
             self._pace()
             balance = m_up == "GET" and endpoint_path == "/portfolio/balance"
+            market_page = m_up == "GET" and endpoint_path == "/markets"
+            if market_page and self.budget:
+                # Bound signed market traffic independently of balance and public reads.
+                self.budget.acquire("signed-markets", .30, max_wait=5)
+                self._last_req_mono = time.monotonic()
             if balance and self.budget:
                 self.budget.acquire("balance", 1.1, max_wait=3)
                 self._last_req_mono = time.monotonic()
@@ -250,6 +255,11 @@ class KalshiDemoClient:
                 json=json_body,
                 headers=headers,
             )
+            if market_page and self.budget and resp.status_code == 429:
+                cooldown = retry_delay(resp.headers, 1.5 * attempt)
+                self.budget.defer("signed-markets", cooldown)
+                if cooldown > 5:
+                    resp.raise_for_status()
             if balance and self.budget and resp.status_code == 429:
                 cooldown = retry_delay(resp.headers, 1.5 * attempt)
                 self.budget.defer("balance", cooldown)
@@ -333,6 +343,22 @@ class KalshiDemoClient:
                 )
             cursor = next_cursor
         return out
+
+    def open_market_pages(self, series_ticker: str) -> list[dict[str, Any]]:
+        """Use the existing venue-bound GET path for a complete, single-series book."""
+        rows = self._paginate_cursor(
+            "/markets", result_key="markets", max_pages=5,
+            base_params={"series_ticker": series_ticker, "status": "open", "limit": 200},
+        )
+        markets = {}
+        for row in rows:
+            ticker = row.get("ticker")
+            if (not isinstance(ticker, str) or not ticker.startswith(series_ticker + "-")
+                    or not ticker.split("-", 1)[1].strip() or ticker.strip() != ticker):
+                raise ValueError("Missing or mismatched market ticker")
+            if markets.setdefault(ticker, row) != row:
+                raise ValueError("Market changed across pages")
+        return list(markets.values())
 
     def get_balance(self, *, subaccount: int = 0) -> DemoBalance:
         data = self._request_json(
