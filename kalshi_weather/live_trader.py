@@ -626,7 +626,11 @@ class LiveTrader(DemoTrader):
                     if health:
                         health.publish("scanning", next_scan=None)
                     try:
-                        res = self.run_cycle()
+                        self._scan_health = health
+                        try:
+                            res = self.run_cycle()
+                        finally:
+                            self._scan_health = None
                         if health:
                             reason = self._cycle_result(res)
                             health.finish(res.markets_evaluated, reason)

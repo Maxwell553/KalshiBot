@@ -3054,6 +3054,21 @@ class DemoTrader:
         return (0 < unit_cost < 1 and needed <= min(int(abs(qty)), max_contracts)
                 and needed * unit_cost <= room + 1e-9)
 
+    def _refresh_cycle_weather(self) -> None:
+        """Report actual main-thread progress without advancing the last completed scan."""
+        self._refresh_live_asos_metars()
+        self._report_weather_progress()
+        self._refresh_highres_conus_forecasts()
+        self._refresh_live_nws_forecasts()
+        self._refresh_live_mos_bulletins()
+        self._report_weather_progress()
+
+    def _report_weather_progress(self) -> None:
+        health = getattr(self, "_scan_health", None)
+        if health is not None:
+            health.publish("scanning", pending=self._fill_wakeup.pending,
+                           fill_stream=self._fill_wakeup.online.is_set())
+
     def _run_trading_cycle(self) -> DemoCycleSummary:
         self._assert_execution_environment()
         self.safety_guard.assert_venue(self.settings.trading_base_url)
@@ -3064,10 +3079,7 @@ class DemoTrader:
 
         # Refresh weather feeds BEFORE `_reconcile_account()` so a slow NWS/Open-Meteo HTTP
         # response never eats into the strict 60s account-snapshot dispatch TTL.
-        self._refresh_live_asos_metars()
-        self._refresh_highres_conus_forecasts()
-        self._refresh_live_nws_forecasts()
-        self._refresh_live_mos_bulletins()
+        self._refresh_cycle_weather()
 
         now = datetime.now(timezone.utc).replace(microsecond=0)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")

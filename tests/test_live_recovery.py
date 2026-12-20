@@ -565,3 +565,35 @@ def test_only_retry_interrupted_account_scan_before_any_dispatch(tmp_path, monke
     assert starts == [1000, 1000 + expected]
     trader.demo_client.create_order.assert_not_called()
     trader.demo_client.cancel_order.assert_not_called()
+
+
+def test_long_weather_scan_publishes_real_progress_only(tmp_path, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(execution_health, "time", clock)
+    db = tmp_path / "weather.sqlite"
+    health = ExecutionHealth(db)
+    health.finish(676, None)
+    last = health.state["last_scan"]
+    health.finish(0, "account")
+    health.publish("scanning", reconciled=False)
+    trader = object.__new__(LiveTrader)
+    trader._scan_health = health
+    trader._fill_wakeup = SimpleNamespace(pending=False, online=Mock())
+    trader._fill_wakeup.online.is_set.return_value = True
+    trader._refresh_live_asos_metars = lambda: clock.sleep(61)
+
+    def forecasts():
+        clock.sleep(35)
+        assert read_execution(db)["phase"] == "scanning"
+        trader._fill_wakeup.pending = True
+
+    trader._refresh_highres_conus_forecasts = forecasts
+    trader._refresh_live_nws_forecasts = trader._refresh_live_mos_bulletins = Mock()
+    trader._refresh_cycle_weather()
+    clock.sleep(62)
+    h = read_execution(db)
+    assert h["phase"] == "scanning" and h["last_scan"] == last
+    assert h["markets"] == 676 and h["reason"] == "account" and h["misses"] == 1
+    assert h["pending"] and h["fill_stream"] and not h["reconciled"]
+    clock.sleep(29)
+    assert read_execution(db)["phase"] == "stale"
