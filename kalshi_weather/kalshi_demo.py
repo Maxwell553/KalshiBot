@@ -107,6 +107,10 @@ class KalshiDemoClient:
     """Authenticated Kalshi DEMO V2 client with hard demo-host and safety-limit enforcement."""
 
     before_opening_dispatch: Callable[[str], None] | None = None
+    live_read_timeout: httpx.Timeout | None = None
+    status_interrupted = False
+    status_retry_at = 0.
+    fill_pending: Callable[[], bool] | None = None
     stop_requested: Callable[[], bool] | None = None
 
     def __init__(
@@ -144,6 +148,7 @@ class KalshiDemoClient:
         self.trading_session = object()
         self._client = httpx.Client(
             timeout=httpx.Timeout(timeout_seconds),
+            limits=httpx.Limits(keepalive_expiry=60),
             headers={"User-Agent": "kalshi-weather-trader/0.2"},
         )
 
@@ -201,6 +206,10 @@ class KalshiDemoClient:
             self._pace()
             balance = m_up == "GET" and endpoint_path == "/portfolio/balance"
             market_page = m_up == "GET" and endpoint_path == "/markets"
+            fill_page = m_up == "GET" and endpoint_path == "/portfolio/fills"
+            if fill_page and self.budget:
+                self.budget.acquire("fills", .20, max_wait=3)
+                self._last_req_mono = time.monotonic()
             if market_page and self.budget:
                 # Bound signed market traffic independently of balance and public reads.
                 self.budget.acquire("signed-markets", .30, max_wait=5)
@@ -248,13 +257,24 @@ class KalshiDemoClient:
             # Keep DELETE and reconciliation available while draining.
             if m_up == "POST" and self.stop_requested is not None and self.stop_requested():
                 raise SafetyViolationError("Shutdown requested before order dispatch")
+            if m_up == "POST" and self.fill_pending is not None and self.fill_pending():
+                raise SafetyViolationError("Reconcile private fills before dispatch")
             resp = self._client.request(
                 m_up,
                 url,
                 params=params,
                 json=json_body,
                 headers=headers,
+                **({"timeout": self.live_read_timeout}
+                   if m_up == "GET" and self.live_read_timeout is not None else {}),
             )
+            if fill_page and self.budget and resp.status_code == 429:
+                cooldown = retry_delay(resp.headers, 1.5 * attempt)
+                self.budget.defer("fills", cooldown)
+                if self.budget.role == "chart":
+                    raise YieldRead("Chart fill read deferred")
+                if cooldown > 3:
+                    resp.raise_for_status()
             if market_page and self.budget and resp.status_code == 429:
                 cooldown = retry_delay(resp.headers, 1.5 * attempt)
                 self.budget.defer("signed-markets", cooldown)
@@ -451,15 +471,33 @@ class KalshiDemoClient:
             max_pages=max_pages,
         )
 
+    def recover_connection(self) -> bool:
+        """Only before a new account snapshot. Never reuse an old dispatch grant."""
+        if not self.status_interrupted or (self.stop_requested and self.stop_requested()):
+            return False
+        self._pace()
+        # A slow connection can warm the pool, but cannot authorize a trade.
+        if not self.is_trading_active() or (self.stop_requested and self.stop_requested()):
+            return False
+        self._pace()
+        return self.is_trading_active(require_fresh=True)
+
     def is_trading_active(self, *, require_fresh: bool = False) -> bool:
         """Validate automatic routing. Opening orders also need a current server clock."""
         verified = False
+        self.status_interrupted = False
         try:
+            if self.status_retry_at > time.monotonic():
+                return False
             base = self.base_url
             self.safety_guard.assert_venue(base)
             started = time.monotonic()
             resp = self._client.get(f"{base}/exchange/status", timeout=2.0 if require_fresh else 8.0)
             self.safety_guard.assert_venue(base)
+            if resp.status_code == 429 or (resp.status_code >= 500 and "retry-after" in resp.headers):
+                self.status_retry_at = time.monotonic() + retry_delay(resp.headers, 5.)
+            if resp.status_code in (502, 504) and "retry-after" not in resp.headers:
+                self.status_interrupted = True
             if self.base_url != base or resp.status_code != 200:
                 return False
             data = resp.json()
@@ -493,6 +531,8 @@ class KalshiDemoClient:
             verified = True
             return True
         except Exception as exc:
+            self.status_interrupted = isinstance(
+                exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
             logger.warning("Exchange status check failed (%s)", type(exc).__name__)
             return False
         finally:

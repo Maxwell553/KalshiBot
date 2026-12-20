@@ -89,6 +89,16 @@
     color: var(--amber);
   }
 
+  .execution {
+    display: flex;
+    align-items: center;
+    gap: 8px 16px;
+    flex-wrap: wrap;
+    font: 12px var(--mono);
+    color: var(--muted);
+  }
+  .execution[hidden] { display: none; }
+
   .live-dot {
     width: 7px;
     height: 7px;
@@ -541,6 +551,12 @@
     </div>
   </div>
 
+  <div id="execution" class="execution" hidden>
+    <span id="scanState" class="live-pill stale" role="status">CHECKING TRADER</span>
+    <span id="scanDetail"></span>
+    <span id="fillDetail"></span>
+  </div>
+
   <div class="kpis">
     <div id="heroKpi" class="kpi hero">
       <div class="kpi-label">Live Balance (Total Equity)</div>
@@ -890,9 +906,37 @@
     });
   }
 
+  function updateExecution(e) {
+    document.getElementById("execution").hidden = !e;
+    if (!e) return;
+    const now = Date.now() / 1000;
+    const busy = ["scanning", "syncing"].includes(e.phase);
+    const stale = e.heartbeat && (now < e.heartbeat || now - e.heartbeat > (busy ? 90 : 20));
+    const phase = stale && e.phase !== "stopped" ? "stale" : e.phase;
+    const active = ["waiting", "scanning", "syncing"].includes(phase);
+    const reasons = {account: "Account read failed", exchange: "Exchange unavailable",
+      fills: "Scan interrupted by fill update", partial: "Incomplete market data",
+      skipped: "No markets evaluated", blocked: "Safety checks blocked orders", error: "Cycle error"};
+    const states = {unknown: "TRADER UNKNOWN", stale: "TRADER STALE", stopped: "TRADER STOPPED",
+      scanning: "SCANNING", syncing: "VERIFYING FILLS"};
+    const badge = document.getElementById("scanState");
+    const healthy = active && !e.reason && e.last_scan && e.reconciled && !e.pending;
+    badge.textContent = states[phase] || (healthy ? "SCANS HEALTHY" : "TRADER DEGRADED");
+    badge.classList.toggle("stale", !healthy);
+    const details = [];
+    if (e.last_scan) details.push(e.markets + " markets · " + Math.floor(now - e.last_scan) + "s ago");
+    if (e.reason) details.push((reasons[e.reason] || "Degraded") + " ×" + e.misses);
+    if (active && e.next_scan) details.push("Next scan in " + Math.max(0, Math.ceil(e.next_scan - now)) + "s");
+    document.getElementById("scanDetail").textContent = details.join("  ·  ");
+    document.getElementById("fillDetail").textContent = !active ? "" :
+      (e.pending ? "Fill check pending" : e.reconciled ? "Account verified" : "Account unverified") +
+      (e.fill_stream ? " · Fill stream" : " · REST fallback");
+  }
+
   function updateLiveStatus() {
     if (!state.payload) return;
     const s = state.payload.summary;
+    updateExecution(s.execution);
     const refMs = s.live_api_active && s.live_api_last_poll_ms ? s.live_api_last_poll_ms : s.latest_ts_ms;
     const ageSec = Math.max(0, Math.round((Date.now() - refMs) / 1000));
     const pill = document.getElementById("livePill");
@@ -903,7 +947,7 @@
       txt.textContent = ageSec < 120 ? `SYNCING · ${ageSec}s AGO` : `SYNCED · ${Math.round(ageSec / 60)}m AGO`;
     } else {
       pill.classList.remove("stale");
-      const prefix = s.live_api_active ? "LIVE KALSHI" : "LIVE";
+      const prefix = s.live_api_active ? "BALANCE FEED" : "LEDGER";
       txt.textContent = ageSec < 60
         ? `${prefix} · ${ageSec}s AGO`
         : `${prefix} · ${Math.floor(ageSec / 60)}m ${ageSec % 60}s AGO`;

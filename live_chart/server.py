@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
+from kalshi_weather.execution_health import read_execution, status_path
+
 logger = logging.getLogger(__name__)
 
 LIVE_CHART_DIR = Path(__file__).resolve().parent
@@ -1109,6 +1111,7 @@ class LiveChartServer:
                         body = json.dumps(
                             {
                                 "ok": True,
+                                "execution": s.get("execution"),
                                 "trading_env": s["trading_env"],
                                 "live_api_active": s["live_api_active"],
                                 "live_api_last_poll_ms": s["live_api_last_poll_ms"],
@@ -1145,12 +1148,16 @@ class LiveChartServer:
 
     def _build_payload(self, *, start_balance: float | None = None) -> dict[str, Any]:
         overlay = self._poller.get_overlay() if self._poller is not None else None
-        return load_live_chart_payload(
+        payload = load_live_chart_payload(
             self.db_path,
             trading_env=self.trading_env,
             start_balance=self.start_balance if start_balance is None else start_balance,
             live_overlay=overlay,
         )
+        summary = payload["summary"]
+        if summary["trading_env"] == "production":
+            summary["execution"] = read_execution(self.db_path)
+        return payload
 
     def _start_watchers(self) -> None:
         if self._poller is not None:
@@ -1167,12 +1174,14 @@ class LiveChartServer:
     def _watch_db_loop(self) -> None:
         """Detect SQLite / WAL file changes within 1s and push immediately to SSE clients."""
         wal_path = Path(str(self.db_path) + "-wal")
-        last_sig: tuple[int, int, int, int] | None = None
+        health = status_path(self.db_path)
+        last_sig: tuple[int, ...] | None = None
         while not self._watch_stop.is_set():
             try:
                 st_db = os.stat(self.db_path)
                 st_wal = os.stat(wal_path) if wal_path.exists() else None
                 sig = (
+                    health.stat().st_mtime_ns if health.exists() else 0,
                     st_db.st_mtime_ns,
                     st_db.st_size,
                     st_wal.st_mtime_ns if st_wal else 0,

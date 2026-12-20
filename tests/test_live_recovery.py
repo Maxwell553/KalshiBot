@@ -1,0 +1,314 @@
+"""Fault injection for the production scheduler. No credentials or remote I/O."""
+import asyncio
+from email.utils import formatdate
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from kalshi_weather import execution_health, fill_wakeup, live_trader
+from kalshi_weather.execution_health import ExecutionHealth, read_execution
+from kalshi_weather.fill_wakeup import FillWakeup
+from kalshi_weather.live_trader import LiveTrader
+from kalshi_weather.safety import SafetyViolationError
+from test_dispatch_boundary import bot, send
+from test_live_chart import _seed_sample_db, LiveChartServer
+from test_order_transition import account, partial, order
+
+
+def status(**changes):
+    flags = dict(exchange_active=True, trading_active=True)
+    body = dict(**flags, exchange_index_statuses=[dict(**flags, exchange_index=0)])
+    body.update(changes)
+    return httpx.Response(200, json=body, headers={"date": formatdate(1000, usegmt=True)})
+
+
+@pytest.mark.parametrize("fault", ["recovered", "stale", "paused", "stop", "outage", "routes"])
+def test_cold_connection_requires_new_session_and_fresh_probe(bot, fault):
+    c = bot.demo_client
+    del c.is_trading_active
+    old = c.trading_session
+    bot._full_strategy = True
+    fresh = status()
+    if fault == "stale":
+        fresh.headers["Age"] = "1"
+    if fault == "routes":
+        fresh = status(exchange_index_statuses=[])
+    if fault == "stop":
+        bot._stop_requested = True
+    warm = status(exchange_active=fault != "paused")
+    c._client.get.side_effect = [
+        httpx.ConnectTimeout("cold"), warm, httpx.ReadTimeout("late") if fault == "outage" else fresh]
+    c.get_balance = c.get_positions = c.list_orders = c.get_fills = c.get_settlements = Mock(return_value=[])
+    session, *_ = bot._read_account_snapshot()
+    assert c.trading_session is not old
+    assert session is (c.trading_session if fault == "recovered" else None)
+    expected = [2.] if fault == "stop" else [2., 8.] if fault == "paused" else [2., 8., 2.]
+    assert [call.kwargs["timeout"] for call in c._client.get.call_args_list] == expected
+    c._client.request.assert_not_called()
+
+
+def test_rate_limit_and_explicit_pause_do_not_warm_or_spin(bot):
+    c = bot.demo_client
+    del c.is_trading_active
+    c._client.get.side_effect = [status(trading_active=False),
+                                 httpx.Response(429, headers={"Retry-After": "100"})]
+    for _ in range(3):
+        assert not c.is_trading_active(require_fresh=True)
+        assert not c.recover_connection()
+    assert c._client.get.call_count == 2
+
+
+@pytest.mark.parametrize("reduce", [False, True])
+def test_private_fill_during_signing_blocks_post_including_exit(bot, reduce):
+    w = FillWakeup()
+    c = bot.demo_client
+    c.fill_pending = lambda: w.pending
+    c._auth_headers.side_effect = lambda *_: w.notify(dict(order_id="o", fill_id="f"))
+    with pytest.raises(SafetyViolationError, match="private fills"):
+        c._request_json("POST", "/portfolio/events/orders", json_body={"ticker": "TEST"},
+                        write_ctx=SimpleNamespace(is_reduce_only=reduce))
+    c._client.request.assert_not_called()
+
+
+def test_failed_status_at_dispatch_never_retries_or_writes(bot):
+    c = bot.demo_client
+    del c.is_trading_active
+    c._client.get.side_effect = httpx.ConnectTimeout("cold")
+    with pytest.raises(SafetyViolationError, match="Exchange status"):
+        c._request_json("POST", "/portfolio/events/orders", json_body={"ticker": "TEST"},
+                        write_ctx=SimpleNamespace(is_reduce_only=False))
+    assert c._client.get.call_count == 1
+    c._client.request.assert_not_called()
+
+
+def subscribe(w):
+    w.event(dict(type="subscribed", msg=dict(channel="fill", sid=7)))
+
+
+def test_event_racing_snapshot_disconnect_replay_and_wrong_order():
+    w = FillWakeup()
+    token = w.begin()
+    subscribe(w)
+    w.confirm(token, [])
+    assert w.pending
+    w.confirm(w.begin(), [])
+    assert not w.pending
+    token = w.begin()
+    event = dict(type="fill", sid=7, msg=dict(order_id="O", trade_id="T"))
+    w.event(event)
+    w.event(event)
+    w.confirm(token, [dict(order_id="wrong", fill_id="T")])
+    assert w.pending
+    w.disconnected()
+    assert not w.online.is_set()
+    w.confirm(token, [dict(order_id="O", fill_id="T")])
+    assert w.pending
+    subscribe(w)
+    w.confirm(w.begin(), [dict(order_id="O", fill_id="T")])
+    w.event(event)
+    assert not w.pending
+
+
+@pytest.mark.parametrize("data", [
+    dict(type="fill", sid=True, msg={}), dict(type="fill", sid=9, msg={}),
+    dict(type="fill", sid=7, msg={}), dict(type="error"), dict(type="unsubscribed"),
+    dict(type="subscribed", msg=dict(channel="fill", sid=7))])
+def test_invalid_stream_event_requires_reconnect(data):
+    w = FillWakeup()
+    subscribe(w)
+    with pytest.raises(ConnectionError):
+        w.event(data)
+
+
+def test_real_listener_coroutine_and_clean_shutdown(monkeypatch):
+    w = FillWakeup()
+    class FakeSocket:
+        def __init__(self, **kwargs):
+            self.event = kwargs["on_raw_event"]
+
+        async def stream_once(self, market_tickers, channels):
+            assert market_tickers == [] and channels == ["fill"]
+            subscribe(w)
+            self.event(dict(type="fill", sid=7, msg=dict(order_id="O", fill_id="F")))
+            await asyncio.sleep(60)
+
+    monkeypatch.setattr(fill_wakeup, "KalshiWebSocketClient", FakeSocket)
+    w.start(Mock())
+    try:
+        assert w.online.wait(timeout=2)
+        assert w.pending
+    finally:
+        w.close()
+    assert not w._thread.is_alive() and not w.online.is_set()
+
+
+class Clock:
+    now = 1000.
+    def monotonic(self):
+        return self.now
+
+    time = monotonic
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+@pytest.mark.parametrize("source", ["stream", "poll", "lag"])
+def test_idle_sync_uses_complete_account_without_order_or_extra_scan(account, monkeypatch, source):
+    trader, row, *_ = account
+    trader._fill_wakeup = w = FillWakeup()
+    clock = Clock()
+    monkeypatch.setattr(live_trader, "time", clock)
+    partial(trader, row)
+    client = trader.demo_client
+    if source != "poll":
+        w.notify(dict(order_id="o", trade_id="f"))
+    if source == "lag":
+        client.get_positions.side_effect = [[], client.get_positions.return_value]
+    h = ExecutionHealth(trader.settings.db_path)
+    LiveTrader._wait_for_scan(trader, 35 if source == "poll" else 8, h)
+    assert order(trader) == ("canceled", .25, 0)
+    assert not w.pending and trader._account_session is None
+    assert client.get_balance.call_count == (2 if source == "lag" else 1)
+    assert client.get_fills.call_count == (1 if source == "stream" else 2)
+    assert trader.storage.conn.execute("SELECT count(*) FROM demo_fills").fetchone()[0] == 1
+    client.create_order.assert_not_called()
+    client.cancel_order.assert_not_called()
+
+
+def test_backoff_resets_and_distinguishes_empty_scans_from_missed_cycles(tmp_path):
+    h = ExecutionHealth(tmp_path/"db")
+    for i, expected in enumerate([15, 30, 60, 120, 120], 1):
+        h.finish(0, "exchange")
+        assert h.delay(180, 60, True) == expected
+        assert h.state["misses"] == i
+    h.finish(676, None)
+    assert h.delay(180, 13, False) == 167 and h.state["misses"] == 0
+    h.finish(0, "account")
+    assert h.delay(180, 20, True) == 15 and h.state["markets"] == 676
+    assert h.delay(180, 20, False) == 160
+
+
+def test_dashboard_separates_ledger_from_trader_and_detects_stalls(tmp_path, monkeypatch):
+    db = tmp_path/"chart.sqlite"
+    _seed_sample_db(db)
+    assert read_execution(db)["phase"] == "unknown"
+    clock = Clock()
+    monkeypatch.setattr(execution_health, "time", clock)
+    h = ExecutionHealth(db)
+    h.finish(676, None)
+    h.publish("waiting", reconciled=True)
+    server = LiveChartServer(db, trading_env="production", port=0)
+    server.start_in_background()
+    try:
+        assert server._build_payload()["summary"]["execution"]["markets"] == 676
+        h.finish(0, "exchange")
+        h.publish("waiting")
+        state = server._build_payload()["summary"]["execution"]
+        assert state["misses"] == 1 and state["reason"] == "exchange"
+        assert "pid" not in state
+        clock.sleep(21)
+        assert read_execution(db)["phase"] == "stale"
+        h.publish("scanning")
+        clock.sleep(50)
+        assert read_execution(db)["phase"] == "scanning"
+        clock.sleep(41)
+        assert read_execution(db)["phase"] == "stale"
+        h.path.write_text("{")
+        assert read_execution(db)["phase"] == "unknown"
+    finally:
+        server.close()
+
+
+def test_fill_in_same_snapshot_requires_subsequent_balance_read():
+    w = FillWakeup()
+    token = w.begin()
+    row = dict(order_id="O", fill_id="T")
+    w.notify(row)
+    w.confirm(token, [row])
+    assert w.pending
+    w.confirm(w.begin(), [row])
+    assert not w.pending
+
+
+def test_shared_fill_rate_limit_defers_fallback_and_chart(bot, tmp_path):
+    from kalshi_weather.read_budget import ReadBudget, YieldRead
+    c = bot.demo_client
+    c.budget = ReadBudget(tmp_path/"test.sqlite", role="trader")
+    c._client.request.side_effect = [httpx.Response(
+        429, headers={"Retry-After": "50"}, request=httpx.Request("GET", c.base_url))]
+    with pytest.raises(httpx.HTTPStatusError):
+        c.get_fills(paginate=False)
+    with pytest.raises(TimeoutError):
+        c.get_fills()
+    c.budget.role = "chart"
+    with pytest.raises(YieldRead):
+        c.get_fills()
+    assert c._client.request.call_count == 1
+
+
+def test_real_loop_restarts_only_missed_scans_and_exits_cleanly(tmp_path, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(live_trader, "time", clock)
+    monkeypatch.setattr(live_trader.signal, "signal", Mock())
+    monkeypatch.setattr(FillWakeup, "start", lambda *_: None)
+    t = object.__new__(LiveTrader)
+    t._full_strategy = True
+    t._stop_requested = t.dry_run = t._incomplete_markets = False
+    t._assert_execution_environment = t._send_alert = Mock()
+    t.demo_client = Mock()
+    t.demo_client.get_fills.return_value = []
+    t.settings = SimpleNamespace(db_path=tmp_path/"bot.sqlite", safety=SimpleNamespace(
+        max_open_exposure_dollars=1, max_daily_loss_dollars=1))
+    starts = []
+    cases = iter([(False, False, True, 0, 0), (True, True, True, 0, 0),
+                  (True, False, False, 676, 0), (True, True, False, 0, 0),
+                  (True, False, True, 676, 1), (True, False, False, 676, 0)])
+
+    def cycle():
+        starts.append(clock.now)
+        ok, unavailable, transport, count, sent = next(cases)
+        t._last_reconciliation_ok = ok
+        t._exchange_unavailable = unavailable
+        t._transport_failure = transport
+        t._incomplete_markets = bool(sent)
+        clock.sleep(20)
+        return live_trader.DemoCycleSummary(False, 0, 0, markets_evaluated=count, orders_submitted=sent)
+
+    t.run_cycle = cycle
+    t.run_loop(interval_minutes=3, max_cycles=6)
+    assert starts == [1000, 1035, 1085, 1265, 1445, 1625]
+    assert read_execution(t.settings.db_path)["phase"] == "stopped"
+    t.demo_client.create_order.assert_not_called()
+    t.demo_client.cancel_order.assert_not_called()
+
+
+def test_stop_before_wait_performs_no_poll(account):
+    trader, *_ = account
+    trader._fill_wakeup = FillWakeup()
+    trader._fill_wakeup.notify(dict(order_id="O", fill_id="F"))
+    trader._stop_requested = True
+    LiveTrader._wait_for_scan(trader, 30, ExecutionHealth(trader.settings.db_path))
+    trader.demo_client.get_fills.assert_not_called()
+
+
+def test_no_intent_created_for_known_fill(bot):
+    bot._fill_wakeup = FillWakeup()
+    bot._fill_wakeup.notify(dict(order_id="O", fill_id="T"))
+    with pytest.raises(SafetyViolationError, match="private fills"):
+        send(bot)
+    assert not bot.storage.conn.execute("SELECT 1 FROM order_intents").fetchall()
+
+
+@pytest.mark.parametrize("code", [502, 504])
+def test_gateway_failure_can_warm_only_before_a_new_read(bot, code):
+    c = bot.demo_client
+    del c.is_trading_active
+    c._client.get.side_effect = [httpx.Response(code), status(), status()]
+    old = c.trading_session
+    assert not c.is_trading_active(require_fresh=True)
+    assert c.recover_connection()
+    assert old is not c.trading_session
+    c._client.request.assert_not_called()

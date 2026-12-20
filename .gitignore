@@ -45,3 +45,4 @@ live_chart/state/
 .DS_Store
 .vscode/
 .idea/
+*.execution.json

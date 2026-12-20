@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
+
 from kalshi_weather import order_receipts, order_transitions
 from kalshi_weather.collector import parse_event_target_date
 from kalshi_weather.config import BotSettings, LIVE_PRODUCTION_CONFIRM_PHRASE
@@ -33,6 +35,8 @@ from kalshi_weather.demo_trader import (
     DemoTrader,
     run_production_readiness_audit,
 )
+from kalshi_weather.execution_health import ExecutionHealth
+from kalshi_weather.fill_wakeup import FillWakeup
 from kalshi_weather.kalshi_demo import KalshiDemoClient
 from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
 from kalshi_weather.kalshi_ws import KalshiWebSocketClient
@@ -504,6 +508,62 @@ class LiveTrader(DemoTrader):
                 return result
         raise SafetyViolationError("Shutdown cancellation or final account reconciliation unverified")
 
+    def _cycle_result(self, summary):
+        if not self._last_reconciliation_ok:
+            return "account"
+        if self._fill_wakeup.pending:
+            return "fills"
+        if self._exchange_unavailable:
+            return "exchange"
+        if summary.safety_blocks:
+            return "blocked"
+        if self._incomplete_markets:
+            return "partial"
+        if not summary.markets_evaluated:
+            return "skipped"
+        return None
+
+    def _wait_for_scan(self, delay, health):
+        """Serialize fill reconciliation with trading. Never submit on a wakeup."""
+        wakeup = self._fill_wakeup
+        deadline = time.monotonic() + delay
+        last_check = time.monotonic()
+        sync_at = publish_at = 0.
+        backoff = 3.
+        if health:
+            health.state["next_scan"] = time.time() + delay
+        while not self._stop_requested and (now := time.monotonic()) < deadline:
+            if wakeup:
+                interval = 60 if wakeup.online.is_set() else 15
+                if now - last_check >= interval and not wakeup.pending and deadline - now > 10:
+                    try:
+                        # Cover silent stream loss. This page can only trigger a full read.
+                        for row in self.demo_client.get_fills(limit=100, paginate=False):
+                            wakeup.notify(row)
+                    except Exception as exc:
+                        logger.warning("Fill fallback unavailable (%s)", type(exc).__name__)
+                    last_check = time.monotonic()
+                if wakeup.pending and now >= sync_at and not self._stop_requested:
+                    health.publish("syncing", pending=True, fill_stream=wakeup.online.is_set())
+                    try:
+                        *_, count, _ = self._reconcile_account()
+                        logger.info("Fill wakeup reconciled=%s new=%d pending=%s",
+                                    self._last_reconciliation_ok, count, wakeup.pending)
+                    except Exception as exc:
+                        self._last_reconciliation_ok = False
+                        logger.error("Fill sync failed (%s)", type(exc).__name__)
+                    self._account_session = self._account_started = None
+                    last_check = time.monotonic()
+                    sync_at = last_check + (backoff if wakeup.pending else .5)
+                    backoff = min(60., backoff * 2) if wakeup.pending else 3.
+                    publish_at = 0.
+                if now >= publish_at:
+                    health.publish("waiting", pending=wakeup.pending,
+                                   reconciled=self._last_reconciliation_ok,
+                                   fill_stream=wakeup.online.is_set())
+                    publish_at = time.monotonic() + 5
+            time.sleep(min(.5, max(0., deadline - time.monotonic())))
+
     def run_loop(
         self,
         *,
@@ -534,12 +594,29 @@ class LiveTrader(DemoTrader):
                 severity="INFO",
             )
             cycle = 0
+            health = None
+            if self._full_strategy and not self.dry_run:
+                health = ExecutionHealth(self.settings.db_path)
+                self._fill_wakeup = FillWakeup()
+                self.demo_client.live_read_timeout = httpx.Timeout(8., connect=6.)
+                self.demo_client.fill_pending = lambda: self._fill_wakeup.pending
+                self._fill_wakeup.start(self.settings)
             self._consecutive_cycle_failures = 0
             try:
                 while not self._stop_requested:
                     start = time.monotonic()
+                    transient = False
+                    if health:
+                        health.publish("scanning", next_scan=None)
                     try:
                         res = self.run_cycle()
+                        if health:
+                            reason = self._cycle_result(res)
+                            health.finish(res.markets_evaluated, reason)
+                            transient = (reason is not None and (self._transport_failure or reason == "fills")
+                                         and not res.orders_submitted and not res.safety_blocks)
+                            if reason:
+                                logger.warning("Scan degraded (%s), consecutive=%d", reason, health.state["misses"])
                         self._consecutive_cycle_failures = 0
                         logger.info("Live production cycle %d finished: %s", cycle + 1, res)
                     except SafetyViolationError as exc:
@@ -560,6 +637,8 @@ class LiveTrader(DemoTrader):
                         )
                         break
                     except Exception as exc:
+                        if health:
+                            health.finish(0, "error")
                         self._consecutive_cycle_failures += 1
                         logger.exception(
                             "Live cycle %d error (%d/%d consecutive failures)",
@@ -586,11 +665,14 @@ class LiveTrader(DemoTrader):
                     cycle += 1
                     if max_cycles is not None and cycle >= max_cycles:
                         break
-                    sleep_for = max(5.0, interval_minutes * 60 - (time.monotonic() - start))
-                    deadline = time.monotonic() + sleep_for
-                    while not self._stop_requested and time.monotonic() < deadline:
-                        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+                    normal = interval_minutes * 60
+                    elapsed = time.monotonic() - start
+                    delay = health.delay(normal, elapsed, transient) if health else max(5., normal - elapsed)
+                    self._wait_for_scan(delay, health)
             finally:
+                if health:
+                    self._fill_wakeup.close()
+                    health.publish("stopped", next_scan=None)
                 if self._stop_requested and not self.dry_run:
                     try:
                         cancel_res = self._drain_resting_quotes()

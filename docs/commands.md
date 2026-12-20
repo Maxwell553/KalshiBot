@@ -50,3 +50,11 @@ For a trial, start with an isolated demo ledger. Compare station coverage and re
 | `cancel-all` | Cancels resting orders on the configured account, including while the kill switch is engaged |
 
 For an isolated rehearsal, use [simulation](simulation.md). A dry run can still access private account data and persist local records. Never use the account-wide cancellation command as a connectivity test.
+
+### Live execution health
+
+The full production loop listens for private fills independently of the optional depth guard. A fill or a gap in that stream blocks new submissions until a complete account read verifies the evidence. The trading thread handles reconciliation between scans and checks for missed notifications every minute, or every 15 seconds while disconnected. These checks cannot submit orders. An interrupted connection can be warmed before a new account snapshot. Opening orders still require fresh exchange status within two seconds.
+
+A scan interrupted by a network failure or fill update can retry after 15 seconds without waiting for the normal three-minute interval. Repeated interruptions back off to 30, 60 and 120 seconds, bounded by the configured interval. A retry starts from current inputs. It never repeats an order request. Normal scans that find no trade keep their regular cadence.
+
+The local chart shows balance freshness separately from execution. In production, the chart's `/api/health` response includes `execution` with the trader phase, most recent nonempty market evaluation, consecutive degraded cycles, next scan, account and fill stream status. The top-level `ok` reports the chart request only. A missing status file means unknown. A missing trader process means stopped. A stale heartbeat means the trader has gone more than 20 seconds without an idle update or 90 seconds without progress during a scan or reconciliation. The private `*.execution.json` file contains operational state only.

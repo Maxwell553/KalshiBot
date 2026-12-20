@@ -306,6 +306,7 @@ class DemoTrader:
         self._autoexit_cooldown_until: dict[str, datetime] = {}
         self._prev_vols: dict[str, float] = {}
         self._allow_real_world_taker: bool = False
+        self._fill_wakeup = None
         self._last_reconciliation_ok: bool = True
         self._last_reconciliation_error: str | None = None
         self._account_session: object | None = None
@@ -681,6 +682,8 @@ class DemoTrader:
         assert self.demo_client is not None
         if getattr(self, "_stop_requested", False):
             raise SafetyViolationError("Shutdown requested before order submission")
+        if getattr(self, "_fill_wakeup", None) and self._fill_wakeup.pending:
+            raise SafetyViolationError("Reconcile private fills before creating an order intent")
         coid = self.storage.make_deterministic_client_order_id(
             trading_env=self._trading_env,
             market_ticker=ticker,
@@ -1007,6 +1010,10 @@ class DemoTrader:
             # A failed status probe permits read-only reconciliation, never dispatch.
             session = (client.trading_session
                        if client.is_trading_active(require_fresh=True) is True else None)
+            if (session is None and not attempt and getattr(self, "_full_strategy", False)
+                    and getattr(client, "status_interrupted", False) is True
+                    and client.recover_connection() is True):
+                session = client.trading_session
             started = (time.monotonic(), time.time())
             try:
                 return (session, started, client.get_balance(subaccount=0),
@@ -1048,6 +1055,8 @@ class DemoTrader:
 
         guard = getattr(self, "ws_supervisor", None)
         epoch = guard.protection.account_epoch() if guard else None
+        wakeup = getattr(self, "_fill_wakeup", None)
+        fill_token = wakeup.begin() if wakeup else None
         try:
             waiting = order_transitions.awaiting_account(self.storage.conn, self._trading_env)
             recovering = any(not i["post_only"] for i in
@@ -1071,6 +1080,8 @@ class DemoTrader:
             observe(self.storage.conn, self._trading_env, all_recent_orders, settlements_raw)
         except Exception as exc:
             self._last_reconciliation_ok = False
+            self._transport_failure = isinstance(
+                exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
             self._last_reconciliation_error = f"Account reconciliation failed: {exc}"
             logger.error("FAIL-CLOSED RECONCILIATION ERROR (opening orders paused): %s", exc)
             return (0.0, 0.0, [], [], 0, 0)
@@ -1174,6 +1185,10 @@ class DemoTrader:
             if order_transitions.awaiting_account(self.storage.conn, self._trading_env):
                 self._last_reconciliation_ok = False
                 self._last_reconciliation_error = "New order arrived during account scan"
+        if self._last_reconciliation_ok and wakeup:
+            wakeup.confirm(fill_token, fills_raw)
+            if wakeup.pending:
+                session = None
         if self._last_reconciliation_ok and session is not None and session is self.demo_client.trading_session:
             self._account_started = started
             self._account_session = session
@@ -2225,6 +2240,9 @@ class DemoTrader:
     def run_cycle(self) -> DemoCycleSummary:
         """Include verified executions from the same cycle in the returned counts."""
         self._post_submit_fills = 0
+        self._transport_failure = False
+        self._incomplete_markets = False
+        self._exchange_unavailable = False
         summary = self._run_trading_cycle()
         summary.fills_reconciled += self._post_submit_fills
         return summary
@@ -3001,6 +3019,11 @@ class DemoTrader:
             )
             return summary
 
+        if self._fill_wakeup and self._account_session is None:
+            self._exchange_unavailable = not self._fill_wakeup.pending
+            self._transport_failure = self.demo_client.status_interrupted
+            return summary
+
         # Load station mappings & series fee metadata from Stage 1 SQLite DB
         series_tickers = self.storage.get_active_series_tickers()
         if not series_tickers:
@@ -3027,6 +3050,8 @@ class DemoTrader:
                 continue
             if st == "KXRAIN" and not self.settings.strategy.trade_rain_markets:
                 continue
+            if self._fill_wakeup and self._fill_wakeup.pending:
+                return summary
             try:
                 started = datetime.now(timezone.utc)
                 if (getattr(self, "_full_strategy", False) and self._trading_env == "production"
@@ -3038,6 +3063,9 @@ class DemoTrader:
                     )
                 received = datetime.now(timezone.utc)
             except Exception as exc:
+                self._incomplete_markets = True
+                self._transport_failure |= isinstance(
+                    exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
                 logger.warning("Market fetch failed for %s: %s", st, exc)
                 continue
             if mkts:
@@ -3278,7 +3306,9 @@ class DemoTrader:
 
         # Check Kalshi Demo exchange status before any order writes (avoids 503 spam during maintenance)
         if not trading_active:
-            logger.info("Kalshi Demo exchange maintenance (trading_active=False); skipping order actions this cycle.")
+            self._exchange_unavailable = True
+            self._transport_failure |= getattr(self.demo_client, "status_interrupted", False) is True
+            logger.info("Exchange status unverified or paused. Skipping order actions this cycle.")
             return summary
 
         # Release the read snapshot before any websocket or order action.
