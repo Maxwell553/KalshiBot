@@ -84,3 +84,45 @@ def test_shrink_event_probs_allows_dsm_confirmed_lock_on_open_non_pinned_book() 
     )
     assert abs(sum(probs.values()) - 1.0) < 1e-4
     assert probs["EVT-B48.5"] > 0.85
+
+
+def test_parametric_fit_does_not_let_penny_pins_erase_live_dal_favorite() -> None:
+    """Narrow tail quotes must not displace the two-sided favorite."""
+    specs = {
+        "KXLOWTDAL-26DEC20-T35": BracketSpec("KXLOWTDAL-26DEC20-T35", "less", None, 35.0),
+        "KXLOWTDAL-26DEC20-B35.5": BracketSpec("KXLOWTDAL-26DEC20-B35.5", "between", 35.0, 36.0),
+        "KXLOWTDAL-26DEC20-B37.5": BracketSpec("KXLOWTDAL-26DEC20-B37.5", "between", 37.0, 38.0),
+        "KXLOWTDAL-26DEC20-B39.5": BracketSpec("KXLOWTDAL-26DEC20-B39.5", "between", 39.0, 40.0),
+        "KXLOWTDAL-26DEC20-B41.5": BracketSpec("KXLOWTDAL-26DEC20-B41.5", "between", 41.0, 42.0),
+        "KXLOWTDAL-26DEC20-T42": BracketSpec("KXLOWTDAL-26DEC20-T42", "greater", 42.0, None),
+    }
+    quotes = [
+        ("KXLOWTDAL-26DEC20-T35", specs["KXLOWTDAL-26DEC20-T35"], 0.25, 0.49),
+        ("KXLOWTDAL-26DEC20-B35.5", specs["KXLOWTDAL-26DEC20-B35.5"], 0.02, 0.03),
+        ("KXLOWTDAL-26DEC20-B37.5", specs["KXLOWTDAL-26DEC20-B37.5"], 0.53, 0.74),
+        ("KXLOWTDAL-26DEC20-B39.5", specs["KXLOWTDAL-26DEC20-B39.5"], 0.00, 0.01),
+        ("KXLOWTDAL-26DEC20-B41.5", specs["KXLOWTDAL-26DEC20-B41.5"], 0.00, 0.01),
+        ("KXLOWTDAL-26DEC20-T42", specs["KXLOWTDAL-26DEC20-T42"], 0.00, 0.01),
+    ]
+    fit = fit_parametric_market_temp_probs(quotes)
+    assert fit is not None
+    assert fit["KXLOWTDAL-26DEC20-B37.5"] > fit["KXLOWTDAL-26DEC20-T35"]
+    assert fit["KXLOWTDAL-26DEC20-B37.5"] > 0.50
+    entries = [
+        ("KXLOWTDAL-26DEC20-T35", 0.0068, 0.25, 0.49, False, False),
+        ("KXLOWTDAL-26DEC20-B35.5", 0.0183, 0.02, 0.03, False, False),
+        ("KXLOWTDAL-26DEC20-B37.5", 0.0876, 0.53, 0.74, False, False),
+        ("KXLOWTDAL-26DEC20-B39.5", 0.4713, 0.00, 0.01, False, False),
+        ("KXLOWTDAL-26DEC20-B41.5", 0.4150, 0.00, 0.01, False, False),
+        ("KXLOWTDAL-26DEC20-T42", 0.0010, 0.00, 0.01, False, False),
+    ]
+    probs, _ = shrink_event_probs_with_traded_books(
+        entries,
+        is_partition=True,
+        bracket_specs=specs,
+        obs_is_dsm_confirmed=False,
+        use_parametric_model=True,
+    )
+    assert probs["KXLOWTDAL-26DEC20-B37.5"] > probs["KXLOWTDAL-26DEC20-T35"]
+    assert probs["KXLOWTDAL-26DEC20-B37.5"] <= 0.80
+    assert probs["KXLOWTDAL-26DEC20-B39.5"] < 0.20

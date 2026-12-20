@@ -403,7 +403,7 @@ def evaluate_alpha_opportunity(
         and max_d0_obs_age_minutes is not None
         and max_d0_obs_age_minutes > 0
         and hrs_lst is not None
-        and ((grp == "KXHIGH" and hrs_lst >= 10.0) or (grp == "KXLOWT" and hrs_lst >= 6.0))
+        and ((grp == "KXHIGH" and hrs_lst >= 10.0) or (grp == "KXLOWT" and hrs_lst >= 4.0))
     ):
         if latest_obs_age_minutes is None or latest_obs_age_minutes > max_d0_obs_age_minutes:
             age_desc = "missing" if latest_obs_age_minutes is None else f"{latest_obs_age_minutes:.1f}m"

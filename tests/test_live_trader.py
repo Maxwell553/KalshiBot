@@ -2139,6 +2139,10 @@ def test_undersized_take_profit_is_replaced_when_inventory_is_unquoted() -> None
     assert leaves(covered_qty=6.55, position_qty=6.55) is False
     assert leaves(covered_qty=5.0, position_qty=5.4) is False
     assert leaves(covered_qty=10.0, position_qty=-10.0) is False
+    assert leaves(covered_qty=20.0, position_qty=26.0) is True
+    source = Path(demo_trader.__file__).read_text()
+    keep_block = source.split("if keep_dead_zone:", 1)[1][:700]
+    assert "_passive_close_leaves_unquoted_inventory(" in keep_block
 
 
 def test_salvage_preemption_releases_canceled_opening_exposure() -> None:
@@ -2294,6 +2298,9 @@ def test_dead_zone_reprices_stale_sfo_take_profit_instead_of_leaving_inventory_n
     assert px(qty=-10.0, avg_cost=0.54, best_yes_bid=0.47, best_yes_ask=0.48) is None
     # LAX D1 3 YES at cost 0.59 can still join a 0.61/0.62 book.
     assert px(qty=3.0, avg_cost=0.59, best_yes_bid=0.61, best_yes_ask=0.62) == pytest.approx(0.62)
+    assert px(qty=4.0, avg_cost=0.94, best_yes_bid=0.84, best_yes_ask=0.98) == pytest.approx(0.98)
+    assert px(qty=4.0, avg_cost=0.94, best_yes_bid=0.95, best_yes_ask=0.98) == pytest.approx(0.98)
+    assert px(qty=4.0, avg_cost=0.94, best_yes_bid=0.97, best_yes_ask=0.99) is None
 
 
 def test_confirmed_exit_cancel_can_replace_same_cycle_when_inventory_holds() -> None:
@@ -2377,13 +2384,42 @@ def test_hourly_metar_stations_get_one_cycle_of_d0_freshness(prod_settings):
         assert nyc_age < trader._d0_obs_age_limit_for_station("KNYC", now, 45.0)
 
         assert trader._station_obs_cadence_minutes("KATL", now) == pytest.approx(5.0)
-        assert trader._d0_obs_age_limit_for_station("KATL", now, 45.0) == pytest.approx(45.0)
-        # A 5-minute station that goes quiet for 50 minutes still fails the original cap.
+        assert trader._d0_obs_age_limit_for_station("KATL", now, 45.0) == pytest.approx(30.0)
+        # A 5-minute station that goes quiet for 50 minutes still fails the tighter cap.
         trader.storage.insert_nws_observations(
             [{"station_icao": "KATL", "obs_time_utc": "2026-12-19T20:57:00Z", "temp_f": 48.0}]
         )
         # Cadence stays 5 minutes because the newer 5-min rows remain in the latest-5 window.
-        assert trader._d0_obs_age_limit_for_station("KATL", now, 45.0) == pytest.approx(45.0)
+        assert trader._d0_obs_age_limit_for_station("KATL", now, 45.0) == pytest.approx(30.0)
+
+
+def test_stale_five_min_obs_cancel_resting_dawn_low_opener(prod_settings):
+    """A resting D0 low bid must come off once the 5-min station print is older than 30m after 4 LST."""
+    now = datetime(2026, 12, 20, 11, 37, tzinfo=timezone.utc)
+    with live_trader.LiveTrader(prod_settings, dry_run=True, verify_clock=False, full_strategy=True) as trader:
+        trader.storage.conn.execute(
+            """
+            INSERT INTO station_mappings(
+                target_key, series_ticker, city_name, icao_station, latitude, longitude,
+                timezone, settlement_source, rules_excerpt, is_non_obvious_station, dst_lst_note, verified_at
+            ) VALUES ('KXLOWTDAL', 'KXLOWTDAL', 'Dallas', 'KDFW', 32.90, -97.02, 'America/Chicago',
+                      'NWS', 'rules', 1, 'LST', '2026-12-20T11:00:00Z')
+            """
+        )
+        trader.storage.conn.commit()
+        trader.storage.insert_nws_observations(
+            [
+                {"station_icao": "KDFW", "obs_time_utc": "2026-12-20T10:50:00Z", "temp_f": 41.0},
+                {"station_icao": "KDFW", "obs_time_utc": "2026-12-20T10:55:00Z", "temp_f": 41.0},
+                {"station_icao": "KDFW", "obs_time_utc": "2026-12-20T11:05:00Z", "temp_f": 41.0},
+            ]
+        )
+        why = trader._d0_opening_obs_stale_reason("KXLOWTDAL-26DEC20-B39.5", now)
+        assert why is not None and "Stale D0 station observation" in why
+        trader.storage.insert_nws_observations(
+            [{"station_icao": "KDFW", "obs_time_utc": "2026-12-20T11:25:00Z", "temp_f": 41.0}]
+        )
+        assert trader._d0_opening_obs_stale_reason("KXLOWTDAL-26DEC20-B39.5", now) is None
 
 
 def test_five_min_obs_refresh_runs_on_each_three_minute_cycle(prod_settings, monkeypatch):
@@ -2550,6 +2586,13 @@ def test_passive_tp_joins_touch_when_behind_and_still_beats_cost() -> None:
         best_yes_bid=0.33,
         best_yes_ask=0.34,
     ) == pytest.approx(0.33)
+    assert join(
+        qty=-16.0,
+        avg_cost=0.77,
+        target_tp_yes=0.12,
+        best_yes_bid=0.10,
+        best_yes_ask=0.11,
+    ) == pytest.approx(0.10)
 
 
 def test_closing_order_refreshes_before_four_hour_deadman() -> None:
@@ -2614,6 +2657,17 @@ def test_salvage_clips_to_single_market_cap_before_preempting() -> None:
         tp_rem_cash=40.0,
     ) is False
     source = Path(demo_trader.__file__).read_text()
+    assert "open-cap headroom" in source
+    assert demo_trader.DemoTrader._salvage_preemption_can_free_room(
+        tp_mode="PASSIVE-TP-RW",
+        tp_risk=11 * 0.32,
+        tp_rem_total=2.32,
+        tp_rem_mkt=17.81,
+        tp_cost_pc=0.32,
+        tp_rem_reg=20.0,
+        tp_rem_cash=40.0,
+    ) is True
+    source = Path(demo_trader.__file__).read_text()
     assert "tp_rem_mkt" in source
     assert "_salvage_preemption_can_free_room(" in source
 
@@ -2638,6 +2692,13 @@ def test_unconfirmed_salvage_preemption_does_not_abort_cycle() -> None:
 
 def test_unconfirmed_cancel_does_not_abort_cycle() -> None:
     assert demo_trader.DemoTrader._unconfirmed_cancel_should_abort() is False
+
+
+def test_invalid_take_profit_falls_back_to_dead_zone_close() -> None:
+    source = Path(demo_trader.__file__).read_text()
+    fallback = source.split("if not valid_tp:", 1)[1][:900]
+    assert "_dead_zone_close_yes_price(" in fallback
+    assert "dead_zone_close = True" in fallback
 
 
 def test_remaining_silent_actionable_continues_persist_skip_rows() -> None:

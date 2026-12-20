@@ -1090,7 +1090,8 @@ def fit_parametric_market_temp_probs(
             b, a = a, b
         mid = 0.5 * (b + a)
         sp = max(0.01, a - b)
-        w = 0.01 if (b <= 0.0 and a >= 1.0) else 1.0 / (sp * sp)
+        # Floor the spread used for weighting so penny quotes cannot dominate the fit.
+        w = 0.01 if (b <= 0.0 and a >= 1.0) else 1.0 / (max(sp, 0.06) ** 2)
         specs.append((tk, lo, hi, b, a, mid, w))
 
     mid_sum = sum(x[5] for x in specs)
@@ -1297,11 +1298,22 @@ def shrink_event_probs_with_traded_books(
                 )
             continue
 
+        norm_mid = min(max(r_mid / raw_mid_sum, 0.005), 0.995)
         market_prior = (
             min(max(param_prior[tk], 0.005), 0.995)
             if (param_prior is not None and tk in param_prior)
-            else min(max(r_mid / raw_mid_sum, 0.005), 0.995)
+            else norm_mid
         )
+        if (
+            param_prior is not None
+            and b is not None
+            and a is not None
+            and 0.0 <= float(b) <= float(a) <= 1.0
+            and (float(a) - float(b)) < 0.50
+            and (market_prior > float(a) + 0.05 or market_prior < float(b) - 0.05)
+        ):
+            # Use the normalized midpoint if the fit materially misses a two-sided quote.
+            market_prior = norm_mid
         if (
             b is None
             or a is None

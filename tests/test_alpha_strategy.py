@@ -567,6 +567,45 @@ def test_alpha_blocks_non_dsm_lowt_ask_base_while_allowing_dsm_bond_and_lowt_fav
     assert seg_fav == "KXLOWT_FAV_BUY"
 
 
+def test_alpha_blocks_dawn_low_favorite_when_five_min_obs_are_stale() -> None:
+    """A stale five-minute observation blocks a low entry at dawn."""
+    dawn = datetime(2026, 12, 20, 11, 37, tzinfo=timezone.utc)  # 5.62 LST hours in Chicago
+    common = dict(
+        market_ticker="KXLOWTDAL-26DEC20-B39.5",
+        series_ticker="KXLOWTDAL",
+        event_ticker="KXLOWTDAL-26DEC20",
+        station_icao="KDFW",
+        target_date_lst="2026-12-20",
+        model_prob_yes=0.864,
+        raw_model_prob_yes=0.47,
+        yes_bid=0.80,
+        yes_ask=0.95,
+        close_time_iso="2026-12-21T06:00:00Z",
+        fee_type="quadratic",
+        fee_multiplier=1.0,
+        bankroll_dollars=100.0,
+        current_region_exposure=0.0,
+        current_total_exposure=0.0,
+        max_open_exposure_dollars=95.0,
+        max_contracts_per_order=60,
+        cfg=_base_strat_cfg(),
+        now=dawn,
+        tz_name="America/Chicago",
+        yes_bid_size=25.0,
+        yes_ask_size=25.0,
+        prev_mid_price=0.86,
+        max_d0_obs_age_minutes=30.0,
+    )
+    stale, _ = evaluate_alpha_opportunity(**common, latest_obs_age_minutes=32.9)
+    assert stale.action == "SKIP"
+    assert "Stale D0 station observation" in stale.reason
+
+    overnight = dict(common)
+    overnight["now"] = datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc)  # 3.0 LST hours
+    early, _ = evaluate_alpha_opportunity(**overnight, latest_obs_age_minutes=32.9)
+    assert "Stale D0 station observation" not in (early.reason or "")
+
+
 def test_scaled_capacity_profile_is_opt_in_and_keeps_default_clips() -> None:
     default = AlphaStrategyConfig()
     assert default.fav_target_pct == pytest.approx(0.24)

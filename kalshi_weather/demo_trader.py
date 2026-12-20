@@ -21,6 +21,7 @@ from typing import Any
 
 from kalshi_weather.alpha_strategy import (
     AlphaStrategyConfig,
+    _local_standard_hours,
     build_live_alpha_config,
     compute_alpha_market_budget,
     evaluate_alpha_opportunity,
@@ -1638,7 +1639,51 @@ class DemoTrader:
             # Hourly METARs plus receipt lag routinely exceed a 45-minute cap
             # for ~15 minutes before the next :51/:53 report.
             return max(float(base_limit_minutes), 75.0)
+        # Limit five-minute observations to 30 minutes even if the general cap is longer.
+        if cadence is not None and cadence <= 15.0:
+            return min(float(base_limit_minutes), 30.0)
         return float(base_limit_minutes)
+
+    def _d0_opening_obs_stale_reason(self, ticker: str, now: datetime) -> str | None:
+        """Cancel a resting D0 temperature opener once the station observation is stale."""
+        series = ticker.split("-", 1)[0]
+        if not series.startswith(("KXHIGH", "KXLOWT")):
+            return None
+        if not (
+            bool(getattr(self, "_enforce_d0_obs_freshness", True))
+            and int(getattr(self.settings, "d0_max_obs_age_minutes", 0) or 0) > 0
+        ):
+            return None
+        tkey = build_target_key(series, {"ticker": ticker})
+        mapping = self.storage.get_station_mapping_by_target(tkey)
+        if not mapping or not mapping.get("icao_station") or not mapping.get("timezone"):
+            return None
+        parts = ticker.split("-")
+        raw_evt = "-".join(parts[:2]) if len(parts) >= 2 else ticker
+        target_date = parse_event_target_date(raw_evt)
+        if not target_date:
+            return None
+        hrs_lst = _local_standard_hours(now, target_date, str(mapping["timezone"]))
+        if hrs_lst is None:
+            return None
+        if series.startswith("KXHIGH") and hrs_lst < 10.0:
+            return None
+        if series.startswith("KXLOWT") and hrs_lst < 4.0:
+            return None
+        station = str(mapping["icao_station"]).upper()
+        age = self._get_latest_station_obs_age_minutes(station, now)
+        limit = self._d0_obs_age_limit_for_station(
+            station, now, float(self.settings.d0_max_obs_age_minutes)
+        )
+        if limit is None:
+            return None
+        if age is None or age > limit:
+            age_desc = "missing" if age is None else f"{age:.1f}m"
+            return (
+                f"Stale D0 station observation for {station} "
+                f"({age_desc} > {limit:.0f}m freshness limit)."
+            )
+        return None
 
     def _is_ticker_in_autoexit_cooldown(self, ticker: str, now: datetime) -> bool:
         """Return True if `ticker` had an AUTO-EXIT within `autoexit_cooldown_minutes` (restart-safe)."""
@@ -2715,7 +2760,8 @@ class DemoTrader:
                 return None
             if best_yes_bid is not None and px <= float(best_yes_bid) + 1e-9:
                 return None
-            if not (0.10 <= px <= 0.96):
+            # Allow the same upper price as a locked take-profit.
+            if not (0.10 <= px <= 0.98):
                 return None
             return px
         if best_yes_bid is None:
@@ -2739,7 +2785,7 @@ class DemoTrader:
         best_yes_ask: float | None,
         max_behind: float = 0.03,
     ) -> float | None:
-        """Join the live touch when a take-profit quote sits behind the book but still beats cost."""
+        """Join the live touch when a take-profit quote sits behind or through the book."""
         join_px = DemoTrader._dead_zone_close_yes_price(
             qty=qty,
             avg_cost=avg_cost,
@@ -2751,12 +2797,16 @@ class DemoTrader:
         if qty > 0:
             if best_yes_ask is None:
                 return None
-            if float(target_tp_yes) + 1e-9 < round(float(best_yes_ask) + max_behind, 2):
+            crosses = best_yes_bid is not None and float(target_tp_yes) <= float(best_yes_bid) + 1e-9
+            behind = float(target_tp_yes) + 1e-9 >= round(float(best_yes_ask) + max_behind, 2)
+            if not (crosses or behind):
                 return None
             return join_px
         if best_yes_bid is None:
             return None
-        if float(target_tp_yes) - 1e-9 > round(float(best_yes_bid) - max_behind, 2):
+        crosses = best_yes_ask is not None and float(target_tp_yes) + 1e-9 >= float(best_yes_ask)
+        behind = float(target_tp_yes) - 1e-9 <= round(float(best_yes_bid) - max_behind, 2)
+        if not (crosses or behind):
             return None
         return join_px
 
@@ -2820,8 +2870,9 @@ class DemoTrader:
         tp_rem_reg: float,
         tp_rem_cash: float,
     ) -> bool:
-        """Preempt another opener only when total headroom, not the $25 market cap, blocks salvage."""
-        if tp_mode != "PASSIVE-SALVAGE":
+        """Preempt another opener only when total headroom, not the $25 market cap, blocks a close."""
+        # An unfilled opener can release total headroom for a profitable close.
+        if tp_mode not in ("PASSIVE-SALVAGE", "PASSIVE-TP-RW", "PASSIVE-TP", "PASSIVE-TP-LOCKED"):
             return False
         if float(tp_risk) <= float(tp_rem_total) + 1e-9:
             return False
@@ -3701,7 +3752,7 @@ class DemoTrader:
                         target_tp_yes = dead_zone_px
                         if qty > 0:
                             base_tp_ok = (
-                                0.10 <= target_tp_yes <= 0.96
+                                0.10 <= target_tp_yes <= 0.98
                                 and (best_yes_bid is None or target_tp_yes > best_yes_bid)
                             )
                         else:
@@ -3718,6 +3769,35 @@ class DemoTrader:
 
                 if valid_tp_keep is None:
                     valid_tp_keep = valid_tp
+
+                # A profitable target may still cross the book. Try a passive price at the touch.
+                if not valid_tp:
+                    dead_zone_px = self._dead_zone_close_yes_price(
+                        qty=qty,
+                        avg_cost=avg_cost,
+                        best_yes_bid=best_yes_bid,
+                        best_yes_ask=best_yes_ask,
+                    )
+                    if dead_zone_px is not None:
+                        dead_zone_close = True
+                        tp_mode = "PASSIVE-TP-RW"
+                        target_tp_yes = dead_zone_px
+                        if qty > 0:
+                            base_tp_ok = (
+                                0.10 <= target_tp_yes <= 0.98
+                                and (best_yes_bid is None or target_tp_yes > best_yes_bid)
+                            )
+                        else:
+                            base_tp_ok = (
+                                0.04 <= target_tp_yes <= 0.90
+                                and (best_yes_ask is None or target_tp_yes < best_yes_ask)
+                            )
+                        valid_tp = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                            qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.12
+                        )
+                        valid_tp_keep = base_tp_ok and self._is_passive_tp_rw_within_book_band(
+                            qty, target_tp_yes, best_yes_bid, best_yes_ask, max_distance=0.15
+                        )
 
                 if (not tp_mode) and existing_closes:
                     keep_dead_zone = True
@@ -3738,7 +3818,16 @@ class DemoTrader:
                             keep_dead_zone = False
                             break
                     if keep_dead_zone:
-                        continue
+                        covered_close_qty = sum(
+                            parse_float(close.get("remaining_count_fp") or close.get("remaining_count")) or 0.0
+                            for close in existing_closes
+                        )
+                        # A subsequent fill can leave a whole contract or more uncovered.
+                        if not self._passive_close_leaves_unquoted_inventory(
+                            covered_qty=covered_close_qty,
+                            position_qty=qty,
+                        ):
+                            continue
 
                 # cancel_observed requires the full remainder. After a confirmed
                 # cancel, refresh inventory and replace in this cycle unless a
@@ -3939,10 +4028,17 @@ class DemoTrader:
                             tp_qty = fit_qty
                             tp_risk = tp_qty * tp_cost_pc
                         else:
+                            logger.info(
+                                "Skipped %s close on %s: market/region/cash headroom $%.2f cannot fit 1 contract at $%.2f",
+                                tp_mode,
+                                tk,
+                                tp_avail,
+                                tp_cost_pc,
+                            )
                             continue
                     tp_avail = min(tp_avail, tp_rem_total)
 
-                    # Urgent PASSIVE-SALVAGE on a held position must never be starved out by unfilled
+                    # A held-position close must never be starved out by unfilled
                     # opening makers on other markets: preempt one unfilled opening order to free room.
                     if (
                         self._salvage_preemption_can_free_room(
@@ -3990,14 +4086,15 @@ class DemoTrader:
                                         "fill_count": parse_float(victim.get("fill_count_fp") or victim.get("fill_count")) or 0.0,
                                         "remaining_count": 0.0,
                                         "status": "canceled",
-                                        "canceled_reason": f"Preempted for PASSIVE-SALVAGE on {tk}",
+                                        "canceled_reason": f"Preempted for {tp_mode} on {tk}",
                                     },
                                     trading_env=self._trading_env,
                                 )
                                 logger.info(
-                                    "Preempted unfilled opening order %s on %s to free headroom for PASSIVE-SALVAGE on %s",
+                                    "Preempted unfilled opening order %s on %s to free headroom for %s on %s",
                                     v_oid,
                                     v_tk,
+                                    tp_mode,
                                     tk,
                                 )
                             except Exception as exc:
@@ -4042,6 +4139,13 @@ class DemoTrader:
                             tp_qty = fit_qty
                             tp_risk = tp_qty * tp_cost_pc
                         else:
+                            logger.info(
+                                "Skipped %s close on %s: open-cap headroom $%.2f cannot fit 1 contract at $%.2f",
+                                tp_mode,
+                                tk,
+                                tp_avail,
+                                tp_cost_pc,
+                            )
                             continue
                     tp_ctx = OrderSafetyContext(
                         contracts=tp_qty,
@@ -4207,14 +4311,16 @@ class DemoTrader:
                 cur_bid = parse_float(mkt_cur.get("yes_bid_dollars"))
                 cur_ask = parse_float(mkt_cur.get("yes_ask_dollars"))
                 age_m = _order_age_minutes(ro.get("created_time"), now)
-                cancel_why = self._opening_order_stale_or_toxic_reason(
-                    side=ro_side,
-                    order_yes_price=ro_px,
-                    fair_prob_yes=rw_shrunk_by_ticker.get(rtk),
-                    best_yes_bid=cur_bid,
-                    best_yes_ask=cur_ask,
-                    age_minutes=age_m,
-                )
+                cancel_why = self._d0_opening_obs_stale_reason(rtk, now)
+                if not cancel_why:
+                    cancel_why = self._opening_order_stale_or_toxic_reason(
+                        side=ro_side,
+                        order_yes_price=ro_px,
+                        fair_prob_yes=rw_shrunk_by_ticker.get(rtk),
+                        best_yes_bid=cur_bid,
+                        best_yes_ask=cur_ask,
+                        age_minutes=age_m,
+                    )
                 if not cancel_why:
                     continue
                 try:

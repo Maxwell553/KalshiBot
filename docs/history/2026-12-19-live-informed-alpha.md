@@ -268,3 +268,11 @@ Held inventory at `11:13Z` still has several unquoted or stale closes. MKE rain 
 Disk now keeps a real-world take-profit at the `0.96` cap when hold is already above `0.905` and `0.96` still beats cost by `8c`. That joins the earlier on-disk continue-after-cancel, remainder quoting, join-touch, dead-zone reprice, and `$25` salvage-clip fixes. `PID 94075` still has the previous timeout, cache, cancel-abort, markout, IOC-abort, join-touch, 4h close-refresh, uncapped salvage-preemption, dust-floor, and `0.96` take-profit-cap logic loaded until a later graceful restart. Collector `31459` finished snapshot-only cycle `94` at `11:14:09Z` after one `429` retry and remains untouched. Full suite: `1057` passed.
 
 Cycle `270` recovered at `11:16:15Z`, evaluated `376` markets, and rested DAL D1 `7 @ 0.78` plus ORL D1 rain ask `24 @ 0.33`. MKE/AUS/DTW covers stayed unquoted. Snapshot equity at `11:15:48Z` was `$117.71`. Cycle `270` stored `375` decisions and dropped LV D1 `B62.5`.
+
+## 2026-12-20 Weather freshness and passive exits
+
+Same-day lows use the observation age check from 04:00 local standard time. Five-minute stations have a 30-minute ceiling. The trader rechecks resting entries and requests exchange expiry at the observation deadline. Hourly stations retain their separate allowance.
+
+Temperature fitting limits the weight of penny spreads and falls back to normalized midpoints when the fit deviates substantially from a two-sided quote. The exit path checks for uncovered whole contracts, retries invalid targets at a profitable passive price, and can reclaim total headroom from an unfilled entry. Existing market, region and cash limits still apply.
+
+See the [order deadline overview](../architecture.md) and [regression tests](../../tests/test_live_weather_guard.py). Keep cycle records and individual execution details in private local storage.
