@@ -161,7 +161,8 @@ class LiveTrader(DemoTrader):
                     logger.info(
                         "Live-Informed Alpha strategy ENABLED with overnight profile 2026-12-19 "
                         "(1-rung post-only, 24%% favorites, DSM-locked temp asks, rain, "
-                        "40c spread cap, segment feedback, max_per_trade=$%.2f).",
+                        "entry filter=%s, segment feedback, max_per_trade=$%.2f).",
+                        settings.strategy.overnight_entry_filter,
                         settings.strategy.max_dollars_per_trade,
                     )
                 elif settings.strategy.enable_scaled_capacity:

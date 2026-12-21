@@ -111,3 +111,76 @@ def test_overnight_avoids_new_touch_repricing(qty, bid, ask, target, touch):
     assert fallback(overnight=True, **args) is None
     assert join(target_tp_yes=target, **args) == touch
     assert join(target_tp_yes=target, overnight=True, **args) is None
+
+
+@pytest.mark.parametrize("mode", ["spread", "spread_depth"])
+def test_overnight_entry_filters_require_explicit_profile(mode, tmp_path):
+    assert settings_for().strategy.overnight_entry_filter == "original"
+    with pytest.raises(ValidationError, match="require overnight"):
+        settings_for(enable_overnight_alpha=False, overnight_entry_filter=mode)
+    with pytest.raises(ValidationError):
+        settings_for(overnight_entry_filter="invalid")
+    path = tmp_path / "demo.env"
+    path.write_text(
+        "KALSHI_ENABLE_LIVE_INFORMED_ALPHA=true\nKALSHI_ENABLE_OVERNIGHT_ALPHA=true\n"
+        "KALSHI_ENABLE_SCALED_CAPACITY=false\nKALSHI_ENABLE_DIVERSIFIED_MAKER=true\n"
+        "KALSHI_ENABLE_FAVORITE_BUY_MAKER=true\nKALSHI_TRADE_RAIN_MARKETS=true\n"
+        "KALSHI_MIN_MINUTES_TO_CLOSE=90\nKALSHI_LADDER_LEVELS=1\n"
+        f"KALSHI_OVERNIGHT_ENTRY_FILTER={mode}\n"
+    )
+    settings = load_settings(path)
+    policy = AlphaPolicy.select(settings, production_full=True)
+    assert policy.overnight and not policy.expanded and not policy.pooled_feedback
+    assert settings.strategy.overnight_entry_filter == mode
+    for equity in (75, 100, 1500):
+        config = policy.quote_config(settings, equity)
+        assert config.max_maker_spread == .15
+        assert config.require_displayed_depth == (mode == "spread_depth")
+        assert config.ladder_levels == 1 and config.fav_target_pct == .24
+        assert config.rain_target_pct == .15 and config.require_dsm_lock_for_temp_asks
+
+
+def filtered_entry(mode, *, rain=False, ask=.83, bid_size=2.5, ask_size=2., room=95):
+    from kalshi_weather.alpha_strategy import evaluate_alpha_opportunity
+
+    settings = settings_for(overnight_entry_filter=mode)
+    policy = AlphaPolicy.select(settings, production_full=True)
+    return evaluate_alpha_opportunity(
+        market_ticker="KXRAIN-26DEC15-CLE" if rain else "KXHIGHTNYC-26DEC14-B45.5",
+        series_ticker="KXRAIN" if rain else "KXHIGHTNYC",
+        event_ticker="KXRAIN-26DEC15" if rain else "KXHIGHTNYC-26DEC14",
+        station_icao="KCLE" if rain else "KNYC",
+        target_date_lst="2026-12-15" if rain else "2026-12-14",
+        model_prob_yes=.26 if rain else .78, raw_model_prob_yes=.22 if rain else .60,
+        yes_bid=.25 if rain else .68, yes_ask=.28 if rain else ask,
+        yes_bid_size=bid_size, yes_ask_size=ask_size, close_time_iso="2026-12-16T05:00:00Z",
+        fee_type="quadratic", fee_multiplier=1., bankroll_dollars=100.,
+        current_region_exposure=0., current_total_exposure=95-room,
+        max_open_exposure_dollars=95., max_contracts_per_order=60,
+        cfg=settings.strategy, alpha_cfg=policy.quote_config(settings, 100),
+        now=datetime(2026, 12, 14, 15, tzinfo=timezone.utc), tz_name="America/New_York",
+    )[0]
+
+
+@pytest.mark.parametrize("mode", ["spread", "spread_depth"])
+def test_overnight_spread_at_boundary_and_above(mode):
+    assert filtered_entry("original", ask=.84).action == "PLACE_MAKER"
+    assert filtered_entry(mode, ask=.84).reason.startswith("Spread too wide")
+    entry = filtered_entry(mode)
+    assert entry.action == "PLACE_MAKER" and entry.side == "bid" and entry.is_maker
+    assert entry.contracts == (5 if mode == "spread_depth" else filtered_entry("original").contracts)
+
+
+def test_depth_caps_use_quoted_side_and_never_expand_risk():
+    rain = filtered_entry("spread_depth", rain=True, bid_size=2., ask_size=1.7)
+    assert rain.side == "ask" and rain.contracts == 6
+    assert filtered_entry("spread_depth", bid_size=.5, ask_size=.5).contracts == 3
+    assert filtered_entry("spread_depth", room=.75).contracts == 1
+    assert filtered_entry("spread_depth", room=.5).action == "SKIP"
+
+
+@pytest.mark.parametrize("size", [None, 0., -1., math.nan, math.inf])
+def test_depth_requires_two_usable_sizes(size):
+    for key in ("bid_size", "ask_size"):
+        entry = filtered_entry("spread_depth", **{key: size})
+        assert entry.action == "SKIP" and "depth" in entry.reason

@@ -76,6 +76,15 @@ identification, reconciliation, exposure checks and hard limits. Restart only wi
 explicit authorization. Switching profiles changes future orders and leaves the fill
 history in place.
 
+`KALSHI_OVERNIGHT_ENTRY_FILTER` defaults to `original`. The optional `spread` setting
+limits new maker proposals to a 15¢ spread at evaluation. The `spread_depth` setting
+adds a per-order cap of twice the displayed size on the quoted side for temperature
+and four times for rain, rounded down. Both sides must have positive, finite size.
+The depth cap has a floor of three contracts. Smaller orders and all tighter
+risk limits still apply.
+These filters require overnight alpha. They leave existing inventory, exit rules,
+resting order checks and feedback unchanged.
+
 ### Live execution health
 
 Before improving a passive salvage quote, the trader checks whether one replacement

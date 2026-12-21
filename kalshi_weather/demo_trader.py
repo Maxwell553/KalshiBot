@@ -143,7 +143,7 @@ class AlphaPolicy:
 
     def quote_config(self, settings: BotSettings, equity: float) -> AlphaStrategyConfig:
         strategy = settings.strategy
-        return build_live_alpha_config(
+        config = build_live_alpha_config(
             full_alpha=self.expanded,
             account_equity=equity,
             include_rain=strategy.trade_rain_markets,
@@ -152,6 +152,15 @@ class AlphaPolicy:
             min_minutes_to_close=strategy.min_minutes_to_close,
             enable_scaled_capacity=self.enabled and strategy.enable_scaled_capacity,
         )
+        if not self.overnight or strategy.overnight_entry_filter == "original":
+            return config
+        config = replace(config, max_maker_spread=0.15)
+        if strategy.overnight_entry_filter == "spread_depth":
+            config = replace(
+                config, liquidity_clip_mult=2.0, rain_liquidity_clip_mult=4.0,
+                min_liquidity_clip_contracts=3, require_displayed_depth=True,
+            )
+        return config
 
 
 class MakerWouldCross(Exception):

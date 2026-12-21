@@ -10,7 +10,7 @@ Verified against Kalshi official documentation (docs.kalshi.com):
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -212,8 +212,15 @@ class StrategyConfig(BaseSettings):
         alias="KALSHI_ENABLE_OVERNIGHT_ALPHA",
     )
 
+    overnight_entry_filter: Literal["original", "spread", "spread_depth"] = Field(
+        default="original",
+        alias="KALSHI_OVERNIGHT_ENTRY_FILTER",
+    )
+
     @model_validator(mode="after")
     def validate_overnight_alpha(self) -> "StrategyConfig":
+        if self.overnight_entry_filter != "original" and not self.enable_overnight_alpha:
+            raise ValueError("Overnight entry filters require overnight alpha.")
         if self.enable_overnight_alpha and (
             not self.enable_live_informed_alpha or self.enable_scaled_capacity
             or self.use_prod_reference_oracle or not self.enable_favorite_buy_maker

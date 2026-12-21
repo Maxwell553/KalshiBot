@@ -188,6 +188,7 @@ class AlphaStrategyConfig:
     use_settle_ts: bool = True
     dev_cutoff_date: str = "2026-12-12"
     max_maker_spread: float | None = 0.40
+    require_displayed_depth: bool = False
 
     @classmethod
     def scaled_capacity(cls, bankroll_dollars: float) -> "AlphaStrategyConfig":
@@ -378,6 +379,10 @@ def evaluate_alpha_opportunity(
     bid, ask = float(yes_bid), float(yes_ask)
     if not (0.01 <= bid < ask <= 0.99):
         return _skip("Book not two-sided or invalid quotes.")
+    if alpha_cfg.require_displayed_depth and any(
+        size is None or not math.isfinite(size) or size <= 0 for size in (yes_bid_size, yes_ask_size)
+    ):
+        return _skip("Missing or invalid displayed depth.")
     spread = ask - bid
     if alpha_cfg.max_maker_spread is not None and spread > alpha_cfg.max_maker_spread + 1e-9:
         return _skip(f"Spread too wide ({spread:.2f} > {alpha_cfg.max_maker_spread:.2f}).")
