@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -2805,6 +2805,28 @@ class DemoTrader:
             return 0
         return math.floor((room + 1e-9) / max(cost, 0.01))
 
+    @classmethod
+    def _passive_exit_price_action(
+        cls, *, mode, qty, price, target, bid, ask,
+    ) -> Literal["keep", "cancel", "check_capacity"]:
+        """Classify price drift only after forced inventory and validity checks."""
+        if mode in ("PASSIVE-TP-RW", "PASSIVE-SALVAGE") and not cls._is_passive_tp_rw_within_book_band(
+            qty, price, bid, ask, max_distance=0.15
+        ):
+            return "cancel"
+        # Even a large target change is discretionary when the current close
+        # is still in band. Check replacement capacity before surrendering it.
+        if (mode == "PASSIVE-SALVAGE" and abs(price - target) > 1e-9
+                and cls._salvage_quote_is_behind_touch(qty, price, bid, ask)):
+            return "check_capacity"
+        if qty > 0:
+            drift = price < target - 0.06 or price > target + 0.08
+        else:
+            drift = price > target + 0.06 or price < target - 0.08
+        if drift:
+            return "cancel"
+        return "keep"
+
     def _salvage_reprice_fits(
         self, *, order, qty, target_yes, active_resting, pos_qty_by_ticker,
         total_room, market_exposure, region_exposure, balance, hourly_orders_used,
@@ -4257,30 +4279,14 @@ class DemoTrader:
                     ro_px = parse_float(ro.get("yes_price_dollars") or ro.get("price"))
                     ro_rem = parse_float(ro.get("remaining_count_fp") or ro.get("remaining_count")) or 0.0
                     stale_or_bad = not valid_tp_keep or ro_px is None or roid in excess_exits
-                    if (
-                        not stale_or_bad
-                        and ro_px is not None
-                        and tp_mode in ("PASSIVE-TP-RW", "PASSIVE-SALVAGE")
-                        and not self._is_passive_tp_rw_within_book_band(
-                            qty, ro_px, best_yes_bid, best_yes_ask, max_distance=0.15
-                        )
-                    ):
-                        stale_or_bad = True
+                    price_action = "keep"
                     if not stale_or_bad and ro_px is not None:
-                        if qty > 0:
-                            stale_or_bad = (ro_px < target_tp_yes - 0.06) or (ro_px > target_tp_yes + 0.08)
-                        else:
-                            stale_or_bad = (ro_px > target_tp_yes + 0.06) or (ro_px < target_tp_yes - 0.08)
-                    if (
-                        not stale_or_bad
-                        and tp_mode == "PASSIVE-SALVAGE"
-                        and ro_px is not None
-                        and abs(ro_px - target_tp_yes) > 1e-9
-                        and self._salvage_quote_is_behind_touch(
-                            qty, ro_px, best_yes_bid, best_yes_ask
+                        price_action = self._passive_exit_price_action(
+                            mode=tp_mode, qty=qty, price=ro_px, target=target_tp_yes,
+                            bid=best_yes_bid, ask=best_yes_ask,
                         )
-                    ):
-                        # A one-cent improvement can cost more than the old close releases.
+                        stale_or_bad = price_action == "cancel"
+                    if price_action == "check_capacity":
                         # Defer only discretionary repricing of an otherwise valid sole exit.
                         # Excess inventory, invalid prices and expiry still force cleanup.
                         defer_reprice = (

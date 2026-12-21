@@ -111,3 +111,33 @@ def test_discretionary_reprice_cannot_release_room_after_account_expiry(trader):
     trader._account_session = object()
     assert not trader._salvage_reprice_fits(**case(total_room=10))
     assert trader._snapshot_expired
+
+
+@pytest.mark.parametrize("qty,price,target,bid,ask", [
+    (8, .72, .62, .58, .63), (-8, .28, .38, .37, .42),
+])
+def test_large_in_band_salvage_move_checks_capacity_first(trader, qty, price, target, bid, ask):
+    action = trader._passive_exit_price_action(
+        mode="PASSIVE-SALVAGE", qty=qty, price=price, target=target, bid=bid, ask=ask)
+    assert action == "check_capacity"
+    close = quote("A", "ask" if qty > 0 else "bid", price, 8)
+    args = case(qty, order=close, target_yes=target, total_room=-18.14,
+                active_resting=[close, quote("B", "bid", .50, 4)])
+    assert not trader._salvage_reprice_fits(**args)
+    args.update(total_room=0, active_resting=[close])
+    assert trader._salvage_reprice_fits(**args)
+
+
+@pytest.mark.parametrize("mode,qty,price,target,bid,ask,expected", [
+    ("PASSIVE-SALVAGE", 8, .79, .62, .58, .63, "cancel"),
+    ("PASSIVE-SALVAGE", -8, .21, .38, .37, .42, "cancel"),
+    ("PASSIVE-SALVAGE", 8, .52, .62, .50, .63, "cancel"),
+    ("PASSIVE-SALVAGE", -8, .48, .38, .37, .50, "cancel"),
+    ("PASSIVE-SALVAGE", 8, .62, .62, .58, .63, "keep"),
+    ("PASSIVE-SALVAGE", 8, .72, .71, .65, .72, "check_capacity"),
+    ("PASSIVE-TP-RW", 8, .72, .62, .58, .63, "cancel"),
+    ("PASSIVE-TP", -8, .28, .38, .37, .42, "cancel"),
+])
+def test_other_exit_price_checks_are_preserved(trader, mode, qty, price, target, bid, ask, expected):
+    assert trader._passive_exit_price_action(
+        mode=mode, qty=qty, price=price, target=target, bid=bid, ask=ask) == expected
