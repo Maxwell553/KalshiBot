@@ -3224,7 +3224,10 @@ class DemoTrader:
         logger.info("Slow market discovery. Refreshing the full account before pricing.")
         balance, value, positions, resting, fills, settlements = self._reconcile_account()
         summary.fills_reconciled += fills
-        summary.settlements_reconciled += settlements
+        # Fills count new inserts. Settlement upserts count the entire
+        # history again, just as they do after an immediate exit.
+        if settlements:
+            summary.settlements_reconciled = settlements
         if not self._pricing_account_ready():
             return None
         summary.balance_dollars = balance

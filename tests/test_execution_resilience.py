@@ -199,7 +199,7 @@ def discovery(trader):
     trader._account_session = trader.demo_client.trading_session
     trader._fill_wakeup = SimpleNamespace(pending=False)
     trader._last_reconciliation_ok = True
-    trader._reconcile_account = Mock(return_value=(12., 35., ["new"], ["remaining"], 3, 1))
+    trader._reconcile_account = Mock(return_value=(12., 35., ["new"], ["remaining"], 3, 3))
     return demo_trader.DemoCycleSummary(False, 45., 20., fills_reconciled=2, settlements_reconciled=2)
 
 
@@ -212,6 +212,13 @@ def test_slow_discovery_replaces_whole_account_before_cancels(trader, discovery,
     assert (discovery.fills_reconciled, discovery.settlements_reconciled) == (5, 3)
     trader.demo_client.cancel_order.assert_not_called()
     trader.demo_client.create_order.assert_not_called()
+
+
+def test_refresh_does_not_count_the_same_settlements_twice(trader, discovery):
+    discovery.settlements_reconciled = 3
+    assert trader._account_after_market_reads(discovery, [], []) is not None
+    assert discovery.settlements_reconciled == 3
+    assert discovery.fills_reconciled == 5
 
 
 @pytest.mark.parametrize("fault", ["pending", "stop", "invalid", "old", "session", "no_start"])
