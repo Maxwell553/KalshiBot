@@ -1876,28 +1876,45 @@ class DemoTrader:
             return False
 
     def _position_opened_recently(self, ticker: str, now: datetime, *, min_age_minutes: float = 5.0) -> bool:
-        """Return True if `ticker` received an opening fill within `min_age_minutes`."""
-        now_utc = now.astimezone(timezone.utc)
-        cutoff_iso = (now_utc - timedelta(minutes=min_age_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        """Keep the early-sale guard unless recent fills are proven closes."""
+        cutoff = now.astimezone(timezone.utc) - timedelta(minutes=min_age_minutes)
+        # Passive exits are post-only, so they cannot use the venue's IOC-only
+        # reduce flag. Match the original exit intent and its actual maker fill.
         try:
-            row = self.storage.conn.execute(
+            rows = self.storage.conn.execute(
                 """
-                SELECT f.created_time
+                SELECT f.created_time, i.reduce_only, i.intent_key, i.side, i.price, i.count,
+                       (i.state IN ('SUBMITTED','RECONCILED')
+                        AND i.post_only=1 AND o.post_only=1 AND f.is_taker=0
+                        AND i.side=o.side AND i.price=o.price AND f.yes_price=o.price
+                        AND ((i.side='ask' AND f.side='no' AND f.action='sell')
+                          OR (i.side='bid' AND f.side='yes' AND f.action='buy'))
+                        AND i.count=o.count AND f.count>0 AND f.count<=o.count
+                        AND i.count=CAST(i.count AS INTEGER) AND i.price>0 AND i.price<1)
                 FROM demo_fills f
-                LEFT JOIN order_intents i
-                  ON i.order_id = f.order_id AND i.trading_env = f.trading_env
-                WHERE f.trading_env = ?
-                  AND f.market_ticker = ?
-                  AND COALESCE(i.reduce_only, 0) = 0
-                  AND f.created_time >= ?
-                ORDER BY f.created_time DESC
-                LIMIT 1
+                LEFT JOIN demo_orders o USING (trading_env, market_ticker, order_id)
+                LEFT JOIN order_intents i USING (trading_env, market_ticker, order_id, client_order_id)
+                WHERE f.trading_env=? AND f.market_ticker=?
                 """,
-                (self._trading_env, ticker, cutoff_iso),
-            ).fetchone()
-            return row is not None
-        except Exception:
+                (self._trading_env, ticker),
+            )
+            for stamp, reduce_only, key, side, price, size, maker_match in rows:
+                filled = datetime.fromisoformat(stamp)
+                if filled.tzinfo is None or filled > now:
+                    return True
+                if filled < cutoff or reduce_only == 1:
+                    continue
+                if not maker_match or not key:
+                    return True
+                prefix = f"{ticker}:{side}:{price:.4f}:{int(size)}:L1:O:"
+                if not key.startswith(prefix) or not key.endswith("-passivetp"):
+                    return True
+                cycle = key[len(prefix):].removesuffix("-passivetp")
+                if len(cycle) != 13 or datetime.strptime(cycle, "%Y%m%dT%H%M").replace(tzinfo=timezone.utc) > filled:
+                    return True
             return False
+        except (sqlite3.Error, TypeError, ValueError, OverflowError):
+            return True
 
     def _load_fresh_prod_reference(
         self,
