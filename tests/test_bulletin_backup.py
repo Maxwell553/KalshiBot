@@ -178,3 +178,51 @@ def test_abort_partial_response(monkeypatch, oversized):
     monkeypatch.setattr(backup.time, "monotonic", lambda: clock[0])
     with pytest.raises(ValueError if oversized else TimeoutError):
         backup._get(client, "", Mock(), 3)
+
+
+@pytest.mark.parametrize("event", ["429", "503", "fill", "stop"])
+def test_station_poll_precedes_optional_shared_host_backup(tmp_path, monkeypatch, event):
+    from kalshi_weather import demo_trader as trader
+
+    obj = object.__new__(trader.DemoTrader)
+    obj.settings = Mock(nws_user_agent="test")
+    obj.storage = Mock()
+    obj.storage.conn.execute.return_value.fetchall.return_value = [{"icao_station": "KSAT"}]
+    obj.storage.insert_nws_observations.return_value = 1
+    obj.read_budget = ReadBudget(tmp_path / "demo.sqlite", role="trader")
+    obj._fill_wakeup = Mock(pending=False)
+    obj._stop_requested = False
+    obj._bulletin_backup = Mock()
+    obs = [{"station_icao": "KSAT", "temp_f": 54}]
+    events = []
+
+    def stations(*args, budget, **kwargs):
+        budget.acquire(backup.HOST, 0, max_wait=.5)
+        events.append("station")
+        obj._fill_wakeup.pending = event == "fill"
+        obj._stop_requested = event == "stop"
+        return obs
+
+    def missing(db, budget, agent):
+        events.append("backup")
+        if event in ("429", "503"):
+            reply = Mock(return_value=httpx.Response(int(event), headers={"Retry-After": "120"}))
+            with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+                with pytest.raises(httpx.HTTPStatusError):
+                    backup._get(client, "", budget, backup.time.monotonic() + 3)
+        return []
+
+    monkeypatch.setattr(trader, "fetch_live_asos_metars", Mock(return_value=[{"station_icao": "KSAT"}]))
+    monkeypatch.setattr(trader, "fetch_live_nws_dsm_reports", Mock(return_value=[]))
+    monkeypatch.setattr(trader, "fetch_live_nws_cli_reports", Mock(return_value=[]))
+    monkeypatch.setattr(trader, "fetch_live_nws_5min_observations", stations)
+    monkeypatch.setattr(trader.time, "sleep", Mock())
+    obj._bulletin_backup.missing.side_effect = missing
+    obj._refresh_live_asos_metars()
+    obj.storage.insert_nws_observations.assert_called_with(obs)
+    if event in ("429", "503"):
+        assert events == ["station", "backup"]
+        with pytest.raises(TimeoutError):
+            obj.read_budget.acquire(backup.HOST, 0, max_wait=.5)
+    else:
+        assert events == ["station"]

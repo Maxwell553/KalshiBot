@@ -1465,14 +1465,6 @@ class DemoTrader:
                 fut_cli = pool.submit(summaries, fetch_live_nws_cli_reports, "CLI")
                 dsm_rows = fut_dsm.result()
                 cli_rows = fut_cli.result()
-            wakeup = getattr(self, "_fill_wakeup", None)
-            if not dsm_rows and not cli_rows and budget and not (wakeup and wakeup.pending):
-                if not hasattr(self, "_bulletin_backup"):
-                    self._bulletin_backup = BulletinBackup()
-                missing = self._bulletin_backup.missing(self.storage.conn, budget, self.settings.nws_user_agent)
-                if missing:
-                    added = self.storage.upsert_nws_dsm_reports(missing)
-                    logger.info("Direct NWS backup added %d missing daily bulletins", added)
             if not dsm_rows:
                 logger.warning(
                     "Live NWS DSM refresh returned 0 bulletins; keeping previously stored DSM rows."
@@ -1554,6 +1546,17 @@ class DemoTrader:
                         )
                 except Exception as exc:
                     logger.warning("Live 5-min NWS ASOS refresh failed: %s", exc)
+            # The optional products endpoint shares the station read budget.
+            # A 429 or 503 there must not defer this cycle's observation pass.
+            wakeup = getattr(self, "_fill_wakeup", None)
+            if (not dsm_rows and not cli_rows and budget and not (wakeup and wakeup.pending)
+                    and not getattr(self, "_stop_requested", False)):
+                if not hasattr(self, "_bulletin_backup"):
+                    self._bulletin_backup = BulletinBackup()
+                missing = self._bulletin_backup.missing(self.storage.conn, budget, self.settings.nws_user_agent)
+                if missing:
+                    added = self.storage.upsert_nws_dsm_reports(missing)
+                    logger.info("Direct NWS backup added %d missing daily bulletins", added)
             return stored
         except Exception as exc:
             logger.warning("Live ASOS METAR/DSM refresh failed (falling back to cached obs): %s", exc)

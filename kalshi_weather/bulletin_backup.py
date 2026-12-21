@@ -97,8 +97,10 @@ class BulletinBackup:
                 SELECT 1 FROM nws_dsm_reports WHERE station_icao=? AND target_date_lst=?
                 AND as_of_lst_hhmm=?
             """, key).fetchone()]
+        except httpx.HTTPStatusError as exc:
+            logger.warning("Direct NWS bulletin backup unavailable (HTTP %d)", exc.response.status_code)
+            return []
         except Exception as exc:
-            # A failed backup must not suppress the station observation pass.
             logger.warning("Direct NWS bulletin backup unavailable (%s)", type(exc).__name__)
             return []
 
