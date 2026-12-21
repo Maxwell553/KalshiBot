@@ -155,3 +155,39 @@ def test_station_latency_budget_is_temporary_without_more_requests(monkeypatch, 
         clock.now = start
         refresh.once(store, settings, threading.Event())
     assert seen == expected
+
+
+def test_hourly_slowdown_keeps_batch_size_backoff_and_elapsed_limits(monkeypatch):
+    clock = SimpleNamespace(wall=3599, elapsed=100.)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(
+        monotonic=lambda: clock.elapsed, time=lambda: clock.wall))
+    refresh = worker.Refresh()
+    refresh.cache_due = float("inf")
+    store = Mock()
+    store.get_unique_stations.return_value = [dict(icao_station=f"K{i:03}") for i in range(16)]
+    settings = SimpleNamespace(nws_user_agent="test", safety=SimpleNamespace(trading_env="demo"),
+                               gateway_observations=True)
+    monkeypatch.setattr(worker, "latest_ages", lambda *_: {})
+    monkeypatch.setattr(worker, "priority_stations", lambda *_: set())
+    samples = []
+
+    def earlier(*_):
+        if clock.wall == 7201:
+            clock.elapsed += 20
+
+    def fetch(batch, **kw):
+        assert len(set(batch)) == len(batch) == 8
+        assert kw["max_workers"] == 4 and kw["max_retries"] == 0
+        samples.append((clock.wall, kw["timeout_seconds"]))
+        if clock.wall == 10800:
+            kw["failures_out"][batch[0]] = "HTTP 429"
+        return []
+
+    monkeypatch.setattr(refresh.gateway, "refresh", earlier)
+    monkeypatch.setattr(worker, "fetch_live_nws_5min_observations", fetch)
+    for wall in [3599, 3600, 3719, 3720, 7201, 10800, 10860, 10920]:
+        clock.wall = wall
+        clock.elapsed += 60
+        refresh.once(store, settings, threading.Event())
+    assert samples == [(3599, 5), (3600, 10), (3719, 10), (3720, 5),
+                       (7201, 5), (10800, 10), (10920, 5)]
