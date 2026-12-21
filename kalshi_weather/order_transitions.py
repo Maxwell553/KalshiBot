@@ -272,11 +272,23 @@ def check_account(client, db, env, working, fills, positions, settlements):
     required = {r[0] for r in db.execute("""SELECT order_id FROM demo_orders WHERE trading_env=?
                AND (status='resting' OR fill_count>0)""", (env,))}
     required.update(f["order_id"] for f in fills)
-    required.update(owned_orders(db, env))
+    owned = owned_orders(db, env)
+    required.update(owned)
     if env == "demo":
         required.update(demo_cancellations.expected(db))
     rows = with_archive(client, "orders", client.list_orders(status=None), required)
-    verify(db, env, rows, working, fills, positions, settlements)
+    # A previously reconciled empty cancellation can vanish from both history tiers.
+    # Never use retained terms to release risk, resolve a submission, or replace a fill.
+    prior = []
+    if env == "production":
+        from .cash_observations import prior_empty_cancellations
+        missing = owned.keys() - {r["order_id"] for r in rows}
+        if missing:
+            require(missing.isdisjoint(r["order_id"] for r in [*working, *fills]),
+                    "Missing active or filled order history")
+            prior = prior_empty_cancellations(db, missing)
+    verify(db, env, [*rows, *prior], working, fills, positions, settlements)
+    # Only the current exchange responses may be observed again or confirm a new order.
     if env == "demo":
         demo_cancellations.observe(db, rows)
     return rows

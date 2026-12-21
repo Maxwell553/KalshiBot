@@ -2,6 +2,22 @@
 
 [Documentation](README.md) · [Cost pilot](cost-pilot.md) · [Audit code](../research/cancellation_history.py)
 
+## Production cancellations missing from both history tiers
+
+Reconciliation reads live orders and requests archived orders if an expected receipt
+is missing. Both reads must succeed. An order already recorded as canceled with
+zero fills, remaining quantity and fees can be verified against its previously
+observed exchange terms in the production ledger. Those terms were captured after
+an earlier account check. Reconciliation checks the stored digest, chronology,
+original intent, order terms, fill costs and fees. The digest checks local integrity
+and is not an exchange signature.
+
+The retained record cannot resolve a pending submission, close a working order,
+supply a missing fill or override a conflicting exchange receipt. It is used only
+for verification and is never returned as a new exchange response. Unexplained
+gaps still pause new orders. Preserve the original ledger and review discrepancies
+against both history tiers.
+
 ## Historical demo record · December 17, 2026
 
 **The original 58 gaps were unchanged across six same-account snapshots from 12:13 to 15:41 UTC.** No new gap, changed receipt or missing previously observed exchange receipt appeared in the final comparison. This records the observation window. It cannot establish a single root cause or rule out recurrence.

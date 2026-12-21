@@ -6,9 +6,24 @@ or historic ledger row cannot provide evidence of an earlier observation.
 
 from datetime import datetime, timezone
 from hashlib import sha256
+import json
 
-from .account_audit import keyed, number
+from .account_audit import _empty_cancel, keyed, number
 from .shadow_orders import encode, instant, require
+
+
+_CANCEL_FIELDS = ("order_id", "client_order_id", "ticker", "book_side", "status")
+_CANCEL_AMOUNTS = (
+    "initial_count_fp",
+    "fill_count_fp",
+    "remaining_count_fp",
+    "yes_price_dollars",
+    "maker_fees_dollars",
+    "taker_fees_dollars",
+    "maker_fill_cost_dollars",
+    "taker_fill_cost_dollars",
+)
+_CANCEL_TIMES = ("created_time", "last_update_time", "expiration_time")
 
 
 def _now():
@@ -28,18 +43,7 @@ def terms(kind, row):
         )
         times = ("settled_time",)
     else:
-        fields = ("order_id", "client_order_id", "ticker", "book_side", "status")
-        amounts = (
-            "initial_count_fp",
-            "fill_count_fp",
-            "remaining_count_fp",
-            "yes_price_dollars",
-            "maker_fees_dollars",
-            "taker_fees_dollars",
-            "maker_fill_cost_dollars",
-            "taker_fill_cost_dollars",
-        )
-        times = ("created_time", "last_update_time", "expiration_time")
+        fields, amounts, times = _CANCEL_FIELDS, _CANCEL_AMOUNTS, _CANCEL_TIMES
     values = [row.get(k) for k in fields]
     values.extend(str(number(row[k]).normalize()) if row.get(k) is not None else None for k in amounts)
     values.extend(instant(row[k]).isoformat() if row.get(k) else None for k in times)
@@ -146,3 +150,37 @@ def available(db, receipts, orders, settled, observed):
         observed,
     )
     return tuple(sorted((stamps[tk].isoformat(), tk, net, fee) for _, tk, net, fee in receipts)), canceled
+
+
+def prior_empty_cancellations(db, missing):
+    """Read previously reconciled production receipts, never cancellation acknowledgments."""
+    if not missing or not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_cash_observations'"
+    ).fetchone():
+        return []
+    prior = []
+    now = _now()
+    names = _CANCEL_FIELDS + _CANCEL_AMOUNTS + _CANCEL_TIMES
+    for oid in sorted(missing):
+        record = db.execute("""
+            SELECT c.received_at,c.terms,c.digest
+              FROM account_cash_observations c JOIN demo_orders o
+                ON o.trading_env=c.trading_env AND o.order_id=c.identity
+             WHERE c.trading_env='production' AND c.kind='cancellation' AND c.identity=?
+               AND o.status='canceled' AND o.fill_count=0 AND o.remaining_count=0
+               AND o.fee_dollars=0 AND o.avg_fill_price IS NULL
+        """, (oid,)).fetchone()
+        if record is None:
+            continue
+        stamp, body, digest = record
+        require(digest == seal("production", "cancellation", oid, stamp, body),
+                "Changed production cancellation observation")
+        values = json.loads(body)
+        require(isinstance(values, list) and len(values) == len(names), "Invalid cancellation observation")
+        row = dict(zip(names, values, strict=True))
+        require(row["order_id"] == oid and terms("cancellation", row) == body
+                and _empty_cancel(row, exchange=True), "Inconsistent production cancellation")
+        require(instant(row["created_time"]) <= instant(row["last_update_time"]) <= instant(stamp) <= now,
+                "Invalid production cancellation chronology")
+        prior.append(row)
+    return prior
