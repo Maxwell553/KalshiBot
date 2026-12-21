@@ -8,6 +8,7 @@ The general form is `python -m kalshi_weather [--env-file PATH] COMMAND [OPTIONS
 
 | Command | Purpose |
 | --- | --- |
+| `python -m research.trade_review` | [Review completed trades, carried positions and exit timing](../research/README.md#trade-review) from a local ledger |
 | `check-safety` | Validate venue configuration and startup guards |
 | `report`, `demo-report`, `live-report` | Inspect the corresponding data or account ledger |
 | `backtest`, `scale-backtest` | Evaluate historical decisions and capacity assumptions |

@@ -6,6 +6,7 @@ From the repository root, run `python -m pytest -v`. For a focused run, append o
 
 | Behavior | Start with |
 | --- | --- |
+| Round trips, exit timing and read-only reports | [Trade review](test_trade_review.py) |
 | Venue locks, kill switch and risk checks | [Safety](test_safety.py), [trial](test_trial100.py) |
 | Weather timing and revisions | [Observation cutoffs](test_observation_cutoffs.py), [MOS revisions](test_mos_revision_history.py), [forecast receipts](test_forecast_receipts.py) |
 | Shared read timing and weather refresh | [API contention](test_coordinated_reads.py), [bulk reports and rotation](test_observation_worker.py), [MADIS](test_weather_madis.py), [hourly station fallback](test_weather_gateway.py) |

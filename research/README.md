@@ -21,3 +21,19 @@ Run research modules from the repository root. They are source-checkout tools an
 Record the commit, configuration, observation window, receipt cutoff, sample exclusions and data fingerprint. Distinguish simulated fills from exchange fills. Include fees, timing and volume assumptions with any performance numbers. Keep raw results private under `data/` and publish only reviewed summaries.
 
 For the demo-only GET workflows, follow [the reconciliation guide](../docs/reconciliation.md). Neither a stable snapshot nor a successful replay authorizes an order.
+
+## Trade review
+
+Run from the checkout with an existing ledger and an explicit UTC cutoff. The command defaults to demo and requires an existing output directory.
+
+```sh
+mkdir -p data/research
+python -m research.trade_review --db data/kalshi_weather.sqlite \
+  --since 2026-12-01T00:00:00Z --output data/research/trade-review.md
+```
+
+Use `--env production` with the corresponding local ledger to examine production fills. Add `--watch 60` to refresh once a minute while the command runs. Stop with Ctrl+C. Check the report timestamp for freshness. The tool opens SQLite read-only and writes only the private Markdown report. It requires no credentials, network or trader restart.
+
+A trade starts at zero inventory and ends when flat or settled. The review reconstructs earlier inventory before applying the cutoff. Carried trades include their full lifetime result. A missing or contradictory order, ambiguous reversal or mismatched settlement excludes the entire market. The report omits open trades from closed totals. These totals cannot be used as the account equity change.
+
+The timing comparison groups passive exits by trade, including partial sales. Each horizon requires a linked mark for every relevant fill. The short window uses recorded request and receipt times. The long window relies on the stored 30–45 minute measurement, which has no separate receipt timestamp. The largest move is removed by absolute value in the sensitivity column. Later midpoints show how the market moved and cannot prove available depth, achievable prices or profitability. Test hypotheses offline before considering a live change.
