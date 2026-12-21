@@ -103,3 +103,11 @@ def test_passive_clip_matches_exposure_check_at_each_cent_boundary():
 def test_passive_clip_requires_positive_finite_inputs(invalid):
     fit = DemoTrader._passive_contracts_that_fit
     assert fit(invalid, .30) == fit(.30, invalid) == 0
+
+
+def test_discretionary_reprice_cannot_release_room_after_account_expiry(trader):
+    trader._full_strategy = True
+    trader._account_started = (0., 0.)
+    trader._account_session = object()
+    assert not trader._salvage_reprice_fits(**case(total_room=10))
+    assert trader._snapshot_expired

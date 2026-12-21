@@ -544,6 +544,8 @@ class LiveTrader(DemoTrader):
             return "exchange"
         if summary.safety_blocks:
             return "blocked"
+        if getattr(self, "_snapshot_expired", False):
+            return "expired"
         if self._incomplete_markets:
             return "partial"
         if not summary.markets_evaluated:
@@ -659,7 +661,10 @@ class LiveTrader(DemoTrader):
                             # after reconciliation without replaying any writes.
                             fill_race = reason == "fills" or (
                                 reason == "account" and self._fill_wakeup.pending)
-                            transient = (reason is not None and (self._transport_failure or fill_race)
+                            # Never retry a write. Reprice from scratch after the existing
+                            # backoff only when the expired cycle did not change orders.
+                            expired = reason == "expired" and not res.orders_canceled
+                            transient = (reason is not None and (self._transport_failure or fill_race or expired)
                                          and not res.orders_submitted and not res.safety_blocks)
                             if reason:
                                 logger.warning("Scan degraded (%s), consecutive=%d", reason, health.state["misses"])

@@ -162,3 +162,91 @@ def test_market_cooldown_survives_short_deadline_and_recovers(monkeypatch):
         http.get_json(url)
         http.get_json(url)
         assert t[0] == pytest.approx(164.9)
+
+
+@pytest.mark.parametrize("started", [(40., 500.), (100., 440.), (101., 500.), (100., 501.)])
+def test_expired_account_never_rechecks_books_or_reserves_more_intents(trader, started):
+    trader._account_started = started
+    trader._account_session = object()
+    for bucket in ["entry", "cycle-passivetp", "other"]:
+        with pytest.raises(SafetyViolationError, match="expired before book recheck"):
+            submit(trader, bucket)
+    assert trader._snapshot_expired and trader._account_session is None
+    trader.demo_public.maker_would_cross.assert_not_called()
+    trader.storage.create_order_intent.assert_not_called()
+    trader.demo_client.create_order.assert_not_called()
+
+
+def test_expiry_during_book_read_does_not_create_failed_intent(trader):
+    trader._account_started = (40.01, 440.01)
+
+    def slow_read(*args, **kwargs):
+        trader._account_started = (39.9, 439.9)
+        return False
+
+    trader.demo_public.maker_would_cross.side_effect = slow_read
+    with pytest.raises(SafetyViolationError, match="expired before intent creation"):
+        submit(trader)
+    trader.demo_public.maker_would_cross.assert_called_once()
+    trader.storage.create_order_intent.assert_not_called()
+    trader.demo_client.create_order.assert_not_called()
+
+
+@pytest.fixture
+def discovery(trader):
+    trader.dry_run = trader._stop_requested = trader._transport_failure = False
+    trader._account_started = (80., 480.)
+    trader._account_session = trader.demo_client.trading_session
+    trader._fill_wakeup = SimpleNamespace(pending=False)
+    trader._last_reconciliation_ok = True
+    trader._reconcile_account = Mock(return_value=(12., 35., ["new"], ["remaining"], 3, 1))
+    return demo_trader.DemoCycleSummary(False, 45., 20., fills_reconciled=2, settlements_reconciled=2)
+
+
+@pytest.mark.parametrize("started", [(80., 500.), (100., 480.), (42., 445.)])
+def test_slow_discovery_replaces_whole_account_before_cancels(trader, discovery, started):
+    trader._account_started = started
+    assert trader._account_after_market_reads(discovery, ["old"], []) == (["new"], ["remaining"])
+    trader._reconcile_account.assert_called_once_with()
+    assert (discovery.balance_dollars, discovery.portfolio_value_dollars) == (12., 35.)
+    assert (discovery.fills_reconciled, discovery.settlements_reconciled) == (5, 3)
+    trader.demo_client.cancel_order.assert_not_called()
+    trader.demo_client.create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["pending", "stop", "invalid", "old", "session", "no_start"])
+@pytest.mark.parametrize("during", [False, True])
+def test_refresh_failure_never_reuses_previous_account(trader, discovery, fault, during):
+    def invalidate():
+        if fault == "pending":
+            trader._fill_wakeup.pending = True
+        elif fault == "stop":
+            trader._stop_requested = True
+        elif fault == "invalid":
+            trader._last_reconciliation_ok = False
+        elif fault == "old":
+            trader._account_started = (40., 440.)
+        elif fault == "session":
+            trader._account_session = object()
+        else:
+            trader._account_started = None
+        return trader._reconcile_account.return_value
+
+    if during:
+        trader._reconcile_account.side_effect = invalidate
+    else:
+        invalidate()
+    assert trader._account_after_market_reads(discovery, [], []) is None
+    assert trader._reconcile_account.call_count == int(during)
+    trader.demo_client.create_order.assert_not_called()
+    trader.demo_client.cancel_order.assert_not_called()
+
+
+@pytest.mark.parametrize("fresh,dry,full", [(True, False, True), (False, True, True), (False, False, False)])
+def test_no_extra_read_on_fast_scans_or_other_modes(trader, discovery, fresh, dry, full):
+    trader.dry_run = dry
+    trader._full_strategy = full
+    if fresh:
+        trader._account_started = (80.01, 480.01)
+    assert trader._account_after_market_reads(discovery, ["old"], ["working"]) == (["old"], ["working"])
+    trader._reconcile_account.assert_not_called()

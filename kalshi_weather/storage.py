@@ -415,6 +415,11 @@ CREATE TABLE IF NOT EXISTS order_intents (
 CREATE INDEX IF NOT EXISTS idx_order_intents_env_state
     ON order_intents(trading_env, state);
 
+-- The cooldown lookup runs for every evaluated market, including skips.
+CREATE INDEX IF NOT EXISTS idx_recent_reduce_intents
+    ON order_intents(trading_env, market_ticker, created_at DESC)
+    WHERE reduce_only = 1 AND state != 'FAILED';
+
 CREATE TABLE IF NOT EXISTS maker_loss_bounds (
     trading_env TEXT NOT NULL,
     fill_id TEXT NOT NULL,

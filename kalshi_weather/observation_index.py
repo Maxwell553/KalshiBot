@@ -101,8 +101,18 @@ def _observation_times(stamp, received, recorded):
 
 def latest_usable_temperature(conn, at, station=None):
     """Only receipt-eligible, recent valid observations may clear stale-data checks."""
+    # Most stations report within an hour. A valid recent observation
+    # outranks every older row. On a miss, repeat the complete query so
+    # current and superseded rows always come from a single snapshot.
+    recent = _latest_since(conn, at, station, at - timedelta(hours=2))
+    if recent is not None:
+        return recent
+    return _latest_since(conn, at, station, at - timedelta(days=2))
+
+
+def _latest_since(conn, at, station, since):
     latest = None
-    for stamp, received, temp, _, _, recorded, replaced in _observation_rows(conn, station, at-timedelta(days=2)):
+    for stamp, received, temp, _, _, recorded, replaced in _observation_rows(conn, station, since):
         if replaced is not None:
             until = _receipt_bound(replaced)
             if until is None or at >= until:

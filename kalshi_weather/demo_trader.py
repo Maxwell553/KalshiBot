@@ -430,6 +430,20 @@ class DemoTrader:
             return None
         return "bid" if (side == "yes") == (action == "buy") else "ask"
 
+    def _snapshot_too_old(self) -> bool:
+        """Use the same clock bounds before reserving an intent and at dispatch."""
+        if getattr(self, "_snapshot_expired", False):
+            return True
+        started = getattr(self, "_account_started", None)
+        if started is None:
+            return False  # Missing sessions are rejected separately at dispatch.
+        mono, wall = started
+        if 0 <= time.monotonic() - mono < 60 and 0 <= time.time() - wall < 60:
+            return False
+        self._account_session = None
+        self._snapshot_expired = True
+        return True
+
     def _check_opening_dispatch(self, ticker: str) -> None:
         self._check_opening_stream(ticker)
         if (not self._last_reconciliation_ok or self._account_session is None or self._account_started is None
@@ -437,10 +451,7 @@ class DemoTrader:
             raise SafetyViolationError("Reconcile account after exchange interruption before opening")
         if order_transitions.awaiting_account(self.storage.conn, self._trading_env):
             raise SafetyViolationError("Reconcile non-passive submissions before dispatch")
-        # Bound the age of a whole cycle. Wall time also advances during laptop sleep.
-        mono, wall = self._account_started
-        if not (0 <= time.monotonic()-mono < 60 and 0 <= time.time()-wall < 60):
-            self._account_session = None
+        if self._snapshot_too_old():
             raise SafetyViolationError("Account snapshot expired before order dispatch. Reconcile again.")
         if (pair := _mirror_check.get()) is not None:
             mirror_evidence.dispatch(self.storage.conn, pair, ticker, datetime.now(timezone.utc))
@@ -750,6 +761,8 @@ class DemoTrader:
         self.safety_guard.check_order_allowed(safety_ctx)
         if not reduce_only:
             self._check_opening_stream(ticker)
+            if getattr(self, "_full_strategy", False) and self._snapshot_too_old():
+                raise SafetyViolationError("Account snapshot expired before book recheck")
         if (post_only and getattr(self, "_full_strategy", False)
                 and self.settings.strategy.enable_live_informed_alpha):
             # Recheck both entries and passive exits before reserving an intent.
@@ -773,6 +786,8 @@ class DemoTrader:
             public_makers.require_demo_profile(self.settings)
             if not mirrored or expiration_time != mirror_inputs["expires"]:
                 raise SafetyViolationError("Invalid mirrored entry profile or expiry")
+        if not reduce_only and getattr(self, "_full_strategy", False) and self._snapshot_too_old():
+            raise SafetyViolationError("Account snapshot expired before intent creation")
         intent, created = self.storage.create_order_intent(
             client_order_id=coid,
             trading_env=self._trading_env,
@@ -1277,6 +1292,7 @@ class DemoTrader:
         if self._last_reconciliation_ok and session is not None and session is self.demo_client.trading_session:
             self._account_started = started
             self._account_session = session
+            self._snapshot_expired = False
 
         return (
             bal.balance_dollars,
@@ -2354,6 +2370,7 @@ class DemoTrader:
     def run_cycle(self) -> DemoCycleSummary:
         """Include verified executions from the same cycle in the returned counts."""
         self._post_submit_fills = 0
+        self._snapshot_expired = False
         self._transport_failure = False
         self._incomplete_markets = False
         self._exchange_unavailable = False
@@ -2787,6 +2804,8 @@ class DemoTrader:
         total_room, market_exposure, region_exposure, balance, hourly_orders_used,
     ) -> bool:
         """Project one replacement contract. No reservation is released by this check."""
+        if getattr(self, "_full_strategy", False) and self._snapshot_too_old():
+            return False
         safety = self.settings.safety
         strategy = self.settings.strategy
         if abs(qty) < 1 or hourly_orders_used >= max(int(safety.max_orders_per_hour * 0.55), 5):
@@ -3181,6 +3200,37 @@ class DemoTrader:
             health.publish("scanning", pending=self._fill_wakeup.pending,
                            fill_stream=self._fill_wakeup.online.is_set())
 
+    def _pricing_account_ready(self) -> bool:
+        if not self._last_reconciliation_ok or self._stop_requested:
+            return False
+        if self._fill_wakeup and self._fill_wakeup.pending:
+            return False
+        if (self._account_started is None or self._account_session is None
+                or self._account_session is not self.demo_client.trading_session):
+            self._exchange_unavailable = True
+            self._transport_failure |= self.demo_client.status_interrupted is True
+            return False
+        return not self._snapshot_too_old()
+
+    def _account_after_market_reads(self, summary, positions, resting):
+        """Refresh once before any order actions if market discovery consumed a third of the TTL."""
+        if not getattr(self, "_full_strategy", False) or self.dry_run:
+            return positions, resting
+        if not self._pricing_account_ready():
+            return None
+        mono, wall = self._account_started
+        if max(time.monotonic() - mono, time.time() - wall) < 20:
+            return positions, resting
+        logger.info("Slow market discovery. Refreshing the full account before pricing.")
+        balance, value, positions, resting, fills, settlements = self._reconcile_account()
+        summary.fills_reconciled += fills
+        summary.settlements_reconciled += settlements
+        if not self._pricing_account_ready():
+            return None
+        summary.balance_dollars = balance
+        summary.portfolio_value_dollars = value
+        return positions, resting
+
     def _run_trading_cycle(self) -> DemoCycleSummary:
         self._assert_execution_environment()
         self.safety_guard.assert_venue(self.settings.trading_base_url)
@@ -3291,6 +3341,12 @@ class DemoTrader:
                     one_sided.append((started, received, bounds))
                 if mids:
                     quote_batches.append((started, received, mids))
+
+        account = self._account_after_market_reads(summary, positions, resting_orders)
+        if account is None:
+            return summary
+        positions, resting_orders = account
+        balance, portfolio_val = summary.balance_dollars, summary.portfolio_value_dollars
 
         trading_active = (
             True
@@ -4461,6 +4517,10 @@ class DemoTrader:
                         if victim is not None:
                             if self._fill_wakeup and self._fill_wakeup.pending:
                                 break
+                            # A passive close needs an opening-session check. Do
+                            # not sacrifice a working quote if it already expired.
+                            if getattr(self, "_full_strategy", False) and self._snapshot_too_old():
+                                continue
                             v_oid = str(victim.get("order_id") or "")
                             v_tk = str(victim.get("ticker") or victim.get("market_ticker") or "")
                             try:
@@ -5280,6 +5340,11 @@ class DemoTrader:
         for p in actionable:
             if self._fill_wakeup and self._fill_wakeup.pending:
                 return summary
+            if getattr(self, "_full_strategy", False) and self._snapshot_too_old():
+                self._record_dropped_actionable_proposal(
+                    p, decision_ts=now_iso, reason="Account snapshot expired. Reprice on the next scan."
+                )
+                continue
             if p.is_maker and entry_ids is None:
                 self._record_dropped_actionable_proposal(
                     p, decision_ts=now_iso, reason="Maker entry feedback unavailable."

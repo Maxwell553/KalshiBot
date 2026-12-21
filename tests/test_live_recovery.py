@@ -717,3 +717,33 @@ def test_fill_interrupt_preserves_next_passive_close(tmp_path, monkeypatch, timi
         assert result.orders_canceled == int(timing == "confirmed")
         assert not result.orders_submitted and not result.safety_blocks
         assert len(exchange.create_calls) == 2
+
+
+def test_expired_account_backoff_requires_clean_cycle_without_writes(tmp_path, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(live_trader, "time", clock)
+    monkeypatch.setattr(live_trader.signal, "signal", Mock())
+    monkeypatch.setattr(FillWakeup, "start", lambda *_: None)
+    t = object.__new__(LiveTrader)
+    t._full_strategy = t._last_reconciliation_ok = True
+    t._stop_requested = t.dry_run = t._incomplete_markets = False
+    t._assert_execution_environment = t._send_alert = Mock()
+    t._transport_failure = t._exchange_unavailable = False
+    t.demo_client = Mock()
+    t.demo_client.get_fills.return_value = []
+    t.settings = SimpleNamespace(db_path=tmp_path/"bot.sqlite", safety=SimpleNamespace(
+        max_open_exposure_dollars=1, max_daily_loss_dollars=1))
+    starts = []
+    cases = iter([{}, {}, {"orders_submitted": 1}, {"orders_canceled": 1}, {"safety_blocks": 1}, {}])
+
+    def cycle():
+        starts.append(clock.now)
+        t._snapshot_expired = True
+        clock.sleep(70)
+        return live_trader.DemoCycleSummary(False, 0, 0, markets_evaluated=676, **next(cases))
+
+    t.run_cycle = cycle
+    t.run_loop(interval_minutes=3, max_cycles=6)
+    assert starts == [1000, 1085, 1185, 1365, 1545, 1725]
+    t.demo_client.create_order.assert_not_called()
+    t.demo_client.cancel_order.assert_not_called()
