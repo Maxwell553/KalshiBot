@@ -1679,28 +1679,45 @@ class DemoTrader:
         return 0
 
     def _hydrate_mid_history(self, now: datetime) -> None:
-        """Seed rolling midpoint history from recent SQLite `market_snapshots` (strictly <= now)."""
+        """Restore the rolling range, including prices seen between collector sweeps."""
         if getattr(self, "_mid_history_hydrated", False):
             return
-        self._mid_history_hydrated = True
         lookback_min = int(getattr(self.settings, "mid_lookback_minutes", 30) or 0)
         if lookback_min <= 0:
             return
-        cutoff_iso = (now - timedelta(minutes=lookback_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        now_iso = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now = now.astimezone(timezone.utc)
+        cutoff = now - timedelta(minutes=lookback_min)
+        cutoff_iso = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        production = getattr(self, "_trading_env", None) == "production"
         try:
+            # Decisions have no venue column. Use only non-dry scans in an
+            # unambiguous production window, including markets we skipped.
             rows = self.storage.conn.execute(
                 """
-                SELECT snapshot_ts, market_ticker, yes_bid_dollars, yes_ask_dollars
+                SELECT snapshot_ts, market_ticker, yes_bid_dollars, yes_ask_dollars, 0 AS scan
                 FROM market_snapshots
-                WHERE snapshot_ts >= ? AND snapshot_ts <= ?
+                WHERE snapshot_ts BETWEEN :start AND :end
                   AND yes_bid_dollars IS NOT NULL AND yes_ask_dollars IS NOT NULL
+                UNION ALL
+                SELECT decision_ts, market_ticker, yes_bid, yes_ask, 1
+                FROM trade_decisions
+                WHERE :production AND dry_run = 0
+                  AND decision_ts >= :start AND decision_ts < :end
+                  AND yes_bid IS NOT NULL AND yes_ask IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM demo_account_snapshots WHERE trading_env = 'production'
+                              AND snapshot_ts BETWEEN :start AND :end)
+                  AND NOT EXISTS (SELECT 1 FROM demo_account_snapshots WHERE trading_env = 'demo'
+                                  AND snapshot_ts BETWEEN :start AND :end)
                 ORDER BY snapshot_ts ASC
                 """,
-                (cutoff_iso, now_iso),
+                {"start": cutoff_iso, "end": now_iso, "production": production},
             ).fetchall()
-        except Exception as exc:
-            logger.debug("Mid-history hydration from market_snapshots skipped: %s", exc)
+        except sqlite3.Error:
+            if production:
+                # Abort this scan before new entries. Retry hydration on the next scan.
+                raise
+            logger.debug("Midpoint history unavailable", exc_info=True)
             return
         hist = getattr(self, "_mid_history", None)
         if hist is None:
@@ -1717,8 +1734,15 @@ class DemoTrader:
                     ts_dt = ts_dt.replace(tzinfo=timezone.utc)
             except ValueError:
                 continue
+            ts_dt = ts_dt.astimezone(timezone.utc)
+            if not cutoff <= ts_dt <= now:
+                continue
             tk = str(r["market_ticker"])
-            hist.setdefault(tk, []).append((ts_dt.astimezone(timezone.utc), 0.5 * (b + a)))
+            mid = 0.5 * (b + a)
+            hist.setdefault(tk, []).append((ts_dt, mid))
+            if r["scan"]:
+                self._prev_mids[tk] = mid
+        self._mid_history_hydrated = True
 
     def _get_mid_window_bounds(self, ticker: str, now: datetime) -> tuple[float | None, float | None]:
         """Return `(min_mid, max_mid)` over the rolling lookback window strictly <= `now`."""

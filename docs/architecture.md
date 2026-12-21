@@ -38,6 +38,13 @@ An order intent precedes the network request. If an acknowledgment is lost, reco
 
 ### Live temperature order deadlines
 
+At startup, the rolling price guard combines collector snapshots with earlier
+non-dry trader scans in the configured window, including skipped markets.
+Only the production trader restores scan prices, and only when the account
+snapshots identify a production-only window. Each sample expires at its original
+age. A database read error stops new entries for the scan and triggers a retry
+on the next scan.
+
 With observation freshness enabled, [LiveTrader](../kalshi_weather/live_trader.py) limits opening maker orders in the live alpha strategy from 04:00 local standard time for daily lows and 10:00 for highs. Quotes that would cross that boundary expire there for repricing. Afterward, the trader checks the exact station report and its receipt before creating an intent and again before sending the order. A newer reading requires repricing.
 
 The exchange expiry uses observation time plus the station age limit. For example, a five-minute station reading taken at 05:05 and received at 05:25 with a 30-minute limit expires at 05:35. A 05:38 entry is blocked even if the last poll just succeeded. Hourly stations retain their longer allowance. Earlier market and order deadlines still apply. Closing orders retain separate deadlines.
