@@ -666,3 +666,54 @@ def test_feedback_storage_failure_keeps_hint_unconfirmed_until_retry(account, mo
             recover(replacement)
     else:
         recover(trader)
+
+
+@pytest.mark.parametrize("timing", ["clear", "pricing", "repricing", "during_cancel", "confirmed"])
+def test_fill_interrupt_preserves_next_passive_close(tmp_path, monkeypatch, timing):
+    from kalshi_weather import demo_trader
+    from test_post_submit_check import (
+        AUSTIN_TICKER, FakeExchange, _configure_austin_demo_trader, _submit_via_storage_and_receipts,
+    )
+
+    exchange = FakeExchange(balance="100.00")
+    with _configure_austin_demo_trader(tmp_path, monkeypatch, exchange=exchange) as t:
+        exchange.seed_short_entry(t.storage, contracts=2)
+        for i in range(2):
+            _submit_via_storage_and_receipts(
+                t.storage, exchange, yes_price=.08, post_only=True, reduce_only=False,
+                cycle_bucket=f"resting-{i}",
+            )
+        t._fill_wakeup = w = FillWakeup()
+        event = dict(order_id="other", trade_id="next")
+        seen = []
+
+        def price(*args, **kwargs):
+            if timing == "pricing":
+                w.notify(event)
+            return {AUSTIN_TICKER: .30}, {AUSTIN_TICKER: False}, {AUSTIN_TICKER: True}, []
+
+        def target(**kwargs):
+            if timing == "repricing":
+                w.notify(event)
+            return .21
+
+        def cancel(client, ro):
+            seen.append(ro["order_id"])
+            if timing in ("during_cancel", "confirmed"):
+                w.notify(event)
+                if timing == "confirmed":
+                    return
+            raise RuntimeError("Unconfirmed synthetic cancellation")
+
+        monkeypatch.setattr(t, "_price_weather_events", price)
+        monkeypatch.setattr(t, "_compute_passive_salvage_yes_price", target)
+        monkeypatch.setattr(demo_trader, "_passive_exit_expiry", lambda *_: 1900000000)
+        monkeypatch.setattr(demo_trader, "shrink_prob_with_traded_book", lambda **kw: .30)
+        monkeypatch.setattr(demo_trader.order_receipts, "cancel_observed", cancel)
+        result = t.run_cycle()
+        assert t._last_reconciliation_ok
+        assert w.pending == (timing != "clear")
+        assert len(seen) == {"clear": 2, "pricing": 0, "repricing": 0, "during_cancel": 1, "confirmed": 1}[timing]
+        assert result.orders_canceled == int(timing == "confirmed")
+        assert not result.orders_submitted and not result.safety_blocks
+        assert len(exchange.create_calls) == 2

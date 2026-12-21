@@ -3605,6 +3605,8 @@ class DemoTrader:
             passive_submitted_this_cycle = 0
             exchange_unavailable = False
             for pos in sorted_positions:
+                if self._fill_wakeup and self._fill_wakeup.pending:
+                    break
                 if exchange_unavailable or hourly_orders_used >= self.settings.safety.max_orders_per_hour:
                     break
                 tk = str(pos.get("ticker") or "")
@@ -3738,6 +3740,8 @@ class DemoTrader:
                         else ("MODEL-TAKE_PROFIT" if is_take_profit else "MODEL-CONVERGENCE")
                     )
                     for ro in list(resting_by_ticker.get(tk, [])):
+                        if self._fill_wakeup and self._fill_wakeup.pending:
+                            return summary
                         roid = str(ro.get("order_id") or "")
                         if roid:
                             try:
@@ -3746,6 +3750,8 @@ class DemoTrader:
                             except Exception as exc:
                                 logger.warning("Exit cancellation uncertain: %s", exc)
                                 return summary
+                    if self._fill_wakeup and self._fill_wakeup.pending:
+                        return summary
                     resting_by_ticker[tk] = []
 
                     close_qty = min(int(abs(qty)), self.settings.safety.max_contracts_per_order)
@@ -4258,6 +4264,10 @@ class DemoTrader:
                         # after create, and left the short unquoted until the next cycle.
                         stale_or_bad = True
                     if stale_or_bad and roid:
+                        # Private fills invalidate the inventory snapshot. Don't
+                        # pull the next close when replacement is already barred.
+                        if self._fill_wakeup and self._fill_wakeup.pending:
+                            break
                         try:
                             order_receipts.cancel_observed(self.demo_client, ro)
                             summary.orders_canceled += 1
@@ -4308,6 +4318,8 @@ class DemoTrader:
                                 return summary
                             continue
 
+                if self._fill_wakeup and self._fill_wakeup.pending:
+                    break
                 if confirmed_close_cancel and not existing_closes:
                     refreshed_qty = None
                     if not exit_sent and self.demo_client is not None:
@@ -4413,6 +4425,8 @@ class DemoTrader:
                     ):
                         victim = self._largest_preemptible_order(active_resting, pos_qty_by_ticker)
                         if victim is not None:
+                            if self._fill_wakeup and self._fill_wakeup.pending:
+                                break
                             v_oid = str(victim.get("order_id") or "")
                             v_tk = str(victim.get("ticker") or victim.get("market_ticker") or "")
                             try:
@@ -4490,6 +4504,8 @@ class DemoTrader:
                                 tp_cost_pc,
                             )
                             continue
+                    if self._fill_wakeup and self._fill_wakeup.pending:
+                        break
                     tp_ctx = OrderSafetyContext(
                         contracts=tp_qty,
                         order_max_loss_dollars=tp_risk,
@@ -4727,6 +4743,8 @@ class DemoTrader:
                     "Confirmed stale/toxic opening cancel released headroom; continuing this cycle."
                 )
 
+        if self._fill_wakeup and self._fill_wakeup.pending:
+            return summary
         unfilled_opening_orders: list[tuple[dict[str, Any], float, str, str]] = []
         reclaimable_maker_exposure = 0.0
         for ro in active_resting:
@@ -5226,6 +5244,8 @@ class DemoTrader:
                 item["shrunk_hold_val"] = p_shrunk_yes if item["is_yes"] else (1.0 - p_shrunk_yes)
 
         for p in actionable:
+            if self._fill_wakeup and self._fill_wakeup.pending:
+                return summary
             if p.is_maker and entry_ids is None:
                 self._record_dropped_actionable_proposal(
                     p, decision_ts=now_iso, reason="Maker entry feedback unavailable."
