@@ -717,6 +717,12 @@ class DemoTrader:
             )
         return res
 
+    def _check_intent_interrupt(self) -> None:
+        if getattr(self, "_stop_requested", False):
+            raise SafetyViolationError("Shutdown requested before order submission")
+        if getattr(self, "_fill_wakeup", None) and self._fill_wakeup.pending:
+            raise SafetyViolationError("Reconcile private fills before creating an order intent")
+
     def _submit_order_idempotent(
         self,
         *,
@@ -740,10 +746,7 @@ class DemoTrader:
         Prevents double-submission if the process crashes or a network timeout occurs mid-POST.
         """
         assert self.demo_client is not None
-        if getattr(self, "_stop_requested", False):
-            raise SafetyViolationError("Shutdown requested before order submission")
-        if getattr(self, "_fill_wakeup", None) and self._fill_wakeup.pending:
-            raise SafetyViolationError("Reconcile private fills before creating an order intent")
+        self._check_intent_interrupt()
         coid = self.storage.make_deterministic_client_order_id(
             trading_env=self._trading_env,
             market_ticker=ticker,
@@ -788,6 +791,9 @@ class DemoTrader:
                 raise SafetyViolationError("Invalid mirrored entry profile or expiry")
         if not reduce_only and getattr(self, "_full_strategy", False) and self._snapshot_too_old():
             raise SafetyViolationError("Account snapshot expired before intent creation")
+        # The book GET can race a private fill, a stream gap or shutdown.
+        # Keep the final dispatch guard for events after the reservation.
+        self._check_intent_interrupt()
         intent, created = self.storage.create_order_intent(
             client_order_id=coid,
             trading_env=self._trading_env,

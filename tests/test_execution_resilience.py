@@ -257,3 +257,29 @@ def test_no_extra_read_on_fast_scans_or_other_modes(trader, discovery, fresh, dr
         trader._account_started = (80.01, 480.01)
     assert trader._account_after_market_reads(discovery, ["old"], ["working"]) == (["old"], ["working"])
     trader._reconcile_account.assert_not_called()
+
+
+@pytest.mark.parametrize("bucket", ["entry", "cycle-passivetp"])
+@pytest.mark.parametrize("event", ["fill", "disconnect", "shutdown"])
+def test_interrupt_during_maker_book_read_never_reserves_an_intent(trader, bucket, event):
+    from kalshi_weather.fill_wakeup import FillWakeup
+
+    trader._fill_wakeup = wakeup = FillWakeup()
+    wakeup.online.set()
+
+    def interrupted(*args, **kwargs):
+        if event == "fill":
+            wakeup.notify({"order_id": "previous", "trade_id": "new"})
+        elif event == "disconnect":
+            wakeup.disconnected()
+        else:
+            trader._stop_requested = True
+        return False
+
+    trader.demo_public.maker_would_cross.side_effect = interrupted
+    reason = "Shutdown" if event == "shutdown" else "Reconcile private fills"
+    with pytest.raises(SafetyViolationError, match=reason):
+        submit(trader, bucket)
+    assert wakeup.pending == (event != "shutdown")
+    trader.storage.create_order_intent.assert_not_called()
+    trader.demo_client.create_order.assert_not_called()
