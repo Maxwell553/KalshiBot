@@ -268,6 +268,28 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
         raise FillSnapshotMismatch(partial_changes)
 
 
+def verified_expiry_counts(verified_orders):
+    """Annotate timing only after check_account has proven ownership and every fill.
+
+    An update in the expiry millisecond does not establish who canceled it.
+    Missing optional expiration data must not block reconciliation.
+    """
+    result = {}
+    for row in verified_orders:
+        if row.get("status") != "canceled" or not row.get("expiration_time"):
+            continue
+        try:
+            expiry = timestamp(row["expiration_time"])
+            updated = timestamp(row["last_update_time"])
+            if (timestamp(row["created_time"]) < expiry
+                    and 0 <= (updated - expiry).total_seconds() < .001
+                    and quantity(row, "remaining_count") == 0):
+                result[row["order_id"]] = float(quantity(row, "fill_count"))
+        except (KeyError, ValueError, TypeError, OverflowError, UncertainOrder):
+            continue
+    return result
+
+
 def check_account(client, db, env, working, fills, positions, settlements):
     required = {r[0] for r in db.execute("""SELECT order_id FROM demo_orders WHERE trading_env=?
                AND (status='resting' OR fill_count>0)""", (env,))}

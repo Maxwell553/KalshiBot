@@ -1965,6 +1965,7 @@ class WeatherStorage:
         *,
         trading_env: str = "demo",
         live_resting_orders: list[dict[str, Any]] | None = None,
+        verified_expiry_counts: dict[str, float] | None = None,
     ) -> int:
         """Reconcile exact `fill_count`, weighted `avg_fill_price`, and `fee_dollars` on `demo_orders` from `demo_fills`.
 
@@ -2053,6 +2054,12 @@ class WeatherStorage:
                         or abs(f_avg_px - float(r["avg_fill_price"])) > 1e-6))
                 )
                 if changed:
+                    reason = None
+                    if (env == "production" and cur_status == "resting" and new_status == "canceled"
+                            and verified_expiry_counts and oid in verified_expiry_counts
+                            and abs(verified_expiry_counts[oid] - eff_fill) <= 1e-9
+                            and (eff_fill == 0 or oid in fills_by_oid)):
+                        reason = "Exchange terminal update within 1 ms of expiry"
                     self.conn.execute(
                         """
                         UPDATE demo_orders
@@ -2061,10 +2068,11 @@ class WeatherStorage:
                             remaining_count = ?,
                             avg_fill_price = COALESCE(?, avg_fill_price),
                             fee_dollars = ?,
-                            updated_at = ?
-                        WHERE order_id = ?
+                            updated_at = ?,
+                            canceled_reason = COALESCE(canceled_reason, ?)
+                        WHERE order_id = ? AND trading_env = ?
                         """,
-                        (new_status, eff_fill, eff_rem, f_avg_px, f_fee, now_sync, oid),
+                        (new_status, eff_fill, eff_rem, f_avg_px, f_fee, now_sync, reason, oid, env),
                     )
                     updated += 1
         return updated

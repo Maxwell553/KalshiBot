@@ -1122,6 +1122,7 @@ class DemoTrader:
                     raise RuntimeError("Reconciliation returned non-list payload.")
                 fills_raw = order_transitions.fill_history(
                     self.demo_client, self.storage.conn, self._trading_env, fills_raw)
+                expiry_counts = {}
                 # The isolated pilot returns its own validated, stricter history.
                 all_recent_orders = self._validate_account_rows(positions, resting_orders, fills_raw, settlements_raw)
                 if all_recent_orders is not None:
@@ -1130,6 +1131,8 @@ class DemoTrader:
                     all_recent_orders = order_transitions.check_account(
                         self.demo_client, self.storage.conn, self._trading_env,
                         resting_orders, fills_raw, positions, settlements_raw)
+                    if self._trading_env == "production":
+                        expiry_counts = order_transitions.verified_expiry_counts(all_recent_orders)
                     break
                 except order_transitions.FillSnapshotMismatch as exc:
                     if (attempt or not getattr(self, "_full_strategy", False) or not wakeup
@@ -1243,6 +1246,7 @@ class DemoTrader:
         self.storage.reconcile_orders_from_fills(
             trading_env=self._trading_env,
             live_resting_orders=resting_orders,
+            verified_expiry_counts=expiry_counts if self._last_reconciliation_ok else None,
         )
 
         # Crash recovery must link the order to its intent before attributing fills.
