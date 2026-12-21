@@ -191,3 +191,46 @@ def test_hourly_slowdown_keeps_batch_size_backoff_and_elapsed_limits(monkeypatch
         refresh.once(store, settings, threading.Event())
     assert samples == [(3599, 5), (3600, 10), (3719, 10), (3720, 5),
                        (7201, 5), (10800, 10), (10920, 5)]
+
+
+@pytest.mark.parametrize("duration, failures, earlier, expected", [
+    (10, [], 0, [10, 10, 5, 5]),
+    (15, ["ReadTimeout"], 0, [10, 10, 5, 5]),
+    (4.99, [], 0, [10, 5, 5, 5]),
+    (5, [], 20, [10, 5, 5, 5]),
+    (10, ["HTTP 429"], 0, [10, 5]),
+    (10, ["ReadTimeout"] * 4, 0, [10, 10, 10, 10]),
+])
+def test_slow_hourly_batch_carries_one_poll_only(monkeypatch, duration, failures, earlier, expected):
+    clock = SimpleNamespace(now=73.)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, time=lambda: clock.now))
+    refresh = worker.Refresh()
+    refresh.cache_due = float("inf")
+    store = Mock()
+    store.get_unique_stations.return_value = [dict(icao_station=f"K{i:03}") for i in range(16)]
+    settings = SimpleNamespace(nws_user_agent="test", safety=SimpleNamespace(trading_env="demo"),
+                               gateway_observations=True)
+    monkeypatch.setattr(worker, "latest_ages", lambda *_: {})
+    monkeypatch.setattr(worker, "priority_stations", lambda *_: set())
+    samples = []
+
+    def gateway(*_):
+        if clock.now == 133:
+            clock.now += earlier
+
+    def fetch(batch, **kw):
+        assert len(set(batch)) == len(batch) == 8
+        assert kw["max_workers"] == 4 and kw["max_retries"] == 0
+        if not samples:
+            kw["failures_out"].update(zip(batch, failures))
+        samples.append(kw["timeout_seconds"])
+        clock.now += duration
+        return []
+
+    monkeypatch.setattr(refresh.gateway, "refresh", gateway)
+    monkeypatch.setattr(worker, "fetch_live_nws_5min_observations", fetch)
+    for start in (73, 133, 193, 253):
+        clock.now = start
+        refresh.once(store, settings, threading.Event())
+    assert samples == expected

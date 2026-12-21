@@ -140,15 +140,21 @@ class Refresh:
         # feeds left room in this minute. Never add requests or retry a 429.
         # At the hourly update NWS often stalls on the first batch itself.
         # UTC selects the expected latency window. Elapsed limits stay monotonic.
-        slow = time.time() % 3600 < 120 or now < self.slow_nws_until
+        hourly = time.time() % 3600 < 120
+        slow = hourly or now < self.slow_nws_until
         timeout = 10 if slow and now - started < 20 else 5
         rows = fetch_live_nws_5min_observations(
             batch, limit=12, timeout_seconds=timeout, max_workers=4, max_retries=0,
             user_agent=settings.nws_user_agent, failures_out=failures, budget=self.budget)
+        finished = time.monotonic()
         if 'HTTP 429' in failures.values():
-            self.nws_due = time.monotonic() + 120
+            self.nws_due = finished + 120
         elif 2 * sum(reason == "ReadTimeout" for reason in failures.values()) >= len(batch):
-            self.slow_nws_until = time.monotonic() + 180
+            self.slow_nws_until = finished + 180
+        elif hourly and timeout == 10 and finished - now >= 5:
+            # Slow but successful hourly batches can precede a wave of timeouts at :02.
+            # Carry the longer timeout into the next poll without extending it recursively.
+            self.slow_nws_until = max(self.slow_nws_until, finished + 60)
         store.insert_nws_observations(rows)
         logger.info("Background NWS checked %d stations, %d failures, %d priority",
                     len(batch), len(failures), len(priority.intersection(batch)))
