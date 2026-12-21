@@ -299,3 +299,83 @@ def test_graceful_drain_verifies_fill_since_previous_cycle(account, monkeypatch,
         assert order(trader) == ("resting", 0, 1)
     client.cancel_order.assert_called_once()
     client.create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("lag", ["working", "history", "persistent"])
+def test_shutdown_waits_for_both_views_after_zero_fill_cancel(account, monkeypatch, lag):
+    from types import SimpleNamespace
+    from kalshi_weather import live_trader
+
+    trader, terminal, history, working = account
+    trader._full_strategy = trader._stop_requested = True
+    client = trader.demo_client
+    old = dict(terminal, status="resting", remaining_count_fp="1")
+    working.append(old)
+
+    def cancel(**kwargs):
+        if lag != "working":
+            working.clear()
+            history[:] = [old]
+        return dict(order_id="o", ticker=TK, reduced_by_fp="1")
+
+    waits = []
+
+    def wait(seconds):
+        assert not trader._last_reconciliation_ok
+        assert order(trader) == ("resting", 0, 1)
+        waits.append(seconds)
+        if lag != "persistent":
+            working.clear()
+            history[:] = [terminal]
+
+    client.cancel_order.side_effect = cancel
+    monkeypatch.setattr(live_trader, "time", SimpleNamespace(sleep=wait))
+    drain = live_trader.LiveTrader._drain_resting_quotes
+    if lag == "persistent":
+        with pytest.raises(SafetyViolationError, match="unverified"):
+            drain(trader)
+        assert order(trader) == ("resting", 0, 1)
+    else:
+        assert drain(trader).canceled == 1
+        assert order(trader) == ("canceled", 0, 0)
+    assert waits == [1]
+    assert client.get_fills.call_count == client.get_positions.call_count == 2
+    assert not trader.storage.conn.execute("SELECT 1 FROM demo_fills").fetchall()
+    client.cancel_order.assert_called_once()
+    client.create_order.assert_not_called()
+
+
+def test_pending_fill_does_not_cover_unrelated_cancellation(account):
+    from kalshi_weather.fill_wakeup import FillWakeup
+
+    trader, row, history, _ = account
+    trader._full_strategy = True
+    trader._fill_wakeup = wakeup = FillWakeup()
+    partial(trader, row)
+    wakeup.notify(dict(order_id="o", trade_id="f"))
+    trader.storage.upsert_demo_order(dict(
+        order_id="other", client_order_id="client", market_ticker=TK,
+        side="ask", count=1, price=.20, fill_count=0, remaining_count=1,
+        status="resting", created_at=AT))
+    other = dict(row, order_id="other", client_order_id="client", fill_count_fp="0")
+    history.append(dict(other, status="resting", remaining_count_fp="1"))
+
+    # Only the unrelated cancellation is inconsistent. Do not consume the
+    # valid fill or release either order until a complete snapshot agrees.
+    trader._reconcile_account()
+    assert not trader._last_reconciliation_ok and wakeup.pending
+    assert trader._account_session is None
+    client = trader.demo_client
+    client.get_balance.assert_called_once()
+    db = trader.storage.conn
+    assert db.execute("SELECT COUNT(*) FROM demo_orders WHERE status='resting'").fetchone()[0] == 2
+    assert not db.execute("SELECT 1 FROM demo_fills").fetchall()
+
+    history[:] = [other, row]
+    trader._reconcile_account()
+    assert trader._last_reconciliation_ok and not wakeup.pending
+    assert order(trader) == ("canceled", .25, 0)
+    assert db.execute("SELECT COUNT(*) FROM demo_orders WHERE status='canceled'").fetchone()[0] == 2
+    assert tuple(db.execute("SELECT COUNT(*), SUM(count) FROM demo_fills").fetchone()) == (1, .25)
+    client.cancel_order.assert_not_called()
+    client.create_order.assert_not_called()
