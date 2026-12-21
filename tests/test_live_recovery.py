@@ -485,6 +485,7 @@ def test_fresh_snapshot_for_partial_fill_only(account, monkeypatch, case):
     assert order(trader) == (("resting", .25, .75) if ok else ("resting", 0, 1))
     assert trader.demo_client.get_balance.call_count == 1 + len(waits)
     assert trader.storage.conn.execute("SELECT COUNT(*) FROM demo_fills").fetchone()[0] == int(ok)
+    assert trader.storage.conn.execute("SELECT COUNT(*) FROM live_fill_markouts").fetchone()[0] == int(ok)
     assert w.pending == (case not in ("partial", "no_hint"))
     trader.demo_client.create_order.assert_not_called()
     trader.demo_client.cancel_order.assert_not_called()
@@ -597,3 +598,71 @@ def test_long_weather_scan_publishes_real_progress_only(tmp_path, monkeypatch):
     assert h["pending"] and h["fill_stream"] and not h["reconciled"]
     clock.sleep(29)
     assert read_execution(db)["phase"] == "stale"
+
+
+def test_burst_persists_verified_receipts_without_waiting_for_pricing(account):
+    from datetime import timedelta
+
+    trader, row, _, working = account
+    trader._fill_wakeup = w = FillWakeup()
+    partial(trader, row)
+    client = trader.demo_client
+    seed = client.get_fills.return_value[0]
+    db = trader.storage.conn
+    for n in range(1, 4):
+        filled = n * .25
+        row.update(status="resting", remaining_count_fp=str(1-filled), fill_count_fp=str(filled))
+        working[:] = [dict(row)]
+        client.get_positions.return_value[0]["position_fp"] = str(-filled)
+        client.get_fills.return_value = [dict(seed, fill_id=str(i)) for i in range(n)]
+        w.notify(dict(order_id="o", trade_id=str(n-1)))
+        assert trader._reconcile_account()[4] == 1
+        assert trader._last_reconciliation_ok and not w.pending
+        assert tuple(db.execute("""
+            SELECT count(*),sum(contracts),count(markout_1m),count(markout_5m),count(markout_30m)
+            FROM live_fill_markouts WHERE trading_env='demo'
+        """).fetchone()) == (n, filled, 0, 0, 0)
+    rec = trader.markout_monitor.records[0]
+    now = rec.execution_time() + timedelta(minutes=5)
+    trader._sync_markouts_and_persist(quote_batches=[(now, now, {rec.market_ticker: .15})])
+    assert tuple(db.execute("""
+        SELECT count(*),count(markout_1m),min(markout_5m),max(markout_5m_observed_at)
+        FROM live_fill_markouts
+    """).fetchone()) == (3, 0, .05, now.isoformat())
+    client.create_order.assert_not_called()
+    client.cancel_order.assert_not_called()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_feedback_storage_failure_keeps_hint_unconfirmed_until_retry(account, monkeypatch, restart):
+    from kalshi_weather.demo_trader import DemoTrader
+
+    trader, row, *_ = account
+    partial(trader, row)
+    trader._fill_wakeup = w = FillWakeup()
+    w.notify(dict(order_id="o", trade_id="f"))
+    db = trader.storage.conn
+    with monkeypatch.context() as m:
+        m.setattr(trader.storage, "_write_fill_markout", Mock(side_effect=OSError("write failed")))
+        with pytest.raises(OSError):
+            trader._reconcile_account()
+    assert w.pending and not trader._last_reconciliation_ok and trader._account_session is None
+    assert db.execute("SELECT COUNT(*) FROM demo_fills").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM live_fill_markouts").fetchone()[0] == 0
+
+    def recover(t):
+        assert t._reconcile_account()[4] == 0
+        assert t._last_reconciliation_ok and not t._fill_wakeup.pending
+        assert tuple(db.execute("SELECT fill_id,contracts,markout_5m FROM live_fill_markouts").fetchone()) == (
+            "f", .25, None)
+        assert t._reconcile_account()[4] == 0
+        assert db.execute("SELECT COUNT(*) FROM live_fill_markouts").fetchone()[0] == 1
+
+    if restart:
+        with DemoTrader(settings=trader.settings, dry_run=True) as replacement:
+            replacement.demo_client = trader.demo_client
+            replacement.dry_run = False
+            replacement._fill_wakeup = FillWakeup()
+            recover(replacement)
+    else:
+        recover(trader)

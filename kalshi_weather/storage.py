@@ -1827,8 +1827,14 @@ class WeatherStorage:
         with self.conn:
             if not self.conn.in_transaction:
                 self.conn.execute("BEGIN")
-            saved = {r["fill_id"]: r for r in self.conn.execute(
-                "SELECT * FROM live_fill_markouts WHERE trading_env=?", (env,))}
+            # Private fill wakeups normally add just one receipt. Use the
+            # fill_id index instead of loading the full account on each event.
+            sql = "SELECT * FROM live_fill_markouts WHERE trading_env=?"
+            params = [env]
+            if isinstance(records, (list, tuple)) and 0 < len(records) <= 100:
+                sql += " AND fill_id IN (" + ",".join("?" for _ in records) + ")"
+                params.extend(record.fill_id for record in records)
+            saved = {r["fill_id"]: r for r in self.conn.execute(sql, params)}
             for record in records:
                 if not record.fill_id:
                     continue

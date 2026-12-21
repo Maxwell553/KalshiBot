@@ -79,6 +79,7 @@ from kalshi_weather.kalshi_ws import (
     RestingOrderWatch,
 )
 from kalshi_weather.scaling import (
+    FillMarkoutRecord,
     MarkoutMonitor,
     PortfolioScaleAllocator,
     ScalingProfile,
@@ -353,6 +354,7 @@ class DemoTrader:
         self._prev_vols: dict[str, float] = {}
         self._allow_real_world_taker: bool = False
         self._fill_wakeup = None
+        self._pending_feedback: list[FillMarkoutRecord] = []
         self._last_reconciliation_ok: bool = True
         self._last_reconciliation_error: str | None = None
         self._account_session: object | None = None
@@ -887,7 +889,7 @@ class DemoTrader:
                     limit_price=float(yp_f),
                     is_taker=bool(nf.get("is_taker")),
                 )
-            self.markout_monitor.record_fill(
+            record = self.markout_monitor.record_fill(
                 market_ticker=tk_f,
                 segment=seg_f,
                 side=m_side,
@@ -899,6 +901,8 @@ class DemoTrader:
                 fill_id=str(nf["fill_id"]),
                 fee_dollars=nf["fee_dollars"],
             )
+            if prior_rec is None and self._fill_wakeup:
+                self._pending_feedback.append(record)
 
     def _reconcile_pending_order_intents(
         self,
@@ -1251,6 +1255,17 @@ class DemoTrader:
                 self._last_reconciliation_ok = False
                 self._last_reconciliation_error = "New order arrived during account scan"
         if self._last_reconciliation_ok and wakeup:
+            # A burst of partial fills can interrupt several market scans. Save
+            # confirmed executions before acknowledging the stream, without
+            # synthesizing observations or changing any measurement clocks.
+            if self._pending_feedback:
+                try:
+                    self.storage.sync_fill_markouts(self._pending_feedback, trading_env=self._trading_env)
+                except Exception:
+                    self._last_reconciliation_ok = False
+                    self._last_reconciliation_error = "Fill feedback persistence failed"
+                    raise
+                self._pending_feedback.clear()
             wakeup.confirm(fill_token, fills_raw)
             if wakeup.pending:
                 session = None
