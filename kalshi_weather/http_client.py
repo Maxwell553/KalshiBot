@@ -127,6 +127,7 @@ class RateLimitedHttpClient:
         """Issue a rate-limited, retried GET request and decode JSON."""
         host = (urlparse(url).hostname or "").lower()
         last_exc: Exception | None = None
+        collector_backoff = 0.0
         background = self._adaptive and self.budget is not None and self.budget.role == "collector"
 
         for attempt in range(self._max_retries + 1):
@@ -178,6 +179,11 @@ class RateLimitedHttpClient:
                     if cooldown > self._backoff_max or (self.budget.role == "trader" and cooldown > 5):
                         response.raise_for_status()
                     delay = cooldown
+                    if background:
+                        # Grow from the last actual wait for this page even if the
+                        # reset hint shrinks. Keep the extra delay off the trader.
+                        delay = max(delay, min(self._backoff_max, 2 * collector_backoff))
+                        collector_backoff = delay
                 if self._adaptive and response.status_code == 429:
                     with self._lock:
                         until = time.monotonic() + delay

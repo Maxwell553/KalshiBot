@@ -268,3 +268,56 @@ def test_repeated_429_adapts_to_bursts_then_resets(background, clock):
     before = clock.monotonic()
     http.get_json(url)
     assert clock.monotonic() - before == pytest.approx(.65)
+
+
+@pytest.mark.parametrize("header", ["X-RateLimit-Reset", "Retry-After"])
+def test_falling_reset_does_not_shorten_repeated_collector_backoff(background, clock, header):
+    http, _ = background
+    url = "https://example.test/markets"
+    times = []
+    responses = iter([market_page(429, **{header: t}) for t in ("2.75", "2.50", "2.60")]
+                     + [market_page(), market_page(429, **{header: "2.50"}), market_page()])
+
+    def send(*args, **kwargs):
+        times.append(clock.monotonic())
+        return next(responses)
+
+    http._client.get.side_effect = send
+    http.get_json(url)
+    assert times == pytest.approx([0, 2.75, 8.25, 19.25])
+    http.get_json(url)
+    assert times[-1] - times[-2] == pytest.approx(2.5)
+
+
+def test_extra_backoff_is_collector_local_and_respects_deadline(background, clock):
+    http, trader = background
+    url = "https://example.test/markets"
+    http._client.get.side_effect = [
+        market_page(429, **{"Retry-After": "3"}),
+        market_page(429, **{"Retry-After": "2.5"}),
+        market_page(),
+    ]
+    with pytest.raises(httpx.HTTPStatusError):
+        http.get_json(url, deadline=7)
+    assert http._client.get.call_count == 2
+    assert clock.monotonic() == pytest.approx(3)
+    trader.acquire("balance", 1.1)
+    assert clock.monotonic() == pytest.approx(3)
+    # The trader still honors the shared server hold. Only the collector
+    # waits the additional time even when its original request timed out.
+    trader.acquire("example.test", .42)
+    assert clock.monotonic() == pytest.approx(5.5)
+    http.get_json(url)
+    assert clock.monotonic() == pytest.approx(9)
+
+
+def test_growing_collector_delay_is_bounded_without_truncating_server_holds(background, clock):
+    http, trader = background
+    http._client.get.side_effect = [
+        market_page(429, **{"Retry-After": wait}) for wait in ("20", "2", "48")
+    ]
+    with pytest.raises(httpx.HTTPStatusError):
+        http.get_json("https://example.test/markets")
+    assert clock.monotonic() == pytest.approx(50)
+    with pytest.raises(TimeoutError):
+        trader.acquire("example.test", .42, max_wait=47)
