@@ -36,7 +36,7 @@ For a maker ask selling YES at $0.20, each whole contract has $0.80 of downside 
 
 An order intent precedes the network request. If an acknowledgment is lost, reconcile the original client order ID before considering another submission. A cancellation can race with a fill. Agreement across orders, fills, positions, balances and settlements determines what may be released.
 
-### Live temperature order deadlines
+### Live entry price checks
 
 At startup, the rolling price guard combines collector snapshots with earlier
 non-dry trader scans in the configured window, including skipped markets.
@@ -44,6 +44,14 @@ Only the production trader restores scan prices, and only when the account
 snapshots identify a production-only window. Each sample expires at its original
 age. A database read error stops new entries for the scan and triggers a retry
 on the next scan.
+
+The overnight spread and depth profile reuses the final post-only book read
+to check the spread, depth, imbalance and adverse midpoint move again.
+The scored price and its earlier window remain part of the comparison.
+A failed check records a skip before creating an order intent. The trader
+does not chase the book or resize the order. Passive exits keep their own rules.
+
+### Live temperature order deadlines
 
 With observation freshness enabled, [LiveTrader](../kalshi_weather/live_trader.py) limits opening maker orders in the live alpha strategy from 04:00 local standard time for daily lows and 10:00 for highs. Quotes that would cross that boundary expire there for repricing. Afterward, the trader checks the exact station report and its receipt before creating an intent and again before sending the order. A newer reading requires repricing.
 

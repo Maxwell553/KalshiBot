@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -35,6 +36,7 @@ from kalshi_weather.weather_snapshot import WeatherSnapshot
 from kalshi_weather.collector import parse_event_target_date
 from kalshi_weather import order_receipts, order_transitions, post_submit_check
 from kalshi_weather.bulletin_backup import BulletinBackup
+from kalshi_weather.entry_book import EntryBookCheck, EntryBookMoved
 from kalshi_weather.config import BotSettings
 from kalshi_weather import maker_feedback, mirror_evidence, public_makers
 from kalshi_weather.fees import compute_fee, net_ev_per_contract
@@ -740,6 +742,7 @@ class DemoTrader:
         expiration_time: int | None = None,
         model_prob: float | None = None,
         mirror_inputs: dict[str, Any] | None = None,
+        entry_book: EntryBookCheck | None = None,
     ) -> dict[str, Any]:
         """Crash-safe order submission: persist deterministic `client_order_id` BEFORE calling Kalshi API.
 
@@ -773,8 +776,13 @@ class DemoTrader:
             deadline = time.monotonic() + 5
             if safety_ctx.quote_deadline_monotonic is not None:
                 deadline = min(deadline, safety_ctx.quote_deadline_monotonic)
+            verify_top = None
+            if entry_book is not None and not reduce_only and not cycle_bucket.endswith("-passivetp"):
+                verify_top = partial(entry_book.verify, side=side, series=series_ticker or "", contracts=contracts)
             try:
-                crossed = self.demo_public.maker_would_cross(ticker, side, yes_price, deadline=deadline)
+                crossed = self.demo_public.maker_would_cross(
+                    ticker, side, yes_price, deadline=deadline, verify_top=verify_top,
+                )
             except (httpx.HTTPError, ValueError, TimeoutError) as exc:
                 raise SafetyViolationError(f"Maker book recheck failed ({type(exc).__name__})") from exc
             if crossed:
@@ -5885,6 +5893,10 @@ class DemoTrader:
                         cycle_bucket=cycle_bucket,
                         reduce_only=False,
                         level_index=1,
+                        entry_book=EntryBookCheck(
+                            alpha_cfg, p.yes_bid, p.yes_ask, decision_meta_by_ticker[p.market_ticker],
+                        ) if (p.is_maker and overnight and alpha_cfg.require_displayed_depth
+                              and self._trading_env == "production") else None,
                         **({"expiration_time": expiry, "mirror_inputs": mirror_inputs} if mirror_inputs else {}),
                     )
                     if mirror_inputs:
@@ -6062,6 +6074,12 @@ class DemoTrader:
                         exposure_by_city_day[p_city_day] += eff_max_loss
                     if p.is_maker:
                         resting_tickers.add(p.market_ticker)
+            except EntryBookMoved as exc:
+                maker_submitted_this_cycle -= 1
+                final_action = "SKIP_BOOK_MOVED"
+                eff_contracts, eff_limit, eff_max_loss = 0, None, 0.0
+                final_reason = str(exc)
+                logger.info("Skipped opening maker on %s after book recheck: %s", p.market_ticker, exc)
             except SafetyViolationError as exc:
                 summary.safety_blocks += 1
                 final_action = "BLOCKED_SAFETY"

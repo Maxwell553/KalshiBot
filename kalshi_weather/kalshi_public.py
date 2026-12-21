@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Callable
 
 from kalshi_weather.config import DEFAULT_PUBLIC_MARKET_DATA_BASE_URL
 from kalshi_weather.read_budget import ReadBudget
@@ -197,18 +197,11 @@ class KalshiPublicClient:
         data = self._http.get_json(f"{self.base_url}/markets/{ticker}")
         return dict(data.get("market") or data)
 
-    def maker_would_cross(self, ticker: str, side: str, yes_price: float, *, deadline: float) -> bool:
-        """Compare the proposed YES price with the latest opposing bid in fixed point."""
-        if side not in ("bid", "ask"):
-            raise ValueError("Invalid maker side")
-        data = self._http.get_json(
-            f"{self.base_url}/markets/{ticker}/orderbook", params={"depth": 1}, deadline=deadline,
-        )
-        book = data.get("orderbook_fp") if isinstance(data, dict) else None
-        key = "no_dollars" if side == "bid" else "yes_dollars"
+    @staticmethod
+    def _best_bid(book: dict, key: str) -> tuple[Decimal, Decimal] | None:
         if not isinstance(book, dict) or key not in book or not isinstance(book[key], list):
-            raise ValueError("Missing opposite book side")
-        price = Decimal(str(yes_price))
+            raise ValueError("Missing book side")
+        best = None
         for row in book[key]:
             if not isinstance(row, list) or len(row) != 2:
                 raise ValueError("Malformed book level")
@@ -218,8 +211,30 @@ class KalshiPublicClient:
                 raise ValueError("Invalid book number") from exc
             if not bid.is_finite() or not size.is_finite() or not 0 < bid < 1 or size <= 0:
                 raise ValueError("Invalid book price or size")
-            if (side == "bid" and price >= 1 - bid) or (side == "ask" and price <= bid):
-                return True
+            if best is None or bid > best[0]:
+                best = (bid, size)
+        return best
+
+    def maker_would_cross(
+        self, ticker: str, side: str, yes_price: float, *, deadline: float,
+        verify_top: Callable | None = None,
+    ) -> bool:
+        """Check crossing first, then optionally validate both sides of the same response."""
+        if side not in ("bid", "ask"):
+            raise ValueError("Invalid maker side")
+        data = self._http.get_json(
+            f"{self.base_url}/markets/{ticker}/orderbook", params={"depth": 1}, deadline=deadline,
+        )
+        book = data.get("orderbook_fp") if isinstance(data, dict) else None
+        buying = side == "bid"
+        opposite = self._best_bid(book, "no_dollars" if buying else "yes_dollars")
+        price = Decimal(str(yes_price))
+        if opposite and (price >= 1 - opposite[0] if buying else price <= opposite[0]):
+            return True
+        if verify_top is not None:
+            same = self._best_bid(book, "yes_dollars" if buying else "no_dollars")
+            yes, no = (same, opposite) if buying else (opposite, same)
+            verify_top(yes, no)
         return False
 
     def get_orderbook(self, ticker: str, *, depth: int = 5) -> ParsedOrderbook:
