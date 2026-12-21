@@ -751,6 +751,7 @@ def _http_get_text_with_deadline(
     params: Any,
     headers: dict[str, str],
     timeout_seconds: float,
+    read_budget: ReadBudget | None = None,
 ) -> str | None:
     """GET response text with a hard wall-clock deadline so slow chunked streams never stall trading cycles."""
     budget = max(0.5, float(timeout_seconds))
@@ -762,8 +763,13 @@ def _http_get_text_with_deadline(
         pool=min(4.0, budget),
     )
     chunks: list[str] = []
+    host = "mesonet.agron.iastate.edu"
+    if read_budget:
+        read_budget.acquire(host, .15, max_wait=.5, deadline=deadline)
     with httpx.Client(timeout=t_cfg) as client:
         with client.stream("GET", url, params=params, headers=headers) as resp:
+            if read_budget and resp.status_code in (429, 503):
+                read_budget.defer(host, retry_delay(resp.headers, 60))
             if resp.status_code != 200:
                 return None
             for chunk in resp.iter_text():
@@ -778,6 +784,7 @@ def fetch_live_nws_dsm_reports(
     *,
     now_utc: datetime | None = None,
     timeout_seconds: float = 10.0,
+    budget: ReadBudget | None = None,
 ) -> list[dict[str, Any]]:
     """Batch-fetch today's official NWS ASOS Daily Summary Messages (DSM) via IEM AFOS (<0.5s)."""
     now = now_utc or datetime.now(timezone.utc)
@@ -793,6 +800,7 @@ def fetch_live_nws_dsm_reports(
             params=params,
             headers={"User-Agent": "kalshi-weather-bot/1.0 (real-world-asos-dsm)"},
             timeout_seconds=timeout_seconds,
+            read_budget=budget,
         )
         if not text:
             return []
@@ -942,6 +950,7 @@ def fetch_live_nws_cli_reports(
     *,
     now_utc: datetime | None = None,
     timeout_seconds: float = 10.0,
+    budget: ReadBudget | None = None,
 ) -> list[dict[str, Any]]:
     """Batch-fetch official NWS CLI bulletins (preliminary + final) for all stations via IEM AFOS."""
     now = now_utc or datetime.now(timezone.utc)
@@ -961,6 +970,7 @@ def fetch_live_nws_cli_reports(
             params=params,
             headers={"User-Agent": "kalshi-weather-bot/1.0 (real-world-asos-cli)"},
             timeout_seconds=timeout_seconds,
+            read_budget=budget,
         )
         if not text:
             return []

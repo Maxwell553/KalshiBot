@@ -44,6 +44,14 @@ The exchange expiry uses observation time plus the station age limit. For exampl
 
 The [weather regression tests](../tests/test_live_weather_guard.py) cover receipt timing, incomplete reports, dispatch delays and expiry. A warning about old NWS temperatures describes that feed alone. Check the latest eligible reading across both NWS and aviation reports for the settlement station.
 
+When both IEM daily bulletin batches fail twice, a trader using coordinated reads can query
+the [NWS products API](https://api.weather.gov/openapi.json) directly. The backup checks
+the past hour and requests at most five new products per scan. It waits at least 90 seconds
+between polls and skips the backup while a fill is pending. Large releases can take several
+scans to verify. The backup only fills missing station, local day and cutoff combinations.
+The regular archive remains responsible for revisions. A backup outage leaves station
+observation polling and trading freshness checks in place.
+
 ## 5. Interpret the outcome
 
 A fill price, a later market midpoint and a settlement payout answer different questions. The [cost report](cost-pilot.md) records fees and execution shortfall, then measures price movement when a valid later quote exists. Settlement closes economic exposure. A profitable historical replay alone cannot establish future returns.

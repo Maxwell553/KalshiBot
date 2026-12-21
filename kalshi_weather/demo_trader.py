@@ -34,6 +34,7 @@ from kalshi_weather.backtest import _AsOfDataIndex, _PointInTimeAudit, log_loss
 from kalshi_weather.weather_snapshot import WeatherSnapshot
 from kalshi_weather.collector import parse_event_target_date
 from kalshi_weather import order_receipts, order_transitions, post_submit_check
+from kalshi_weather.bulletin_backup import BulletinBackup
 from kalshi_weather.config import BotSettings
 from kalshi_weather import maker_feedback, mirror_evidence, public_makers
 from kalshi_weather.fees import compute_fee, net_ev_per_contract
@@ -1424,19 +1425,28 @@ class DemoTrader:
                 )
             from concurrent.futures import ThreadPoolExecutor
 
+            def summaries(fetch, name):
+                result = fetch(icaos, timeout_seconds=8.0, **options)
+                if not result:
+                    logger.warning("Live NWS %s refresh returned 0 bulletins; retrying once.", name)
+                    time.sleep(0.35)
+                    result = fetch(icaos, timeout_seconds=8.0, **options)
+                return result or []
+
+            # Keep both attempts parallel when the common archive is offline.
             with ThreadPoolExecutor(max_workers=2) as pool:
-                fut_dsm = pool.submit(fetch_live_nws_dsm_reports, icaos, timeout_seconds=8.0)
-                fut_cli = pool.submit(fetch_live_nws_cli_reports, icaos, timeout_seconds=8.0)
+                fut_dsm = pool.submit(summaries, fetch_live_nws_dsm_reports, "DSM")
+                fut_cli = pool.submit(summaries, fetch_live_nws_cli_reports, "CLI")
                 dsm_rows = fut_dsm.result()
                 cli_rows = fut_cli.result()
-            if not dsm_rows:
-                logger.warning("Live NWS DSM refresh returned 0 bulletins; retrying once.")
-                time.sleep(0.35)
-                dsm_rows = fetch_live_nws_dsm_reports(icaos, timeout_seconds=8.0) or []
-            if not cli_rows:
-                logger.warning("Live NWS CLI refresh returned 0 bulletins; retrying once.")
-                time.sleep(0.35)
-                cli_rows = fetch_live_nws_cli_reports(icaos, timeout_seconds=8.0) or []
+            wakeup = getattr(self, "_fill_wakeup", None)
+            if not dsm_rows and not cli_rows and budget and not (wakeup and wakeup.pending):
+                if not hasattr(self, "_bulletin_backup"):
+                    self._bulletin_backup = BulletinBackup()
+                missing = self._bulletin_backup.missing(self.storage.conn, budget, self.settings.nws_user_agent)
+                if missing:
+                    added = self.storage.upsert_nws_dsm_reports(missing)
+                    logger.info("Direct NWS backup added %d missing daily bulletins", added)
             if not dsm_rows:
                 logger.warning(
                     "Live NWS DSM refresh returned 0 bulletins; keeping previously stored DSM rows."
