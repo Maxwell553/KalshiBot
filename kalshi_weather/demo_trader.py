@@ -1636,7 +1636,10 @@ class DemoTrader:
         if not icaos:
             return 0
         try:
-            mos_rows = fetch_live_mos_bulletins(icaos, models=("NBS", "GFS", "LAV"), timeout_seconds=12.0)
+            mos_rows = fetch_live_mos_bulletins(
+                icaos, models=("NBS", "GFS", "LAV"), timeout_seconds=12.0,
+                budget=getattr(self, "read_budget", None),
+            )
             if mos_rows:
                 stored = self.storage.upsert_mos_forecasts(mos_rows)
                 self._last_mos_refresh_monotonic = now_m

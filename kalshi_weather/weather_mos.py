@@ -11,7 +11,10 @@ Provides zero-lookahead station-calibrated meteorological guidance:
 
 from __future__ import annotations
 
+import json
 import logging
+import threading
+import time
 import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +24,7 @@ from typing import Any, Sequence
 
 import httpx
 
+from kalshi_weather.read_budget import ReadBudget, retry_delay
 from kalshi_weather.stations import lst_day_utc_bounds
 
 logger = logging.getLogger(__name__)
@@ -258,6 +262,7 @@ def fetch_live_mos_bulletins(
     runtime_by_model: dict[str, str] | None = None,
     timeout_seconds: float = 15.0,
     max_workers: int = 10,
+    budget: ReadBudget | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch latest (or explicit-runtime) IEM MOS bulletins in parallel across stations."""
     ids = sorted({str(s).strip().upper() for s in station_icaos if str(s).strip()})
@@ -270,24 +275,54 @@ def fetch_live_mos_bulletins(
             rt = runtime_by_model.get(m.upper()) if runtime_by_model else None
             jobs.append((icao, m.upper(), rt))
 
-    client = httpx.Client(
-        timeout=timeout_seconds,
-        headers={"User-Agent": "kalshi-weather-bot/1.0 (iem-mos)"},
-    )
+    # 40 stations x 3 models used to wait for 12 waves of 12s connection
+    # timeouts during a single archive outage. Never give each wave a fresh clock.
+    host = "mesonet.agron.iastate.edu"
+    deadline = time.monotonic() + 20
+    stop = threading.Event()
+    lock = threading.Lock()
+    failures = 0
+    client = httpx.Client(headers={"User-Agent": "kalshi-weather-bot/1.0 (iem-mos)"})
     rows_out: list[dict[str, Any]] = []
 
     def _fetch_one(job: tuple[str, str, str | None]) -> list[dict[str, Any]]:
+        nonlocal failures
+        if stop.is_set():
+            return []
         icao, m, rt = job
-        q_icao = map_iem_station(icao)
-        params: dict[str, str] = {"station": q_icao, "model": m}
+        params = {"station": map_iem_station(icao), "model": m}
         if rt:
             params["runtime"] = rt
         try:
-            resp = client.get(IEM_MOS_URL, params=params)
-            if resp.status_code != 200:
+            if budget:
+                budget.acquire(host, .05, deadline=deadline, max_wait=20)
+            remaining = min(timeout_seconds, deadline - time.monotonic())
+            if stop.is_set() or remaining <= 0:
                 return []
-            data = resp.json().get("data") or []
+            timeout = httpx.Timeout(remaining, connect=min(4., remaining))
+            with client.stream("GET", IEM_MOS_URL, params=params, timeout=timeout) as resp:
+                if resp.status_code in (429, 503):
+                    stop.set()
+                    if budget:
+                        budget.defer(host, retry_delay(resp.headers, 60))
+                    return []
+                if resp.status_code != 200:
+                    return []
+                body = bytearray()
+                for chunk in resp.iter_bytes():
+                    if time.monotonic() > deadline or len(body) + len(chunk) > 2_000_000:
+                        return []
+                    body.extend(chunk)
+            data = json.loads(body).get("data") or []
+            with lock:
+                failures = 0
             return parse_mos_api_rows(station_icao=icao, model=m, api_rows=data)
+        except (httpx.TransportError, TimeoutError):
+            with lock:
+                failures += 1
+                if failures >= 3:
+                    stop.set()
+            return []
         except Exception as exc:
             logger.debug("IEM MOS fetch failed for %s %s: %s", icao, m, exc)
             return []
@@ -298,6 +333,8 @@ def fetch_live_mos_bulletins(
                 rows_out.extend(batch)
     finally:
         client.close()
+    if stop.is_set() or time.monotonic() >= deadline:
+        logger.warning("MOS batch stopped early after service errors or deadline, retained %d rows", len(rows_out))
     return rows_out
 
 

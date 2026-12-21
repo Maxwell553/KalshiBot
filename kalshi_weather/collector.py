@@ -570,7 +570,10 @@ class Stage1Collector:
         if not icaos:
             return 0
         try:
-            mos_rows = fetch_live_mos_bulletins(icaos, models=("NBS", "GFS", "LAV"))
+            mos_rows = fetch_live_mos_bulletins(
+                icaos, models=("NBS", "GFS", "LAV"),
+                budget=getattr(self, "read_budget", None),
+            )
             inserted = self.storage.upsert_mos_forecasts(mos_rows)
             logger.info("MOS pass complete: %d NBS/GFS/LAV rows upserted", inserted)
             return inserted
