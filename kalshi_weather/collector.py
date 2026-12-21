@@ -19,7 +19,7 @@ from kalshi_weather.config import BotSettings
 from kalshi_weather.observation_worker import observation_worker
 from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
 from kalshi_weather.safety import ProcessLock
-from kalshi_weather import settlement_queue
+from kalshi_weather import nomads, settlement_queue
 from kalshi_weather.market_receipts import MarketPass
 from kalshi_weather.stations import (
     build_target_key,
@@ -821,6 +821,16 @@ class Stage1Collector:
                             self.backfill_calibration_history(lookback_days=7)
                         except Exception as exc:
                             logger.warning("Periodic calibration history refresh failed: %s", exc)
+                    if self.read_budget and self.settings.background_observations:
+                        try:
+                            nomads.recover(
+                                self.storage, self.read_budget, user_agent=self.settings.nws_user_agent,
+                                now=datetime.now(timezone.utc),
+                                deadline=min(cycle_start + interval_sec - 30, time.monotonic() + 70),
+                                stopped=lambda: self._stop_requested,
+                            )
+                        except Exception as exc:
+                            logger.warning("MOS recovery unavailable (%s)", type(exc).__name__)
                 except Exception:
                     logger.exception("Collection cycle %d failed; will retry next interval", cycle + 1)
 

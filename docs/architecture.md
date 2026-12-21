@@ -52,6 +52,15 @@ scans to verify. The backup only fills missing station, local day and cutoff com
 The regular archive remains responsible for revisions. A backup outage leaves station
 observation polling and trading freshness checks in place.
 
+A collector loop with coordinated reads and background observations checks for missing
+MOS cycles after each successful sweep. It allows a 15-minute grace period after the
+normal publication delay. If an entire cycle is missing, it can read NOAA's
+[NOMADS station files](https://nomads.ncep.noaa.gov/pub/data/nccf/com/). File requests
+are spaced by at least ten seconds. All previously covered stations must have complete
+forecast periods. LAMP requires both the short and extended half-hour files. The
+collector rechecks for a competing archive update under the write lock and skips
+any cycle already present. The usual receipt and publication checks still apply.
+
 ## 5. Interpret the outcome
 
 A fill price, a later market midpoint and a settlement payout answer different questions. The [cost report](cost-pilot.md) records fees and execution shortfall, then measures price movement when a valid later quote exists. Settlement closes economic exposure. A profitable historical replay alone cannot establish future returns.
