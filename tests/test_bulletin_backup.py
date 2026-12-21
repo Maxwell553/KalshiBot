@@ -76,6 +76,41 @@ def test_conflict_blocks_entire_batch():
         backup.BulletinBackup()._recent(client, STATIONS, Mock(), NOW)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("compact", "clock"), [
+    ("0725", "725 AM"), ("0725", "07:25am"), ("0000", "1200 AM"),
+    ("1200", "12:00 PM"), ("1447", "247 PM"),
+])
+def test_matching_dsm_cli_times_keep_official_cli(reverse, compact, clock):
+    dsm = DSM.replace("0800", "1600").replace("0725", compact)
+    cli = CLI.replace("8:00 AM", "4:00 PM").replace("7:25 AM", clock)
+    products = [dict(report(n, text), issuanceTime="2026-12-21T22:14:00Z")
+                for n, text in enumerate([dsm, cli], 1)]
+    if reverse:
+        products.reverse()
+    rows = backup.BulletinBackup()._recent(service(*products), STATIONS, Mock(), NOW.replace(hour=22))
+    assert list(rows) == [("KSAT", "2026-12-21", "1600")]
+    assert rows["KSAT", "2026-12-21", "1600"]["raw_text"].startswith("CLI:")
+
+
+@pytest.mark.parametrize("cli", [
+    CLI.replace("62", "63"), CLI.replace("39", "38"),
+    CLI.replace("7:25", "7:26"), CLI.replace("3:20 AM", "3:20 PM"),
+    CLI.replace("7:25 AM", "MM"), CLI.replace("3:20 AM", "MM"),
+    CLI.replace("7:25", "19:25"), CLI.replace("8:00 AM", "20:00 AM"),
+])
+def test_different_or_unverifiable_extremes_still_block_mixed_batch(cli):
+    client = service(report(), report(2, cli))
+    with pytest.raises(ValueError, match="Conflicting|Invalid"):
+        backup.BulletinBackup()._recent(client, STATIONS, Mock(), NOW)
+
+
+def test_mixed_agreement_cannot_hide_a_differing_dsm():
+    client = service(report(), report(2, CLI), report(3, DSM.replace("DS ", "DS COR ")))
+    with pytest.raises(ValueError, match="Conflicting"):
+        backup.BulletinBackup()._recent(client, STATIONS, Mock(), NOW)
+
+
 def test_bound_detail_requests_across_scans():
     client = service(*(report(n) for n in range(7)))
     reader = backup.BulletinBackup()

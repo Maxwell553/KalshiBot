@@ -49,6 +49,8 @@ the [NWS products API](https://api.weather.gov/openapi.json) directly. The backu
 the past hour and requests at most five new products per scan. It waits at least 90 seconds
 between polls and skips the backup while a fill is pending. Large releases can take several
 scans to verify. The backup only fills missing station, local day and cutoff combinations.
+For matching DSM and CLI reports it keeps the CLI only when both temperatures and
+both local times agree after clock conversion. A conflict blocks the entire batch.
 The regular archive remains responsible for revisions. A backup outage leaves station
 observation polling and trading freshness checks in place.
 

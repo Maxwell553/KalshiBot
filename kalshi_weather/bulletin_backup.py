@@ -12,7 +12,9 @@ import httpx
 
 from kalshi_weather.read_budget import retry_delay
 from kalshi_weather.stations import lst_day_utc_bounds
-from kalshi_weather.weather_nws import NWS_BASE_URL, parse_nws_cli_bulletins, parse_nws_dsm_bulletins
+from kalshi_weather.weather_nws import (
+    NWS_BASE_URL, _CLI_VALID_AS_OF_RE, _to_hhmm_24, parse_nws_cli_bulletins, parse_nws_dsm_bulletins,
+)
 
 logger = logging.getLogger(__name__)
 HOST = "api.weather.gov"
@@ -33,6 +35,10 @@ def _parse(product, stations, issued):
     if kind == "DSM":
         rows = parse_nws_dsm_bulletins(text, reference_date=issued.date())
     else:
+        # Reject ambiguous or invalid cutoffs before 12-hour conversion can wrap them.
+        times = _CLI_VALID_AS_OF_RE.findall(text)
+        if len(times) > 1 or any(not 1 <= int(h) <= 12 or int(m) > 59 for h, m, _ in times):
+            raise ValueError("Invalid CLI cutoff")
         rows = parse_nws_cli_bulletins(text, pil_to_icao={"CLI" + code: station})
     if len(rows) != 1 or rows[0]["station_icao"] != station:
         return None
@@ -48,6 +54,21 @@ def _parse(product, stations, issued):
     if not cutoff <= issued <= cutoff + timedelta(hours=12):
         return None
     return row
+
+
+def _agree(dsm, cli):
+    """Compare both extremes for the same station, day and cutoff without changing source rows."""
+    for extreme in ("max", "min"):
+        if dsm[extreme + "_temp_f"] != cli[extreme + "_temp_f"]:
+            return False
+        field = extreme + "_time_lst"
+        clock = re.fullmatch(r"(0?[1-9]|1[0-2]):?([0-5][0-9])[ \t]*(AM|PM)", cli[field] or "", re.I)
+        if not clock:
+            return False
+        hhmm = _to_hhmm_24(int(clock[1]), int(clock[2]), clock[3])
+        if hhmm != dsm[field] or hhmm > cli["as_of_lst_hhmm"]:
+            return False
+    return True
 
 
 def _get(client, path, budget, deadline, params=None):
@@ -114,7 +135,7 @@ class BulletinBackup:
             raise ValueError("Incomplete listing")
         self.products = {m["id"]: self.products[m["id"]] for m in listing if m["id"] in self.products}
         fetched = 0
-        rows = {}
+        grouped = {}
         for meta in listing:
             uid = str(UUID(meta["id"]))
             issued = datetime.fromisoformat(meta["issuanceTime"])
@@ -138,7 +159,14 @@ class BulletinBackup:
             if not row:
                 continue
             key = row["station_icao"], row["target_date_lst"], row["as_of_lst_hhmm"]
-            if key in rows and rows[key] != row:
+            sources = grouped.setdefault(key, {})
+            if sources.setdefault(product["productCode"], row) != row:
                 raise ValueError("Conflicting daily bulletins")
-            rows[key] = row
+
+        # Compare across sources only after checking every within-source duplicate.
+        rows = {}
+        for key, sources in grouped.items():
+            if len(sources) == 2 and not _agree(sources["DSM"], sources["CLI"]):
+                raise ValueError("Conflicting daily bulletins")
+            rows[key] = sources.get("CLI") or sources["DSM"]
         return rows
