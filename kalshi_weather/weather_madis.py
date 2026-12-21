@@ -6,6 +6,7 @@ import gzip
 import io
 import logging
 import math
+import tempfile
 import time
 
 import httpx
@@ -16,7 +17,11 @@ logger = logging.getLogger(__name__)
 HOST = "madis-data.ncep.noaa.gov"
 ROOT = f"https://{HOST}/madisPublic1/data/LDAD/hfmetar/netCDF"
 MAX_PACKED = 4_000_000
-MAX_UNPACKED = 48_000_000
+# NOAA may preallocate tens of thousands of blank NetCDF records.
+# Bound the whole archive separately from the number of actual reports.
+MAX_UNPACKED = 128_000_000
+MAX_RECORDS = 80_000
+MAX_REPORTS = 30_000
 TIME_UNIT = b"seconds since 1970-1-1 00:00:00.0"
 
 
@@ -35,8 +40,14 @@ def _reports(dataset, stations, hour, now):
         raise ValueError("Unexpected MADIS units")
 
     accepted = {}
+    reports = 0
     for i, ident in enumerate(v["stationId"][:]):
         station = _text(ident)
+        if not station:
+            continue
+        reports += 1
+        if reports > MAX_REPORTS:
+            raise ValueError("Too many populated MADIS reports")
         if station not in stations:
             continue
         stamp = float(v["observationTime"][i])
@@ -72,15 +83,31 @@ def decode(content, stations, hour, now):
     """Decode the classic NetCDF archive, bounding both wire and inflated sizes."""
     if len(content) > MAX_PACKED:
         raise ValueError("Oversized MADIS response")
-    with gzip.GzipFile(fileobj=io.BytesIO(content)) as stream:
-        data = stream.read(MAX_UNPACKED + 1)
-    if (len(data) > MAX_UNPACKED or data[:4] != b"CDF\x01"
-            or not 0 < int.from_bytes(data[4:8], "big") <= 30000):
-        raise ValueError("Invalid MADIS archive")
     from scipy.io import netcdf_file
 
-    with netcdf_file(io.BytesIO(data), "r", mmap=False) as dataset:
-        return _reports(dataset, stations, hour, now)
+    # Stream into a private temporary file rather than duplicating the inflated
+    # archive in memory. Read through EOF so gzip verifies the checksum.
+    with tempfile.TemporaryFile() as data:
+        with gzip.GzipFile(fileobj=io.BytesIO(content)) as stream:
+            header = stream.read(8)
+            count = int.from_bytes(header[4:], "big")
+            if len(header) != 8 or header[:4] != b"CDF\x01" or not 0 < count <= MAX_RECORDS:
+                raise ValueError("Invalid MADIS archive")
+            data.write(header)
+            while chunk := stream.read(1024 * 1024):
+                if data.tell() + len(chunk) > MAX_UNPACKED:
+                    raise ValueError("Oversized MADIS archive")
+                data.write(chunk)
+        data.seek(0)
+        with netcdf_file(data, "r", mmap=True) as dataset:
+            if dataset.variables["stationId"].shape[0] != count:
+                raise ValueError("Inconsistent MADIS record count")
+            try:
+                return _reports(dataset, stations, hour, now)
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as exc:
+                # Release the traceback's references to mapped arrays before close.
+                reason = str(exc)
+        raise ValueError(reason)
 
 
 class MadisFeed:

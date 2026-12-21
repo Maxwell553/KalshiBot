@@ -154,3 +154,41 @@ def test_same_temperature_with_direct_rain_is_not_hidden(tmp_path, monkeypatch):
                                                        tz_name="America/Chicago", as_of_dt=at)
         assert rain(NOW+timedelta(seconds=30)) == (False, False)
         assert rain(NOW+timedelta(seconds=90)) == (True, True)
+
+
+def test_large_padded_archive_keeps_reports_on_both_sides_of_blanks():
+    # Real hourly files can have tens of thousands of empty station slots.
+    one = gzip.decompress(archive({}))
+    two = gzip.decompress(archive({}, {}))
+    stride = len(two) - len(one)
+    count = 31817
+    header = one[:4] + count.to_bytes(4, "big") + one[8:]
+    padding = bytes(stride * (count - 2))
+    payload = gzip.compress(header + padding + one[-stride:], compresslevel=1)
+    assert madis.decode(payload, {"KDFW"}, HOUR, NOW) == read({})
+    # A conflicting record after the gap must still disqualify the first.
+    bad = gzip.decompress(archive(dict(temperatureDD=b"Q")))
+    ambiguous = gzip.compress(header + padding + bad[-stride:], compresslevel=1)
+    assert madis.decode(ambiguous, {"KDFW"}, HOUR, NOW) == []
+
+
+def test_madis_independent_population_record_and_wire_bounds(monkeypatch):
+    monkeypatch.setattr(madis, "MAX_REPORTS", 1)
+    assert read(dict(stationId=b""), {}) == read({})
+    with pytest.raises(ValueError, match="populated"):
+        read({}, dict(stationId=b"KORD"))
+    with pytest.raises(ValueError, match="archive"):
+        madis.decode(gzip.compress(b"CDF\x01" + (madis.MAX_RECORDS + 1).to_bytes(4, "big")),
+                     {"KDFW"}, HOUR, NOW)
+    monkeypatch.setattr(madis, "MAX_PACKED", 8)
+    with pytest.raises(ValueError, match="Oversized"):
+        read({})
+
+
+def test_madis_rejects_bad_checksum_and_truncated_archive():
+    damaged = bytearray(archive({}))
+    damaged[-8] ^= 1
+    with pytest.raises(gzip.BadGzipFile):
+        madis.decode(damaged, {"KDFW"}, HOUR, NOW)
+    with pytest.raises(EOFError):
+        madis.decode(archive({})[:-2], {"KDFW"}, HOUR, NOW)
