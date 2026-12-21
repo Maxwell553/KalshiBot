@@ -52,6 +52,13 @@ class Trade:
     quantity: D = ZERO
     cash: D = ZERO
     settled: datetime | None = None
+    basis: D = ZERO
+
+    @property
+    def realized(self):
+        # Cash tracks signed YES flows. For a short, each open NO
+        # contract also ties up one dollar against the sale proceeds.
+        return self.cash + min(self.quantity, ZERO) + self.basis
 
     @property
     def closed(self):
@@ -70,6 +77,12 @@ class Trade:
         opening = self.quantity * leg.amount >= 0
         if opening != (leg.kind == "entry") or (not opening and abs(leg.amount) > abs(self.quantity)):
             raise ValueError("Inconsistent inventory or reversal")
+        if opening:
+            self.basis += abs(leg.amount) * (leg.price if leg.amount > 0 else 1 - leg.price) + leg.fee
+        else:
+            # Use the weighted cost immediately before this exit. A later
+            # top-up must never change realized profit on a previous sale.
+            self.basis *= (self.quantity + leg.amount) / self.quantity
         (self.entries if opening else self.exits).append(leg)
         self.quantity += leg.amount
         self.cash -= leg.amount * leg.price + leg.fee
@@ -157,7 +170,7 @@ def reconstruct(ticker, rows, entries, settlement, now):
         final = trades[-1]
         if not final.closed:
             final.cash += final.quantity * (result == "yes")
-            final.quantity = ZERO
+            final.quantity = final.basis = ZERO
             final.settled = when
         if abs(sum(t.cash for t in trades) - number(net)) > D("0.00005"):
             raise ValueError("Settlement disagrees with fills")
@@ -208,6 +221,30 @@ def summary(trades):
             f"Excluding largest winner {cash(net-max([ZERO, *closed]))}.")
 
 
+def attribution(trades, excluded):
+    """Use the full ledger to explain cash without inventing a current mark."""
+    if excluded:
+        return "Cash attribution unavailable until every market can be reconstructed."
+    active = [t for t in trades if not t.closed]
+    closed = sum((t.cash for t in trades if t.closed), ZERO)
+    partial = sum((t.realized for t in active), ZERO)
+    remaining = sum((t.basis for t in active), ZERO)
+    lines = [
+        f"Closed net {cash(closed)} · Partial exits on open trades {cash(partial)} · "
+        f"Remaining cost {remaining:.2f} · Trading cash change {cash(closed + partial - remaining)}",
+        "",
+        "All trades since inception. Weighted average cost includes entry fees. "
+        "Partial exits include exit fees. Add the current inventory value to trading cash change "
+        "to estimate P&L at the same instant. Transfers are excluded.",
+    ]
+    partials = [t for t in active if t.exits]
+    if partials:
+        lines.extend(["", "| Market | Partial net | Remaining cost |", "|---|---:|---:|"])
+        for t in sorted(partials, key=lambda t: t.realized):
+            lines.append(f"| {t.ticker} | {cash(t.realized)} | {t.basis:.2f} |")
+    return "\n".join(lines)
+
+
 def report(trades, excluded, since, now, env):
     current = [t for t in trades if t.entries[0].at >= since]
     prior = [t for t in trades if t.entries[0].at < since and (not t.closed or t.end >= since)]
@@ -219,6 +256,7 @@ def report(trades, excluded, since, now, env):
         "## Carried positions", summary(prior),
         "Closed results include all fees and the entire trade from first fill. "
         "Open trades contribute no profit or loss here. All amounts are USD.",
+        "## Lifetime cash attribution", attribution(trades, excluded),
         "## Passive exits",
         "Each row compares the actual sale or cover to the later midpoint for the same quantity. "
         "Positive favors exiting. Negative favors holding. This ignores queue, liquidity, fees "

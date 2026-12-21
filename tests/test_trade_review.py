@@ -77,6 +77,7 @@ def test_settlement_after_flat_cycle_matches_ticker_total(ledger, result, expect
     db.commit()
     (one, two), excluded = snapshot(path, "demo", NOW)
     assert not excluded and one.cash == D(".1") and two.settled == NOW and two.cash == D(expected)
+    assert two.realized == two.cash and not two.basis
     db.execute("UPDATE demo_settlements SET net_pnl_dollars=0")
     db.commit()
     assert snapshot(path, "demo", NOW) == ([], 1)
@@ -140,3 +141,37 @@ def test_read_only_and_private_output(tmp_path):
         publish(link, "")
     with pytest.raises(ValueError):
         instant("2026-12-01T00:00:00")
+
+
+@pytest.mark.parametrize("side,exit_side", [("bid", "ask"), ("ask", "bid")])
+def test_partial_cash_basis_after_fractional_sale_and_topup(ledger, side, exit_side):
+    path, db = ledger
+
+    def px(held_price):
+        return held_price if side == "bid" else round(1-held_price, 4)
+
+    fill(db, 1, side, px(.40), 2, fee=.02)
+    fill(db, 2, exit_side, px(.60), .5, close=True, fee=.005)
+    fill(db, 3, side, px(.75), .5, fee=.01)
+    (trade,), excluded = snapshot(path, "demo", NOW)
+    assert not excluded and trade.realized == D(".09") and trade.basis == 1
+    fill(db, 4, exit_side, px(.45), 1, close=True, fee=.01)
+    (trade,), excluded = snapshot(path, "demo", NOW)
+    assert trade.realized == D(".03") and trade.basis == D(".5")
+    text = report([trade], excluded, START + timedelta(minutes=5), NOW, "demo")
+    assert "| TEMP | +0.03 | 0.50 |" in text and "Trading cash change -0.47" in text
+    fill(db, 5, exit_side, px(.70), 1, close=True)
+    (trade,), excluded = snapshot(path, "demo", NOW)
+    assert trade.closed and trade.realized == trade.cash == D(".23") and not trade.basis
+    text = report([trade], excluded, START + timedelta(minutes=6), NOW, "demo")
+    assert "Closed net +0.23" in text and "Partial exits on open trades +0.00" in text
+
+
+def test_incomplete_history_cannot_publish_cash_totals(ledger):
+    path, db = ledger
+    fill(db, 1, "bid", .40, 1)
+    db.execute("DELETE FROM order_intents")
+    db.commit()
+    trades, excluded = snapshot(path, "demo", NOW)
+    text = report(trades, excluded, START, NOW, "demo")
+    assert "Cash attribution unavailable" in text and "Trading cash change" not in text
