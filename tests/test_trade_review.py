@@ -175,3 +175,40 @@ def test_incomplete_history_cannot_publish_cash_totals(ledger):
     trades, excluded = snapshot(path, "demo", NOW)
     text = report(trades, excluded, START, NOW, "demo")
     assert "Cash attribution unavailable" in text and "Trading cash change" not in text
+
+
+@pytest.mark.parametrize("side,px,bid,ask,missing", [
+    ("bid", .60, 0., .04, "bid"), ("ask", .40, .96, 1., "ask"),
+])
+def test_one_sided_quote_is_separate_from_marks_and_accounting(ledger, side, px, bid, ask, missing):
+    path, db = ledger
+    fill(db, 1, side, px, 1.25)
+    at = START + timedelta(minutes=31)
+    db.execute("""INSERT INTO maker_loss_bounds
+        (trading_env,fill_id,market_ticker,minutes,started,observed,bid,ask)
+        VALUES ('demo','fid1','TEMP',30,?,?,?,?)""",
+               (at.isoformat(), (at + timedelta(seconds=1)).isoformat(), bid, ask))
+    db.commit()
+    trades, excluded = snapshot(path, "demo", NOW)
+    text = report(trades, excluded, START, NOW, "demo")
+    assert not excluded and f"| {missing} | 30m | 1.25 | -0.70 |" in text
+    assert movement(trades[0].entries, "mark30") is None
+    assert trades[0].realized == 0 and "fid1" not in text
+    assert not snapshot(path, "demo", at)[0][0].entries[0].one_sided
+
+
+@pytest.mark.parametrize("change", [
+    "trading_env='production'", "market_ticker='OTHER'", "fill_id='bad'", "minutes=5",
+    "started='bad'", "observed='2026-12-01T00:30:59Z'", "bid=.01", "ask=.61",
+])
+def test_invalid_quote_does_not_change_valid_trade(ledger, change):
+    path, db = ledger
+    fill(db, 1, "bid", .6, 1, mark=.02)
+    db.execute("""INSERT INTO maker_loss_bounds
+        (trading_env,fill_id,market_ticker,minutes,started,observed,bid,ask)
+        VALUES ('demo','fid1','TEMP',30,'2026-12-01T00:31:00Z','2026-12-01T00:31:01Z',0,.01)""")
+    db.execute("UPDATE maker_loss_bounds SET " + change)
+    db.commit()
+    (trade,), excluded = snapshot(path, "demo", NOW)
+    assert not excluded and not trade.entries[0].one_sided
+    assert movement(trade.entries, "mark30") == D(".02")

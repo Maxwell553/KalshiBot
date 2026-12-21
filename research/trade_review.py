@@ -12,7 +12,7 @@ import sqlite3
 import tempfile
 import time
 
-from kalshi_weather.maker_feedback import opening_fills
+from kalshi_weather.maker_feedback import adverse_bound, horizon, opening_fills
 
 D = Decimal
 ZERO = D(0)
@@ -42,6 +42,7 @@ class Leg:
     kind: str
     mark5: D | None
     mark30: D | None
+    one_sided: tuple[tuple[datetime, int, D], ...] = ()
 
 
 @dataclass
@@ -126,7 +127,24 @@ def marks(row, at, now):
         return None, None
 
 
-def reconstruct(ticker, rows, entries, settlement, now):
+def one_sided_quotes(row, at, now, books):
+    """Validate adverse quotes against a verified opening fill, independently of midpoints."""
+    for quote in books:
+        try:
+            started = instant(quote["started"])
+            received = instant(quote["observed"])
+            minutes = horizon(started, received, at)
+            if (received > now or minutes is None or minutes != quote["minutes"]
+                    or quote["market_ticker"] != row["market_ticker"]):
+                continue
+            move = adverse_bound(row["direction"], row["yes_price"], quote["bid"], quote["ask"])
+            if move is not None:
+                yield received, minutes, number(move)
+        except (TypeError, ValueError, OverflowError, InvalidOperation):
+            continue
+
+
+def reconstruct(ticker, rows, entries, settlement, now, books):
     trades = []
     seen = set()
     filled = defaultdict(Decimal)
@@ -157,8 +175,11 @@ def reconstruct(ticker, rows, entries, settlement, now):
             kind = "entry"
         else:
             raise ValueError("Unverified maker entry")
+        quotes = ()
+        if kind == "entry" and not r["is_taker"]:
+            quotes = tuple(one_sided_quotes(r, at, now, books.get(r["fill_id"], ())))
         previous = Leg(at, qty if bid else -qty, price, fee, r["station_icao"] or "?",
-                       kind, *marks(r, at, now))
+                       kind, *marks(r, at, now), quotes)
         if not trades or trades[-1].closed:
             trades.append(Trade(ticker))
         trades[-1].apply(previous)
@@ -183,6 +204,10 @@ def snapshot(path, env, now=None):
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         entries = opening_fills(db, env)
+        books = defaultdict(list)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maker_loss_bounds'").fetchone():
+            for quote in db.execute("SELECT * FROM maker_loss_bounds WHERE trading_env=?", (env,)):
+                books[quote["fill_id"]].append(quote)
         groups = defaultdict(list)
         for row in db.execute(FILLS, (env,)):
             groups[row["market_ticker"]].append(row)
@@ -194,7 +219,7 @@ def snapshot(path, env, now=None):
     trades = []
     for ticker, rows in groups.items():
         try:
-            trades.extend(reconstruct(ticker, rows, entries, paid.get(ticker), now))
+            trades.extend(reconstruct(ticker, rows, entries, paid.get(ticker), now, books))
         except (TypeError, ValueError, InvalidOperation):
             excluded += 1
     return sorted(trades, key=lambda t: t.entries[0].at), excluded
@@ -278,6 +303,22 @@ def report(trades, excluded, since, now, env):
             lines.append(f"| {name} | {window} | {len(moves)}/{len(baskets)} | "
                          f"{sum(v>0 for v in moves)} | {sum(v<0 for v in moves)} | "
                          f"{cash(total)} | {cash(robust)} |")
+    quotes = [(received, period, t.ticker, leg, delta) for t in prior + current
+              for leg in t.entries for received, period, delta in leg.one_sided]
+    if quotes:
+        lines += [
+            "\n## One-sided books after maker entries\n",
+            "A missing bid leaves only the ask to value a long. A missing ask leaves only the bid "
+            "to value a short. Each row shows the adverse move at that quote for the original fill "
+            "quantity, before fees. These estimates are separate from midpoint moves and realized "
+            "results. They do not imply an executable exit. Windows can overlap across fills.\n",
+            "| Received UTC | Market | Fill UTC | Missing | Window | Qty | Move at quote ($) |",
+            "|---|---|---|---|---:|---:|---:|",
+        ]
+        for received, period, ticker, leg, delta in sorted(quotes, key=lambda item: item[0], reverse=True):
+            missing = "bid" if leg.amount > 0 else "ask"
+            lines.append(f"| {received:%m-%d %H:%M:%S} | {ticker} | {leg.at:%m-%d %H:%M:%S} | "
+                         f"{missing} | {period}m | {abs(leg.amount):f} | {cash(abs(leg.amount)*delta)} |")
     lines += [
         "\n## Trade details\n",
         "Times are UTC. Prices use YES cents. Entry and exit moves are signed dollar changes "
