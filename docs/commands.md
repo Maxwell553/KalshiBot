@@ -28,6 +28,15 @@ The general form is `python -m kalshi_weather [--env-file PATH] COMMAND [OPTIONS
 | `prod-readiness`, `live-smoke-test` | Inspect the configured environment and exchange connectivity |
 | `cost-pilot --verify-account` | Read the dedicated production account using authenticated GET requests |
 
+### Ensemble forecast recovery
+
+The collector skips ensemble downloads without model run metadata and rejects
+batches with a mismatched station count. After a rate limit with a server delay
+over 30 and up to 65 seconds, it may wait once per pass and recheck the
+model run. Longer or repeated delays defer work. Subsequent collector cycles
+recheck unfinished models after cooldown, fetching only missing stations for
+the current run. This does not trigger extra high-resolution or MOS passes.
+
 ### Optional observation and request coordination
 
 These settings default to false. None changes the strategy, order sizes, risk caps or venue selection. Existing processes read settings at launch. These switches do not authorize restarting, trading or scaling.

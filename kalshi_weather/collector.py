@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import logging
 import re
@@ -11,7 +12,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from kalshi_weather.read_budget import ReadBudget
+import httpx
+
+from kalshi_weather.read_budget import ReadBudget, retry_delay
 from kalshi_weather.config import BotSettings
 from kalshi_weather.observation_worker import observation_worker
 from kalshi_weather.kalshi_public import KalshiPublicClient, parse_float
@@ -97,6 +100,8 @@ class Stage1Collector:
         self.nws = NWSClient(user_agent=settings.nws_user_agent, budget=budget)
         self.open_meteo = OpenMeteoEnsembleClient(budget=budget)
         self._stop_requested = False
+        self._ensemble_pending: set[str] = set()
+        self._ensemble_due = 0.0
 
     def close(self) -> None:
         self.kalshi.close()
@@ -387,6 +392,7 @@ class Stage1Collector:
         *,
         forecast_days: int = 4,
         batch_size: int = 8,
+        retry_only: bool = False,
     ) -> int:
         """Fetch Open-Meteo ensemble runs for configured models, skipping already-stored runs."""
         stations = [
@@ -398,14 +404,23 @@ class Stage1Collector:
             return 0
 
         runs_inserted = 0
-        for model_id in self.settings.open_meteo_models:
+        queue = deque(m for m in self.settings.open_meteo_models
+                      if not retry_only or m in self._ensemble_pending)
+        waited = False
+        while queue and not self._stop_requested:
+            if self._ensemble_due > time.monotonic():
+                self._ensemble_pending.update(queue)
+                break
+            model_id = queue.popleft()
+            self._ensemble_pending.discard(model_id)
             meta = self.open_meteo.get_model_meta(model_id)
-            init_time_utc = (
-                meta.init_time_utc
-                if meta
-                else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:00:00Z")
-            )
-            avail_time_utc = meta.availability_time_utc if meta else None
+            if meta is None:
+                # A wall-clock guess can mislabel an old forecast as a new run.
+                self._ensemble_pending.add(model_id)
+                logger.warning("Deferring %s until model metadata is available", model_id)
+                continue
+            init_time_utc = meta.init_time_utc
+            avail_time_utc = meta.availability_time_utc
 
             # Only fetch stations that do not yet have this exact model run stored
             pending = [
@@ -435,9 +450,28 @@ class Stage1Collector:
                         forecast_days=forecast_days,
                     )
                 except Exception as exc:
-                    logger.error(
-                        "Open-Meteo batch fetch failed for %s: %s", model_id, exc
-                    )
+                    self._ensemble_pending.add(model_id)
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                        # Short retries already belong to the HTTP client. A longer
+                        # provider delay can exceed its cap and drop a whole batch.
+                        delay = retry_delay(exc.response.headers, 0.)
+                        self._ensemble_due = time.monotonic() + delay
+                        logger.warning("Ensemble quota for %s, deferring unfinished batches (%.1fs)",
+                                       model_id, delay)
+                        if not waited and 30 < delay <= 65:
+                            waited = True
+                            while not self._stop_requested:
+                                remaining = self._ensemble_due - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                time.sleep(min(1., remaining))
+                            # Recheck run identity and discard already stored stations.
+                            queue.appendleft(model_id)
+                        else:
+                            self._ensemble_pending.update(queue)
+                            queue.clear()
+                        break
+                    logger.error("Open-Meteo batch fetch failed for %s (%s)", model_id, type(exc).__name__)
                     continue
 
                 for st, payload in pairs:
@@ -463,6 +497,9 @@ class Stage1Collector:
                         hourly_payload=hourly,
                         daily_summaries=summaries,
                     )
+
+        if retry_only or self._stop_requested:
+            return runs_inserted
 
         # Also collect hourly high-res CONUS models (NOAA NBM 2.5km + HRRR 3km) in 1 batched call
         conus = [
@@ -702,6 +739,8 @@ class Stage1Collector:
                 stats.nws_forecasts_logged = self.collect_nws_forecasts()
                 stats.open_meteo_runs_logged = self.collect_open_meteo_ensembles()
                 stats.open_meteo_runs_logged += self.collect_mos_forecasts()
+            elif self._ensemble_pending and time.monotonic() >= self._ensemble_due:
+                stats.open_meteo_runs_logged = self.collect_open_meteo_ensembles(retry_only=True)
 
             if collect_observations:
                 n_obs, n_cli = self.collect_observations()

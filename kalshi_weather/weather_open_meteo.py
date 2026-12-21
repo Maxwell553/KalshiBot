@@ -237,12 +237,8 @@ class OpenMeteoEnsembleClient:
         # Open-Meteo returns a single dict for 1 coordinate, or a list of dicts for >1
         results_list = payload if isinstance(payload, list) else [payload]
         if len(results_list) != len(stations):
-            logger.warning(
-                "Open-Meteo batch size mismatch for %s: sent %d stations, got %d payloads",
-                model_id,
-                len(stations),
-                len(results_list),
-            )
+            # A missing middle item shifts every later station association.
+            raise ValueError(f"Incomplete ensemble response for {model_id}")
         return list(zip(stations, results_list))
 
     def fetch_highres_conus_batch(
