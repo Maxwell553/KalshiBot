@@ -157,7 +157,8 @@ def test_station_latency_budget_is_temporary_without_more_requests(monkeypatch, 
     assert seen == expected
 
 
-def test_hourly_slowdown_keeps_batch_size_backoff_and_elapsed_limits(monkeypatch):
+@pytest.mark.parametrize("offset", [0, 1800])
+def test_slow_windows_keep_batch_size_backoff_and_elapsed_limits(monkeypatch, offset):
     clock = SimpleNamespace(wall=3599, elapsed=100.)
     monkeypatch.setattr(worker, "time", SimpleNamespace(
         monotonic=lambda: clock.elapsed, time=lambda: clock.wall))
@@ -172,39 +173,43 @@ def test_hourly_slowdown_keeps_batch_size_backoff_and_elapsed_limits(monkeypatch
     samples = []
 
     def earlier(*_):
-        if clock.wall == 7201:
+        if clock.wall == 7201 + offset:
             clock.elapsed += 20
 
     def fetch(batch, **kw):
         assert len(set(batch)) == len(batch) == 8
         assert kw["max_workers"] == 4 and kw["max_retries"] == 0
-        samples.append((clock.wall, kw["timeout_seconds"]))
-        if clock.wall == 10800:
+        samples.append((clock.wall - offset, kw["timeout_seconds"]))
+        if clock.wall == 10800 + offset:
             kw["failures_out"][batch[0]] = "HTTP 429"
         return []
 
     monkeypatch.setattr(refresh.gateway, "refresh", earlier)
     monkeypatch.setattr(worker, "fetch_live_nws_5min_observations", fetch)
     for wall in [3599, 3600, 3719, 3720, 7201, 10800, 10860, 10920]:
-        clock.wall = wall
+        clock.wall = wall + offset
         clock.elapsed += 60
         refresh.once(store, settings, threading.Event())
     assert samples == [(3599, 5), (3600, 10), (3719, 10), (3720, 5),
                        (7201, 5), (10800, 10), (10920, 5)]
 
 
-@pytest.mark.parametrize("duration, failures, earlier, expected", [
-    (10, [], 0, [10, 10, 5, 5]),
-    (15, ["ReadTimeout"], 0, [10, 10, 5, 5]),
-    (4.99, [], 0, [10, 5, 5, 5]),
-    (5, [], 20, [10, 5, 5, 5]),
-    (10, ["HTTP 429"], 0, [10, 5]),
-    (10, ["ReadTimeout"] * 4, 0, [10, 10, 10, 10]),
+@pytest.mark.parametrize("duration, failures, earlier, hourly, half_hour", [
+    (10, [], 0, [10, 10, 5, 5], [10, 5, 5, 5]),
+    (15, ["ReadTimeout"], 0, [10, 10, 5, 5], [10, 5, 5, 5]),
+    (4.99, [], 0, [10, 5, 5, 5], [10, 5, 5, 5]),
+    (5, [], 20, [10, 5, 5, 5], [10, 5, 5, 5]),
+    (10, ["HTTP 429"], 0, [10, 5], [10, 5]),
+    (10, ["ReadTimeout"] * 4, 0, [10, 10, 10, 10], [10, 10, 10, 10]),
 ])
-def test_slow_hourly_batch_carries_one_poll_only(monkeypatch, duration, failures, earlier, expected):
+@pytest.mark.parametrize("offset", [0, 1800])
+def test_only_slow_hourly_batch_carries_one_extra_poll(
+    monkeypatch, duration, failures, earlier, hourly, half_hour, offset,
+):
+    expected = half_hour if offset else hourly
     clock = SimpleNamespace(now=73.)
     monkeypatch.setattr(worker, "time", SimpleNamespace(
-        monotonic=lambda: clock.now, time=lambda: clock.now))
+        monotonic=lambda: clock.now, time=lambda: clock.now + offset))
     refresh = worker.Refresh()
     refresh.cache_due = float("inf")
     store = Mock()

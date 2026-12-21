@@ -138,10 +138,11 @@ class Refresh:
         failures = {}
         # Give slow station responses two waves of up to 10s when earlier
         # feeds left room in this minute. Never add requests or retry a 429.
-        # At the hourly update NWS often stalls on the first batch itself.
-        # UTC selects the expected latency window. Elapsed limits stay monotonic.
-        hourly = time.time() % 3600 < 120
-        slow = hourly or now < self.slow_nws_until
+        # NWS latency spikes recur at both :00 and :30, especially at :31.
+        # UTC selects the expected windows. Elapsed limits stay monotonic.
+        second = time.time() % 3600
+        hourly = second < 120
+        slow = hourly or 1800 <= second < 1920 or now < self.slow_nws_until
         timeout = 10 if slow and now - started < 20 else 5
         rows = fetch_live_nws_5min_observations(
             batch, limit=12, timeout_seconds=timeout, max_workers=4, max_retries=0,
