@@ -2706,6 +2706,56 @@ class DemoTrader:
         """True when a resting close covers at least 1 fewer contract than the live position."""
         return (abs(float(position_qty)) - float(covered_qty)) >= 1.0 - 1e-9
 
+    @classmethod
+    def _largest_preemptible_order(cls, active_resting, pos_qty_by_ticker):
+        """Use the same single opener for the room projection and actual preemption."""
+        def eligible(order):
+            ticker = str(order.get("ticker") or order.get("market_ticker") or "")
+            return order.get("order_id") and not cls._resting_exit(
+                order, pos_qty_by_ticker.get(ticker, 0.0)
+            )
+
+        return max(filter(eligible, active_resting), key=resting_principal, default=None)
+
+    @staticmethod
+    def _passive_contracts_that_fit(room: float, cost: float) -> int:
+        """Use the same dollar tolerance as the exposure checks at exact cent boundaries."""
+        if not math.isfinite(room) or not math.isfinite(cost) or room <= 0 or cost <= 0:
+            return 0
+        return math.floor((room + 1e-9) / max(cost, 0.01))
+
+    def _salvage_reprice_fits(
+        self, *, order, qty, target_yes, active_resting, pos_qty_by_ticker,
+        total_room, market_exposure, region_exposure, balance, hourly_orders_used,
+    ) -> bool:
+        """Project one replacement contract. No reservation is released by this check."""
+        safety = self.settings.safety
+        strategy = self.settings.strategy
+        if abs(qty) < 1 or hourly_orders_used >= max(int(safety.max_orders_per_hour * 0.55), 5):
+            return False
+        released = resting_principal(order)
+        cost = 1.0 - target_yes if qty > 0 else target_yes
+        local_room = min(
+            self._single_market_exit_room(
+                current_market_exposure=max(0.0, market_exposure - released),
+                max_single_market_exposure=safety.max_single_market_exposure_dollars,
+            ),
+            strategy.max_region_exposure_dollars - max(0.0, region_exposure - released),
+            balance - safety.min_cash_reserve_dollars,
+            strategy.max_dollars_per_trade,
+        )
+        if not self._passive_contracts_that_fit(local_room, cost):
+            return False
+        if self._passive_contracts_that_fit(total_room + released, cost):
+            return True
+        opener = self._largest_preemptible_order(
+            (row for row in active_resting if row.get("order_id") != order.get("order_id")),
+            pos_qty_by_ticker,
+        )
+        return opener is not None and self._passive_contracts_that_fit(
+            total_room + released + resting_principal(opener), cost
+        ) >= 1
+
     @staticmethod
     def _salvage_quote_is_behind_touch(
         qty: float,
@@ -3040,7 +3090,7 @@ class DemoTrader:
             return False
         if float(tp_rem_mkt) + 1e-9 < float(tp_cost_pc):
             return False
-        if float(tp_rem_reg) < float(tp_cost_pc) or float(tp_rem_cash) < float(tp_cost_pc):
+        if min(float(tp_rem_reg), float(tp_rem_cash)) + 1e-9 < float(tp_cost_pc):
             return False
         return True
 
@@ -4101,7 +4151,27 @@ class DemoTrader:
                             qty, ro_px, best_yes_bid, best_yes_ask
                         )
                     ):
-                        stale_or_bad = True
+                        # A one-cent improvement can cost more than the old close releases.
+                        # Defer only discretionary repricing of an otherwise valid sole exit.
+                        # Excess inventory, invalid prices and expiry still force cleanup.
+                        defer_reprice = (
+                            valid_tp and not exit_sent and len(existing_closes) == 1
+                            and self._resting_exit(ro, qty)
+                            and not self._closing_order_needs_deadman_refresh(ro, now)
+                            and 0.06 <= ro_px <= 0.94
+                            and (ro_px > target_tp_yes if qty > 0 else ro_px < target_tp_yes)
+                            and not self._salvage_reprice_fits(
+                                order=ro, qty=qty, target_yes=target_tp_yes,
+                                active_resting=active_resting, pos_qty_by_ticker=pos_qty_by_ticker,
+                                total_room=effective_max_exposure - total_exposure,
+                                market_exposure=exposure_by_ticker[tk],
+                                region_exposure=exposure_by_region[_ticker_region(tk)],
+                                balance=balance, hourly_orders_used=hourly_orders_used,
+                            )
+                        )
+                        if defer_reprice:
+                            logger.info("Retaining valid salvage close on %s until replacement fits", tk)
+                        stale_or_bad = not defer_reprice
                     if (
                         not stale_or_bad
                         and tp_mode == "PASSIVE-TP-RW"
@@ -4282,7 +4352,7 @@ class DemoTrader:
                     # Live DEN D1 24 YES already reserved $18.24, so a 24-lot salvage ask
                     # projected $26.16 and then failed after PHIL D1 16 @ 0.58 was canceled.
                     if tp_risk > tp_avail + 1e-9:
-                        fit_qty = int(tp_avail // max(tp_cost_pc, 0.01)) if tp_avail > 0.0 else 0
+                        fit_qty = self._passive_contracts_that_fit(tp_avail, tp_cost_pc)
                         if fit_qty >= 1 and self._passive_exit_worth_quoting(
                             tp_mode=tp_mode,
                             tp_qty=fit_qty,
@@ -4317,24 +4387,8 @@ class DemoTrader:
                         )
                         and active_resting
                     ):
-                        pos_qty_b = {
-                            str(p_b.get("ticker") or ""): (
-                                parse_float(p_b.get("position_fp") or p_b.get("position")) or 0.0
-                            )
-                            for p_b in positions
-                        }
-                        unfilled_open_b = [
-                            ro_b
-                            for ro_b in active_resting
-                            if ro_b.get("order_id")
-                            and not self._resting_exit(
-                                ro_b,
-                                pos_qty_b.get(str(ro_b.get("ticker") or ro_b.get("market_ticker") or ""), 0.0),
-                            )
-                        ]
-                        if unfilled_open_b:
-                            # Cancel the largest-collateral unfilled opening order first so 1 cancel frees enough room
-                            victim = max(unfilled_open_b, key=lambda o_b: resting_principal(o_b))
+                        victim = self._largest_preemptible_order(active_resting, pos_qty_by_ticker)
+                        if victim is not None:
                             v_oid = str(victim.get("order_id") or "")
                             v_tk = str(victim.get("ticker") or victim.get("market_ticker") or "")
                             try:
@@ -4394,7 +4448,7 @@ class DemoTrader:
 
                     # Resize passive exit cleanly if headroom fits a partial clip (e.g. position > max_dollars_per_trade)
                     if tp_risk > tp_avail + 1e-9:
-                        fit_qty = int(tp_avail // max(tp_cost_pc, 0.01)) if tp_avail > 0.0 else 0
+                        fit_qty = self._passive_contracts_that_fit(tp_avail, tp_cost_pc)
                         if fit_qty >= 1 and self._passive_exit_worth_quoting(
                             tp_mode=tp_mode,
                             tp_qty=fit_qty,

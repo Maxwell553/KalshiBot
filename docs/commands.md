@@ -78,6 +78,13 @@ history in place.
 
 ### Live execution health
 
+Before improving a passive salvage quote, the trader checks whether one replacement
+contract could fit after cancellation and any eligible single opener preemption.
+If capacity is insufficient, it keeps an otherwise valid sole closing quote and
+checks again next scan. Expiry and mandatory cancellations take priority. Actual
+replacement still requires confirmed cancellation, inventory refresh and all
+normal dispatch checks.
+
 When the overnight profile is **off**, full production live-informed alpha reduces
 maker entry size to 25% before rounding after severe losses. Existing recovery
 sizing still applies. It has no fixed 40¢ spread ceiling or extra order count
