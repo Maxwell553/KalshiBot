@@ -1164,8 +1164,9 @@ class DemoTrader:
                         expiry_counts = order_transitions.verified_expiry_counts(all_recent_orders)
                     break
                 except order_transitions.FillSnapshotMismatch as exc:
+                    membership = isinstance(exc, order_transitions.WorkingSetMismatch)
                     if (attempt or not getattr(self, "_full_strategy", False) or not wakeup
-                            or not wakeup.covers(exc.order_ids) or self._stop_requested
+                            or self._stop_requested or not wakeup.covers(exc.order_ids, working_set=membership)
                             or time.monotonic() - started[0] >= 25 or time.time() - started[1] >= 25):
                         raise
                     logger.warning("Pending fill while reading account (%s). "
@@ -4427,6 +4428,8 @@ class DemoTrader:
                                 },
                                 trading_env=self._trading_env,
                             )
+                            if self._fill_wakeup:
+                                self._fill_wakeup.note_cancel(roid)
                             logger.info(
                                 "Canceled stale passive exit %s on %s (side=%s px=%s rem=%.2f)",
                                 roid,
@@ -4591,6 +4594,8 @@ class DemoTrader:
                                     },
                                     trading_env=self._trading_env,
                                 )
+                                if self._fill_wakeup:
+                                    self._fill_wakeup.note_cancel(v_oid)
                                 logger.info(
                                     "Preempted unfilled opening order %s on %s to free headroom for %s on %s",
                                     v_oid,

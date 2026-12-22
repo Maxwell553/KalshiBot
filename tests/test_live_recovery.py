@@ -747,3 +747,90 @@ def test_expired_account_backoff_requires_clean_cycle_without_writes(tmp_path, m
     assert starts == [1000, 1085, 1185, 1365, 1545, 1725]
     t.demo_client.create_order.assert_not_called()
     t.demo_client.cancel_order.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["catches_up", "history_lag", "persistent", "no_fill", "gap_only",
+                                  "extra_order", "expired", "stop", "wrong_price", "missing_receipt"])
+def test_cancel_then_partial_fill_must_reread_entire_account(account, monkeypatch, case):
+    from kalshi_weather import demo_trader
+
+    trader, row, history, working = account
+    trader._full_strategy = True
+    trader._fill_wakeup = w = FillWakeup()
+    clock = Clock()
+    monkeypatch.setattr(demo_trader, "time", clock)
+    monkeypatch.setattr(fill_wakeup, "time", clock)
+    # A replaced quote and preempted opening disappeared on a different
+    # exchange read than the replacement quote's first partial fill.
+    stale = []
+    for oid in ("old", "preempted"):
+        closed = dict(row, order_id=oid, client_order_id="cid-" + oid)
+        trader.storage.upsert_demo_order(dict(
+            order_id=oid, client_order_id=closed["client_order_id"], market_ticker=row["ticker"],
+            side="ask", count=1, price=.20, fill_count=0, remaining_count=0,
+            status="canceled", created_at=row["created_time"]))
+        history.append(closed)
+        stale.append(dict(closed, status="resting", remaining_count_fp="1"))
+        w.note_cancel(oid)
+    assert not w.pending
+    if case == "gap_only":
+        w.event(dict(type="subscribed", msg=dict(sid=1, channel="fill")))
+    elif case != "no_fill":
+        w.notify(dict(order_id="o", trade_id="f"))
+    if case == "expired":
+        clock.now += 10
+    partial(trader, row)
+    row.update(status="resting", remaining_count_fp=".75", maker_fill_cost_dollars=".20")
+    working.append(dict(row))
+    terminal = history[:]
+    if case == "history_lag":
+        history[1:] = stale
+    else:
+        working.extend(stale)
+    if case == "extra_order":
+        working.append(dict(stale[0], order_id="unknown"))
+    sleeps = []
+
+    def wait(seconds):
+        sleeps.append(seconds)
+        assert w.pending and trader._account_session is None
+        assert order(trader) == ("resting", 0, 1)
+        assert not trader.storage.conn.execute("SELECT 1 FROM demo_fills").fetchall()
+        if case == "stop":
+            trader._stop_requested = True
+        if case != "persistent":
+            history[:] = terminal
+            working[:] = [dict(row)]
+        if case == "wrong_price":
+            row["yes_price_dollars"] = ".19"
+            working[:] = [dict(row)]
+        if case == "missing_receipt":
+            trader.demo_client.get_fills.return_value = []
+
+    clock.sleep = wait
+    trader._reconcile_account()
+    ok = case in ("catches_up", "history_lag")
+    reread = ok or case in ("persistent", "wrong_price", "missing_receipt")
+    assert sleeps == ([.5] if reread or case == "stop" else [])
+    client = trader.demo_client
+    for read in (client.is_trading_active, client.get_balance, client.get_positions,
+                 client.get_fills, client.get_settlements):
+        assert read.call_count == 1 + int(reread)
+    assert client.list_orders.call_count == 2 * (1 + int(reread))
+    assert trader._last_reconciliation_ok == ok
+    assert order(trader) == (("resting", .25, .75) if ok else ("resting", 0, 1))
+    assert trader.storage.conn.execute("SELECT COUNT(*) FROM demo_fills").fetchone()[0] == int(ok)
+    assert w.pending == (not ok and case != "no_fill")
+    client.create_order.assert_not_called()
+    client.cancel_order.assert_not_called()
+
+
+def test_cancellation_hint_only_covers_working_membership_until_confirmation():
+    w = FillWakeup()
+    w.note_cancel("old")
+    w.notify(dict(order_id="new", trade_id="f"))
+    assert w.covers({"old", "new"}, working_set=True)
+    assert not w.covers({"old"})
+    w.confirm(w.begin(), [dict(order_id="new", trade_id="f")])
+    w.notify(dict(order_id="next", trade_id="g"))
+    assert not w.covers({"old"}, working_set=True)

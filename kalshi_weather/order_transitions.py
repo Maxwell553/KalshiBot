@@ -18,6 +18,10 @@ class FillSnapshotMismatch(UncertainOrder):
         self.order_ids = frozenset(order_ids)
 
 
+class WorkingSetMismatch(FillSnapshotMismatch):
+    """The two exchange reads disagree on which orders are resting."""
+
+
 def require(ok, reason):
     if not ok:
         raise UncertainOrder(reason)
@@ -137,7 +141,7 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
     remote, active = keyed(orders, "order_id"), keyed(working, "order_id")
     different = active.keys() ^ {k for k, v in remote.items() if v["status"] == "resting"}
     if different:
-        raise FillSnapshotMismatch(different)
+        raise WorkingSetMismatch(different)
     paid = keyed(settlements, "ticker")
     settled_before = keyed(db.execute(
         "SELECT * FROM demo_settlements WHERE trading_env=?", (env,)), "market_ticker")

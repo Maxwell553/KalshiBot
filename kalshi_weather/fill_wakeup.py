@@ -18,6 +18,7 @@ class FillWakeup:
         self._lock = threading.Lock()
         self._pending = set()
         self._seen = set()
+        self._recent_cancels: dict[str, float] = {}
         self._gap = 0
         self._checked = 0
         self._sid = None
@@ -30,10 +31,23 @@ class FillWakeup:
         with self._lock:
             return self._gap != self._checked or bool(self._pending)
 
-    def covers(self, order_ids):
-        """A pending hint may justify a fresh read, never an account update."""
+    def note_cancel(self, order_id: str):
+        """Remember a checked cancellation only for detecting torn working lists."""
         with self._lock:
-            return bool(order_ids) and order_ids <= {oid for oid, _ in self._pending}
+            now = time.monotonic()
+            self._recent_cancels = {k: t for k, t in self._recent_cancels.items() if now - t < 10}
+            self._recent_cancels[order_id] = now
+
+    def covers(self, order_ids, *, working_set=False):
+        """Allow one full reread. A cancellation alone never triggers or confirms a fill."""
+        with self._lock:
+            if not self._pending or not order_ids:
+                return False
+            covered = {oid for oid, _ in self._pending}
+            if working_set:
+                now = time.monotonic()
+                covered.update(k for k, t in self._recent_cancels.items() if 0 <= now - t < 10)
+            return order_ids <= covered
 
     def begin(self):
         with self._lock:
@@ -46,6 +60,7 @@ class FillWakeup:
         with self._lock:
             self._seen = keys
             self._pending.difference_update(keys)
+            self._recent_cancels.clear()
             self._checked = token
 
     def notify(self, row):
