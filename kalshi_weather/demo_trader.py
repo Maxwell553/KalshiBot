@@ -2463,6 +2463,18 @@ class DemoTrader:
         return best_yes_bid is None or target_tp_yes >= round(best_yes_bid - max_distance, 2) - 1e-9
 
     @staticmethod
+    def _maker_size_reason(reason: str, *, proposed: int, after_feedback: int, final: int) -> str:
+        """Keep proposal economics distinct from the final order quantity."""
+        if final == proposed:
+            return reason
+        steps = []
+        if after_feedback != proposed:
+            steps.append(f"feedback reduced {proposed} to {after_feedback}")
+        if final != after_feedback:
+            steps.append(f"budget reduced {after_feedback} to {final}")
+        return f"Final size {final} ({', '.join(steps)}). Original proposal was {reason}"
+
+    @staticmethod
     def _resize_maker_for_budget(
         eff_contracts: int,
         cost_pc: float,
@@ -5730,6 +5742,7 @@ class DemoTrader:
                         p.net_ev_per_contract,
                     )
 
+            after_feedback_contracts = eff_contracts
             if not p.is_maker and not self.dry_run:
                 # Only query L2 orderbook if we have hourly order slots AND enough cash/exposure for >=1 contract
                 min_1ct_cost = (eff_limit if p.side == "bid" else max(1.0 - eff_limit, 0.01)) + 0.02
@@ -5853,6 +5866,10 @@ class DemoTrader:
             order_id: str | None = None
             final_action = p.action
             final_reason = p.reason
+            if p.is_maker and not mirror:
+                final_reason = self._maker_size_reason(
+                    p.reason, proposed=p.contracts, after_feedback=after_feedback_contracts, final=eff_contracts,
+                )
             expiry = None
             mirror_inputs = None
             if mirror:
@@ -6164,6 +6181,8 @@ class DemoTrader:
                 )
             else:
                 meta = dict(decision_meta_by_ticker.get(p.market_ticker) or {})
+                if p.is_maker:
+                    meta["after_feedback_contracts"] = after_feedback_contracts
                 meta.update(
                     {
                         "proposed_contracts": p.contracts,

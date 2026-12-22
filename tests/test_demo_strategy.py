@@ -1404,6 +1404,22 @@ def test_passive_tp_rw_floor_exceeds_both_physical_and_shrunk_models() -> None:
     assert target_tp_yes < 0.48
 
 
+@pytest.mark.parametrize("feedback, final, steps", [
+    (10, 10, ""),
+    (10, 7, "budget reduced 10 to 7"),
+    (4, 4, "feedback reduced 10 to 4"),
+    (4, 1, "feedback reduced 10 to 4, budget reduced 4 to 1"),
+])
+def test_maker_reason_distinguishes_proposal_from_final_size(feedback, final, steps):
+    from kalshi_weather.demo_trader import DemoTrader
+
+    proposal = "ALPHA TEST BID 10x @ $0.51 (fair=0.600, ev=$0.090)"
+    reason = DemoTrader._maker_size_reason(
+        proposal, proposed=10, after_feedback=feedback, final=final,
+    )
+    assert reason == (f"Final size {final} ({steps}). Original proposal was {proposal}" if steps else proposal)
+
+
 def test_passive_maker_resizes_to_remaining_budget_instead_of_skipping() -> None:
     """When a passive maker proposes more collateral than remaining total/cash budget,
     it must cleanly size down to floor(avail_budget / cost_per_contract) instead of stranding cash."""
