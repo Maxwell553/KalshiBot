@@ -141,3 +141,76 @@ def test_large_in_band_salvage_move_checks_capacity_first(trader, qty, price, ta
 def test_other_exit_price_checks_are_preserved(trader, mode, qty, price, target, bid, ask, expected):
     assert trader._passive_exit_price_action(
         mode=mode, qty=qty, price=price, target=target, bid=bid, ask=ask) == expected
+
+
+@pytest.fixture
+def live_book(trader):
+    from unittest.mock import Mock
+    from kalshi_weather.kalshi_public import KalshiPublicClient
+
+    trader._full_strategy = True
+    trader.settings.strategy.enable_live_informed_alpha = True
+    trader.demo_public = KalshiPublicClient(http_client=Mock())
+    trader.demo_client = Mock()
+    trader._account_session = trader.demo_client.trading_session
+    trader._last_reconciliation_ok = True
+    trader._stop_requested = trader._transport_failure = False
+    trader._fill_wakeup = SimpleNamespace(pending=False)
+    import time
+    trader._account_started = (time.monotonic(), time.time())
+    return trader.demo_public._http.get_json
+
+
+@pytest.mark.parametrize("side,price,opposite", [("ask", .58, "yes_dollars"), ("bid", .42, "no_dollars")])
+@pytest.mark.parametrize("level,ok", [(".57", True), (".58", False), (".59", False),
+                                      ("NaN", False), ("0", False)])
+def test_salvage_preflight_uses_fresh_opposite_top_before_optional_cancel(
+    trader, live_book, side, price, opposite, level, ok,
+):
+    import time
+
+    live_book.return_value = {"orderbook_fp": {opposite: [[level, "1"]]}}
+    before = time.monotonic()
+    assert trader._salvage_book_clear("TEST", side, price) is ok
+    live_book.assert_called_once()
+    assert before < live_book.call_args.kwargs["deadline"] <= time.monotonic() + 2
+    assert live_book.call_args.kwargs["params"] == {"depth": 1}
+    trader.demo_client.cancel_order.assert_not_called()
+    trader.demo_client.create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "transport", "missing", "fill", "stop", "expired", "session"])
+def test_salvage_preflight_defers_on_failed_read_or_race(trader, live_book, failure):
+    import httpx
+
+    def get(*args, **kwargs):
+        if failure == "timeout":
+            raise TimeoutError()
+        if failure == "transport":
+            raise httpx.ReadTimeout("late")
+        if failure == "missing":
+            return {}
+        if failure == "fill":
+            trader._fill_wakeup.pending = True
+        if failure == "stop":
+            trader._stop_requested = True
+        if failure == "expired":
+            trader._account_started = (0., 0.)
+        if failure == "session":
+            trader.demo_client.trading_session = object()
+        return {"orderbook_fp": {"yes_dollars": [[".57", "2"]]}}
+
+    live_book.side_effect = get
+    assert not trader._salvage_book_clear("TEST", "ask", .58)
+    live_book.assert_called_once()
+    trader.demo_client.cancel_order.assert_not_called()
+    trader.demo_client.create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("mode,ok", [("demo", True), ("disabled", True), ("pending", False)])
+def test_no_extra_book_request_outside_live_reprice_or_during_fill(trader, live_book, mode, ok):
+    trader._full_strategy = mode != "demo"
+    trader.settings.strategy.enable_live_informed_alpha = mode != "disabled"
+    trader._fill_wakeup.pending = mode == "pending"
+    assert trader._salvage_book_clear("TEST", "ask", .58) is ok
+    live_book.assert_not_called()

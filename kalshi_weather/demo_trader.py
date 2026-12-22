@@ -2906,6 +2906,28 @@ class DemoTrader:
             return "cancel"
         return "keep"
 
+    def _salvage_book_clear(self, ticker: str, side: str, target: float) -> bool:
+        """Before an optional cancel, check the replacement can still rest.
+
+        This short, paced GET never replaces the independent check before POST.
+        It cannot authorize a write, change the price or release collateral.
+        """
+        if not getattr(self, "_full_strategy", False) or not self.settings.strategy.enable_live_informed_alpha:
+            return True
+        if not self._pricing_account_ready():
+            return False
+        deadline = time.monotonic() + 2.
+        try:
+            crossed = self.demo_public.maker_would_cross(ticker, side, target, deadline=deadline)
+        except (httpx.HTTPError, ValueError, TimeoutError) as exc:
+            logger.info("Deferring optional salvage cancel on %s after book read failed (%s)",
+                        ticker, type(exc).__name__)
+            return False
+        if crossed is not False or time.monotonic() >= deadline:
+            logger.info("Deferring optional salvage cancel on %s after book moved or timed out", ticker)
+            return False
+        return self._pricing_account_ready()
+
     def _salvage_reprice_fits(
         self, *, order, qty, target_yes, active_resting, pos_qty_by_ticker,
         total_room, market_exposure, region_exposure, balance, hourly_orders_used,
@@ -4372,13 +4394,16 @@ class DemoTrader:
                     if price_action == "check_capacity":
                         # Defer only discretionary repricing of an otherwise valid sole exit.
                         # Excess inventory, invalid prices and expiry still force cleanup.
-                        defer_reprice = (
+                        discretionary = (
                             valid_tp and not exit_sent and len(existing_closes) == 1
                             and self._resting_exit(ro, qty)
                             and not self._closing_order_needs_deadman_refresh(ro, now)
                             and 0.06 <= ro_px <= 0.94
                             and (ro_px > target_tp_yes if qty > 0 else ro_px < target_tp_yes)
-                            and not self._salvage_reprice_fits(
+                        )
+                        stale_or_bad = True
+                        if discretionary:
+                            fits = self._salvage_reprice_fits(
                                 order=ro, qty=qty, target_yes=target_tp_yes,
                                 active_resting=active_resting, pos_qty_by_ticker=pos_qty_by_ticker,
                                 total_room=effective_max_exposure - total_exposure,
@@ -4386,10 +4411,11 @@ class DemoTrader:
                                 region_exposure=exposure_by_region[_ticker_region(tk)],
                                 balance=balance, hourly_orders_used=hourly_orders_used,
                             )
-                        )
-                        if defer_reprice:
-                            logger.info("Retaining valid salvage close on %s until replacement fits", tk)
-                        stale_or_bad = not defer_reprice
+                            if not fits:
+                                logger.info("Retaining valid salvage close on %s until replacement fits", tk)
+                                stale_or_bad = False
+                            elif not self._salvage_book_clear(tk, tp_side, target_tp_yes):
+                                continue
                     if (
                         not stale_or_bad
                         and tp_mode == "PASSIVE-TP-RW"
@@ -4617,6 +4643,10 @@ class DemoTrader:
                             # A passive close needs an opening-session check. Do
                             # not sacrifice a working quote if it already expired.
                             if getattr(self, "_full_strategy", False) and self._snapshot_too_old():
+                                continue
+                            if tp_mode == "PASSIVE-SALVAGE" and not self._salvage_book_clear(
+                                tk, tp_side, target_tp_yes
+                            ):
                                 continue
                             v_oid = str(victim.get("order_id") or "")
                             v_tk = str(victim.get("ticker") or victim.get("market_ticker") or "")
