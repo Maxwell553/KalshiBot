@@ -2,6 +2,19 @@
 
 [Documentation](README.md) · [Cost pilot](cost-pilot.md) · [Audit code](../research/cancellation_history.py)
 
+## Settlements during an account read
+
+The full trader fetches cash and positions before settlements. If a new settlement
+is timestamped during that read, cash may predate the payout even if inventory
+already shows zero. With fill synchronization active the trader validates the
+payout, costs, fees, orders and fills. Only zero or the exact pre-settlement
+quantity can qualify for a fresh read.
+
+The trader discards the snapshot before writing to the ledger. It shares one
+retry with fill reconciliation and repeats all account reads. The settlement
+must still be present and unchanged, and the second snapshot must reconcile
+normally. A persistent discrepancy pauses order actions.
+
 ## Production cancellations missing from both history tiers
 
 Reconciliation reads live orders and requests archived orders if an expected receipt

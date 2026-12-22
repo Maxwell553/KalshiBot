@@ -18,6 +18,14 @@ class FillSnapshotMismatch(UncertainOrder):
         self.order_ids = frozenset(order_ids)
 
 
+class SettlementSnapshotMismatch(UncertainOrder):
+    """A newly verified settlement occurred after the account read started."""
+
+    def __init__(self, receipts):
+        super().__init__("Settlement during account read")
+        self.receipts = receipts
+
+
 class WorkingSetMismatch(FillSnapshotMismatch):
     """The two exchange reads disagree on which orders are resting."""
 
@@ -131,7 +139,7 @@ def economics(row, fills, now):
             require(number(row[fee]) == fees[kind], "Order fee differs from fill receipts")
 
 
-def verify(db, env, orders, working, fills, positions, settlements, *, now=None):
+def verify(db, env, orders, working, fills, positions, settlements, *, now=None, snapshot_started=None):
     """Account-wide conservation plus identity checks for orders carrying or releasing risk."""
     now = now or datetime.now(timezone.utc)
     local = keyed(db.execute("SELECT * FROM demo_orders WHERE trading_env=?", (env,)), "order_id")
@@ -182,6 +190,7 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
         counts[tk,side] += n
         costs[tk,side] += n*px
         fees[tk] += number(f["fee_cost"])
+    overlapping = {}
     for tk in net.keys() | actual.keys():
         if tk in paid:
             p = paid[tk]
@@ -194,7 +203,14 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
                     "Settlement does not cover recorded fills")
         expected = D(0) if tk in paid else net[tk]
         reported = number(actual[tk]["position_fp"], signed=True) if tk in actual else D(0)
-        if reported != expected:
+        if (snapshot_started is not None and tk in paid and tk not in settled_before
+                and timestamp(paid[tk]["settled_time"]).timestamp() >= snapshot_started):
+            # Balance is fetched first. Even a zero position can be paired
+            # with pre-settlement cash. Check every other invariant before
+            # requesting a fresh sample, including the rest of the portfolio.
+            require(reported in (D(0), net[tk]), "Position and fill history disagree")
+            overlapping[tk] = dict(paid[tk])
+        elif reported != expected:
             # Inventory is read before receipts. Only a delta explained exactly
             # by new receipts on this ticker can justify another complete read.
             new = [f for fid, f in received.items() if fid not in known and f["ticker"] == tk]
@@ -270,6 +286,8 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None)
         economics(row, receipts, now)
     if partial_changes:
         raise FillSnapshotMismatch(partial_changes)
+    if overlapping:
+        raise SettlementSnapshotMismatch(overlapping)
 
 
 def verified_expiry_counts(verified_orders):
@@ -294,7 +312,7 @@ def verified_expiry_counts(verified_orders):
     return result
 
 
-def check_account(client, db, env, working, fills, positions, settlements):
+def check_account(client, db, env, working, fills, positions, settlements, *, snapshot_started=None):
     required = {r[0] for r in db.execute("""SELECT order_id FROM demo_orders WHERE trading_env=?
                AND (status='resting' OR fill_count>0)""", (env,))}
     required.update(f["order_id"] for f in fills)
@@ -313,7 +331,8 @@ def check_account(client, db, env, working, fills, positions, settlements):
             require(missing.isdisjoint(r["order_id"] for r in [*working, *fills]),
                     "Missing active or filled order history")
             prior = prior_empty_cancellations(db, missing)
-    verify(db, env, [*rows, *prior], working, fills, positions, settlements)
+    verify(db, env, [*rows, *prior], working, fills, positions, settlements,
+           snapshot_started=snapshot_started)
     # Only the current exchange responses may be observed again or confirm a new order.
     if env == "demo":
         demo_cancellations.observe(db, rows)

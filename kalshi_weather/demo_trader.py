@@ -1141,9 +1141,10 @@ class DemoTrader:
             waiting = order_transitions.awaiting_account(self.storage.conn, self._trading_env)
             recovering = any(not i["post_only"] for i in
                              self.storage.get_pending_order_intents(trading_env=self._trading_env))
-            # The working list and history are separate GETs. During a known
-            # fill they can straddle the transition. Discard the entire sample
-            # before any writes, retaining the original stream and cash fences.
+            # Separate GETs may straddle a known fill or settlement. One
+            # shared retry, before writes, retains the stream and cash fences.
+            can_refresh = bool(getattr(self, "_full_strategy", False) and wakeup)
+            required_settlements = {}
             for attempt in range(2):
                 session, started, bal, positions, resting_orders, fills_raw, settlements_raw = self._read_account_snapshot()
                 if not all(isinstance(rows, list) for rows in
@@ -1156,20 +1157,31 @@ class DemoTrader:
                 all_recent_orders = self._validate_account_rows(positions, resting_orders, fills_raw, settlements_raw)
                 if all_recent_orders is not None:
                     break
+                if required_settlements:
+                    current = {r["ticker"]: r for r in settlements_raw}
+                    if any(current.get(tk) != receipt for tk, receipt in required_settlements.items()):
+                        raise RuntimeError("Settlement changed or disappeared on account reread")
                 try:
                     all_recent_orders = order_transitions.check_account(
                         self.demo_client, self.storage.conn, self._trading_env,
-                        resting_orders, fills_raw, positions, settlements_raw)
+                        resting_orders, fills_raw, positions, settlements_raw,
+                        snapshot_started=started[1] if can_refresh else None)
                     if self._trading_env == "production":
                         expiry_counts = order_transitions.verified_expiry_counts(all_recent_orders)
                     break
-                except order_transitions.FillSnapshotMismatch as exc:
-                    membership = isinstance(exc, order_transitions.WorkingSetMismatch)
-                    if (attempt or not getattr(self, "_full_strategy", False) or not wakeup
-                            or self._stop_requested or not wakeup.covers(exc.order_ids, working_set=membership)
-                            or time.monotonic() - started[0] >= 25 or time.time() - started[1] >= 25):
+                except (order_transitions.FillSnapshotMismatch,
+                        order_transitions.SettlementSnapshotMismatch) as exc:
+                    if (attempt or not can_refresh or self._stop_requested
+                            or not 0 <= time.monotonic() - started[0] < 25
+                            or not 0 <= time.time() - started[1] < 25):
                         raise
-                    logger.warning("Pending fill while reading account (%s). "
+                    if isinstance(exc, order_transitions.SettlementSnapshotMismatch):
+                        required_settlements = exc.receipts
+                    else:
+                        membership = isinstance(exc, order_transitions.WorkingSetMismatch)
+                        if not wakeup.covers(exc.order_ids, working_set=membership):
+                            raise
+                    logger.warning("Account changed during read (%s). "
                                    "Discarding snapshot and repeating all account reads once.", exc)
                     time.sleep(.5)
                     if self._stop_requested:
