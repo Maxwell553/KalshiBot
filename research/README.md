@@ -16,6 +16,12 @@ Run research modules from the repository root. They are source-checkout tools an
 | How is the long full-universe public tape built? | [Long tape fetch](scale_alpha_long_tape.py), [long replay cache](scale_alpha_long_cache.py) |
 | Does guarded top-up stay significant across bankrolls? | [Guard curve](scale_alpha_guard_curve.py), [transition](scale_alpha_guard_transition.py), [neighborhood](scale_alpha_guard_neighborhood.py) |
 
+## Long tape replay
+
+Run `python -m research.scale_alpha_long_cache` from the repository root with a standalone research snapshot and the local public tape. The scaled-capacity studies read `data/research/live_alpha_long_cache.json`. They check the source files, snapshot and tape against the fingerprints saved at build time. Rebuild after any input changes. Older pickle caches lack pricing fingerprints and are left untouched.
+
+The cache keeps both the exchange settlement time (`settle_ts`) and the time the settlement first became available in the archive (`avail_ts`). The simulator uses the former for capital release when `use_settle_ts=True` and the latter when false. State the choice in each study. Archive ingestion delays can materially change how much capital is available for later entries.
+
 ## Recording a study
 
 Record the commit, configuration, observation window, receipt cutoff, sample exclusions and data fingerprint. Distinguish simulated fills from exchange fills. Include fees, timing and volume assumptions with any performance numbers. Keep raw results private under `data/` and publish only reviewed summaries.

@@ -7,14 +7,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import pickle
 import time
 from typing import Any
 
 from kalshi_weather.alpha_strategy import AlphaStrategyConfig, simulate_alpha_tape_portfolio
 from kalshi_weather.tape_backtest import STRESS_SCENARIOS
+from research.scale_alpha_long_cache import load_cache
 
-CACHE = Path("data/research/live_alpha_long_cache.pkl")
 OUT = Path("data/research/scale_alpha_guard_curve.json")
 BANKROLLS = (
     100, 250, 375, 500, 600, 750, 1000, 1500, 2000, 2500, 3500, 5000,
@@ -28,9 +27,7 @@ STRICT = {
 
 
 def _load():
-    with CACHE.open("rb") as fh:
-        payload = pickle.load(fh)
-    return payload["sweeps"], payload["days"], payload["tape"]
+    return load_cache()
 
 
 def _summ(result: dict[str, Any], bankroll: float) -> dict[str, Any]:
