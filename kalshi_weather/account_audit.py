@@ -35,6 +35,23 @@ def _local_total(value, exchange, initial):
                                  and abs(value-exchange) <= D("2e-14"))
 
 
+def _local_fill_total(db, env, oid, value, exchange, initial):
+    if _local_total(value, exchange, initial):
+        return True
+    # Older multi-contract orders used SQLite SUM on REALs. Accept only the
+    # exact reproducible aggregate of the same receipts, never a nearby number.
+    # The caller separately verifies receipt identities, terms and signed totals.
+    if initial <= 1 or not 0 < exchange <= initial:
+        return False
+    params = (env, oid)
+    source = " FROM demo_fills WHERE trading_env=? AND order_id=?"
+    legacy = db.execute("SELECT SUM(COALESCE(count, 0.0))" + source, params).fetchone()[0]
+    if legacy is None or number(legacy) != number(value):
+        return False
+    rows = db.execute("SELECT count" + source, params)
+    return sum((number(r[0]) for r in rows), D(0)) == exchange
+
+
 def timestamp(value):
     t = datetime.fromisoformat(value)
     if t.tzinfo is None:
@@ -225,7 +242,8 @@ def compare(conn, env, evidence):
         check((l["market_ticker"],l["client_order_id"],l["side"])==
               (o["ticker"],o["client_order_id"],o["book_side"]) and
               (number(l["count"]),changes[oid][0] if oid in changes else number(l["price"])) == (total,limit) and
-              _local_total(l["fill_count"],filled,total) and _local_total(l["remaining_count"],rem,total),
+              _local_fill_total(conn, env, oid, l["fill_count"], filled, total) and
+              _local_total(l["remaining_count"],rem,total),
               "order_terms")
         for page in (o,resting[oid]) if oid in resting else (o,):
             check(all(_consistent_quantity(page,k) for k in ("initial_count","fill_count","remaining_count")),

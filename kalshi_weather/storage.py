@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -591,6 +592,19 @@ def _to_float(val: Any) -> float | None:
         return None
 
 
+class _QuantitySum:
+    """Sum the decimal receipt quantities before converting once to SQLite REAL."""
+
+    def __init__(self):
+        self.total = Decimal(0)
+
+    def step(self, quantity):
+        self.total += Decimal(str(quantity))
+
+    def finalize(self):
+        return float(self.total)
+
+
 class WeatherStorage:
     """SQLite storage manager with idempotent upserts for Stage 1 collection."""
 
@@ -603,6 +617,7 @@ class WeatherStorage:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_aggregate("quantity_sum", 1, _QuantitySum)
         self.conn.executescript(SCHEMA_SQL)
         self._ensure_migrations()
         self._guard_ledger_keys()
@@ -1989,7 +2004,7 @@ class WeatherStorage:
             """
             SELECT
                 order_id,
-                SUM(COALESCE(count, 0.0)) AS total_fill_count,
+                quantity_sum(COALESCE(count, 0.0)) AS total_fill_count,
                 SUM(COALESCE(count, 0.0) * COALESCE(yes_price, 1.0 - no_price, 0.0)) AS weighted_yes_sum,
                 SUM(COALESCE(fee_dollars, 0.0)) AS total_fees
             FROM demo_fills

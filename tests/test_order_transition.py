@@ -379,3 +379,39 @@ def test_pending_fill_does_not_cover_unrelated_cancellation(account):
     assert tuple(db.execute("SELECT COUNT(*), SUM(count) FROM demo_fills").fetchone()) == (1, .25)
     client.cancel_order.assert_not_called()
     client.create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["new", "legacy", "nearby", "different", "lost", "changed"])
+def test_multi_contract_expiry_requires_exact_receipts_across_scans(account, case):
+    trader, row, history, working = account
+    db = trader.storage.conn
+    db.execute("UPDATE demo_orders SET count=20,remaining_count=20")
+    trader.storage.create_order_intent(client_order_id="c", trading_env="demo", market_ticker=TK,
+        series_ticker=None, side="ask", price=.2, count=20, post_only=True, reduce_only=False,
+        intent_key="multi")
+    trader.storage.mark_order_intent_submitted("c", "o")
+    partial(trader, row)
+    client = trader.demo_client
+    fills = client.get_fills.return_value
+    fills[0]["count_fp"] = "2.00"
+    fills.append(dict(fills[0], fill_id="g", count_fp="14.13"))
+    client.get_positions.return_value[0]["position_fp"] = "-16.13"
+    row.update(initial_count_fp="20.00", fill_count_fp="16.13")
+    trader._reconcile_account()
+    assert trader._last_reconciliation_ok
+    legacy = db.execute("SELECT SUM(count) FROM demo_fills").fetchone()[0]
+    assert legacy != 16.13
+    if case == "new":
+        assert order(trader) == ("canceled", 16.13, 0)
+    else:
+        value = {"nearby": 16.129999999999995, "different": 16.12}.get(case, legacy)
+        db.execute("UPDATE demo_orders SET fill_count=?", (value,))
+        if case == "lost":
+            fills.pop()
+        elif case == "changed":
+            fills[0]["count_fp"], fills[1]["count_fp"] = "2.01", "14.12"
+    before = order(trader)
+    trader._reconcile_account()
+    assert trader._last_reconciliation_ok == (case in ("new", "legacy"))
+    assert order(trader) == before
+    client.create_order.assert_not_called()

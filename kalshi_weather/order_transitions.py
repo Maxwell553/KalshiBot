@@ -5,7 +5,7 @@ from decimal import Decimal as D
 from decimal import InvalidOperation
 
 from . import demo_cancellations
-from .account_audit import keyed, number, timestamp, _local_total
+from .account_audit import keyed, number, timestamp, _local_fill_total
 from .order_receipts import quantity, UncertainOrder
 from .order_changes import effective
 
@@ -250,7 +250,8 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None,
                     and not (intent["reduce_only"] and remaining), "Order conflicts with reserved intent")
         if oid in owned:
             require(prior and row.get("created_time") and (prior["status"] == "resting" or
-                    (_local_total(prior["fill_count"],filled,initial) and number(prior["remaining_count"]) == remaining)),
+                    (_local_fill_total(db, env, oid, prior["fill_count"], filled, initial) and
+                     number(prior["remaining_count"]) == remaining)),
                     "Terminal quantities differ from acknowledgement")
         require((tk, side, cid, initial, price) ==
                 (original["market_ticker"], original["side"], original["client_order_id"],
@@ -262,7 +263,9 @@ def verify(db, env, orders, working, fills, positions, settlements, *, now=None,
             or (row["status"] == "executed" and not remaining and filled == initial)),
             "Inconsistent terminal quantities")
         if prior:
-            require(number(prior["fill_count"]) <= filled+D("2e-14"), "Reported fill count decreased")
+            require(number(prior["fill_count"]) <= filled+D("2e-14") or
+                    _local_fill_total(db, env, oid, prior["fill_count"], filled, initial),
+                    "Reported fill count decreased")
             require(prior["status"] == "resting" or prior["status"] == row["status"],
                     "Previously terminal order changed")
         if oid in active:
