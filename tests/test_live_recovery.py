@@ -834,3 +834,147 @@ def test_cancellation_hint_only_covers_working_membership_until_confirmation():
     w.confirm(w.begin(), [dict(order_id="new", trade_id="f")])
     w.notify(dict(order_id="next", trade_id="g"))
     assert not w.covers({"old"}, working_set=True)
+
+
+def weather_runner(account):
+    """Use the temporary demo ledger and synthetic transport with the live scheduler."""
+    base, row, *_ = account
+    partial(base, row)
+    trader = object.__new__(LiveTrader)
+    trader.__dict__.update(vars(base))
+    trader._fill_wakeup = FillWakeup()
+    trader._scan_health = ExecutionHealth(trader.settings.db_path)
+    trader._weather_fills = 0
+    trader._refresh_highres_conus_forecasts = Mock()
+    trader._refresh_live_nws_forecasts = Mock()
+    trader._refresh_live_mos_bulletins = Mock()
+    return trader
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_private_fill_sync_does_not_wait_for_weather_or_reuse_account(account, outage):
+    from threading import Event, get_ident
+
+    trader = weather_runner(account)
+    wakeup = trader._fill_wakeup
+    main = get_ident()
+    synced = Event()
+    original = trader._reconcile_account
+    attempts = []
+
+    def sync():
+        attempts.append(get_ident())
+        result = original()
+        synced.set()
+        return result
+
+    def fetch():
+        assert get_ident() != main
+        wakeup.notify(dict(order_id="o", trade_id="f"))
+        assert synced.wait(timeout=3), "Weather request held up a private fill"
+        if outage:
+            raise httpx.ReadTimeout("station unavailable")
+        return ["report"]
+
+    def observations():
+        if outage:
+            with pytest.raises(httpx.ReadTimeout, match="station unavailable"):
+                trader._weather_read(fetch)
+        else:
+            assert trader._weather_read(fetch) == ["report"]
+        assert order(trader) == ("canceled", .25, 0)
+        assert trader._account_started is trader._account_session is None
+        assert read_execution(trader.settings.db_path)["phase"] == "scanning"
+
+    trader._refresh_live_asos_metars = observations
+    trader._reconcile_account = sync
+    trader._refresh_cycle_weather()
+    assert attempts == [main] and not wakeup.pending and trader._weather_fills == 1
+    assert trader._weather_pool is None
+    trader._refresh_live_nws_forecasts.assert_called_once()
+    # The normal post-weather account read must independently establish authority.
+    assert original()[4] == 0
+    assert trader.demo_client.get_balance.call_count == 2
+    assert trader.storage.conn.execute("SELECT count(*) FROM demo_fills").fetchone()[0] == 1
+    trader.demo_client.create_order.assert_not_called()
+    trader.demo_client.cancel_order.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["mismatch", "exception", "stop"])
+def test_weather_fill_sync_does_not_clear_unverified_hint_or_spin(account, monkeypatch, fault):
+    trader = weather_runner(account)
+    trader._fill_wakeup.notify(dict(order_id="o", trade_id="f"))
+    clock = Clock()
+    monkeypatch.setattr(live_trader, "time", clock)
+    trader.demo_client.get_positions.return_value = []
+    trader._stop_requested = fault == "stop"
+    trader._reconcile_account = Mock(wraps=trader._reconcile_account)
+    if fault == "exception":
+        trader._reconcile_account.side_effect = RuntimeError("disconnected")
+    trader._account_started = trader._account_session = None
+
+    def observations():
+        for step in range(10):
+            assert trader._weather_read(str, step) == str(step)
+            clock.sleep(.2)
+        assert trader._reconcile_account.call_count == (0 if fault == "stop" else 1)
+        clock.sleep(1.1)
+        trader._weather_read(str, 1)
+
+    trader._refresh_live_asos_metars = observations
+    trader._refresh_cycle_weather()
+    assert trader._reconcile_account.call_count == (0 if fault == "stop" else 2)
+    assert trader._fill_wakeup.pending and trader._weather_fills == 0
+    assert trader._account_started is trader._account_session is None
+    if fault != "stop":
+        assert not trader._last_reconciliation_ok
+    assert order(trader) == ("resting", 0, 1)
+    trader.demo_client.create_order.assert_not_called()
+    trader.demo_client.cancel_order.assert_not_called()
+
+
+def test_delayed_nws_batch_retains_weather_rows_after_mid_request_fill(account, monkeypatch):
+    from threading import Event, get_ident
+    from kalshi_weather import demo_trader
+
+    trader = weather_runner(account)
+    trader.storage.conn.execute("""
+        INSERT INTO station_mappings
+          (target_key, series_ticker, city_name, icao_station, latitude, settlement_source,
+           rules_excerpt, is_non_obvious_station, dst_lst_note, verified_at)
+        VALUES ('T', 'T', 'Test', 'KTST', 40, 'CLI', 'test', 0, 'LST', '2026-01-01T00:00:00Z')
+    """)
+    trader.storage.conn.commit()
+    report = [{"station_icao": "KTST"}]
+    for name in ("fetch_live_asos_metars", "fetch_live_nws_dsm_reports", "fetch_live_nws_cli_reports"):
+        monkeypatch.setattr(demo_trader, name, Mock(return_value=report))
+    monkeypatch.setattr(trader.storage, "upsert_nws_dsm_reports", Mock(return_value=1))
+    owner = get_ident()
+    stored = []
+    synced = Event()
+    original = trader._reconcile_account
+
+    def sync():
+        result = original()
+        synced.set()
+        return result
+
+    def slow_batch(stations, **kwargs):
+        trader._fill_wakeup.notify(dict(order_id="o", trade_id="f"))
+        if not synced.wait(3):
+            raise httpx.ReadTimeout("sync starved")
+        return [{"station_icao": stations[0], "temp_f": 41}]
+
+    def store(rows):
+        stored.append((get_ident(), rows))
+        return len(rows)
+
+    trader._reconcile_account = sync
+    monkeypatch.setattr(demo_trader, "fetch_live_nws_5min_observations", slow_batch)
+    monkeypatch.setattr(trader.storage, "insert_nws_observations", store)
+    trader._refresh_cycle_weather()
+    assert stored == [(owner, report), (owner, [{"station_icao": "KTST", "temp_f": 41}])]
+    assert order(trader) == ("canceled", .25, 0)
+    assert not trader._fill_wakeup.pending and trader._weather_fills == 1
+    trader.demo_client.create_order.assert_not_called()
+    trader.demo_client.cancel_order.assert_not_called()

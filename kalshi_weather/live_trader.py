@@ -12,6 +12,7 @@ Strictly isolated from `demo-trade` / `DemoTrader`:
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import ContextVar
 from dataclasses import asdict, replace
 import json
@@ -110,6 +111,23 @@ def assert_production_execution(settings: BotSettings, *, dry_run: bool = False)
                 raise SafetyViolationError("Production private key must be accessible only to its owner")
         except OSError as exc:
             raise SafetyViolationError("Could not verify production key permissions") from exc
+
+
+def _sync_fill_wakeup(trader, health) -> int:
+    """Persist confirmed fills without retaining authority to dispatch orders."""
+    wakeup = trader._fill_wakeup
+    health.publish("syncing", pending=True, fill_stream=wakeup.online.is_set())
+    try:
+        *_, count, _ = trader._reconcile_account()
+        logger.info("Fill wakeup reconciled=%s new=%d pending=%s",
+                    trader._last_reconciliation_ok, count, wakeup.pending)
+        return count
+    except Exception as exc:
+        trader._last_reconciliation_ok = False
+        logger.error("Fill sync failed (%s)", type(exc).__name__)
+        return 0
+    finally:
+        trader._account_session = trader._account_started = None
 
 
 class LiveTrader(DemoTrader):
@@ -492,7 +510,9 @@ class LiveTrader(DemoTrader):
                 self._live_close_by_ticker[str(row["ticker"])] = str(row["close_time"])
         except Exception as exc:
             logger.warning("Failed loading market close times for deadman expiry: %s", exc)
+        self._weather_fills = 0
         summary = super().run_cycle()
+        summary.fills_reconciled += self._weather_fills
         self._record_live_activity(summary)
         if not self._last_reconciliation_ok:
             self._send_alert(
@@ -552,6 +572,38 @@ class LiveTrader(DemoTrader):
             return "skipped"
         return None
 
+    def _refresh_cycle_weather(self) -> None:
+        if getattr(self, "_scan_health", None) is None or not self._fill_wakeup:
+            return super()._refresh_cycle_weather()
+        # A single worker keeps the original ordering, pacing and timeouts.
+        # Join before the normal full account read, even on a weather error.
+        self._weather_sync_at = 0.
+        self._weather_backoff = 3.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="weather-read") as pool:
+            self._weather_pool = pool
+            try:
+                super()._refresh_cycle_weather()
+            finally:
+                self._weather_pool = None
+
+    def _weather_read(self, fetch, /, *args, **kwargs):
+        pool = getattr(self, "_weather_pool", None)
+        if pool is None:
+            return super()._weather_read(fetch, *args, **kwargs)
+        future = pool.submit(fetch, *args, **kwargs)
+        wakeup = self._fill_wakeup
+        while True:
+            if wakeup.pending and not self._stop_requested and time.monotonic() >= self._weather_sync_at:
+                self._weather_fills += _sync_fill_wakeup(self, self._scan_health)
+                self._weather_sync_at = time.monotonic() + (self._weather_backoff if wakeup.pending else .5)
+                self._weather_backoff = min(60., self._weather_backoff * 2) if wakeup.pending else 3.
+                self._scan_health.publish("scanning", pending=wakeup.pending,
+                                          reconciled=self._last_reconciliation_ok,
+                                          fill_stream=wakeup.online.is_set())
+            if future.done():
+                return future.result()
+            wait([future], timeout=.25)
+
     def _wait_for_scan(self, delay, health):
         """Serialize fill reconciliation with trading. Never submit on a wakeup."""
         wakeup = self._fill_wakeup
@@ -583,15 +635,7 @@ class LiveTrader(DemoTrader):
                     last_check = time.monotonic()
                 if wakeup.pending and now >= sync_at and not self._stop_requested:
                     retry_pending = False
-                    health.publish("syncing", pending=True, fill_stream=wakeup.online.is_set())
-                    try:
-                        *_, count, _ = self._reconcile_account()
-                        logger.info("Fill wakeup reconciled=%s new=%d pending=%s",
-                                    self._last_reconciliation_ok, count, wakeup.pending)
-                    except Exception as exc:
-                        self._last_reconciliation_ok = False
-                        logger.error("Fill sync failed (%s)", type(exc).__name__)
-                    self._account_session = self._account_started = None
+                    _sync_fill_wakeup(self, health)
                     last_check = time.monotonic()
                     sync_at = last_check + (backoff if wakeup.pending else .5)
                     backoff = min(60., backoff * 2) if wakeup.pending else 3.

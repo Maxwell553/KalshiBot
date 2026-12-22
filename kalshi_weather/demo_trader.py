@@ -1391,7 +1391,8 @@ class DemoTrader:
                                         budget=getattr(self, "read_budget", None),
                                         timeout_seconds=3, max_retries=0) as http,
                   OpenMeteoEnsembleClient(http_client=http) as om):
-                batch = om.fetch_highres_conus_batch(
+                batch = self._weather_read(
+                    om.fetch_highres_conus_batch,
                     stations=stations, forecast_days=3, include_hourly=True
                 )
             if not any(batch.values()):
@@ -1448,14 +1449,14 @@ class DemoTrader:
         try:
             budget = getattr(self, "read_budget", None)
             options = {"budget": budget} if budget else {}
-            obs = fetch_live_asos_metars(icaos, hours=6, timeout_seconds=10.0, **options)
+            obs = self._weather_read(fetch_live_asos_metars, icaos, hours=6, timeout_seconds=10.0, **options)
             if not obs:
                 logger.warning(
                     "Live 0.1°C ASOS METAR refresh returned 0 observations across %d stations; retrying once.",
                     len(icaos),
                 )
                 time.sleep(0.35)
-                obs = fetch_live_asos_metars(icaos, hours=6, timeout_seconds=10.0, **options)
+                obs = self._weather_read(fetch_live_asos_metars, icaos, hours=6, timeout_seconds=10.0, **options)
             stored = 0
             if obs:
                 stored = self.storage.insert_nws_observations(obs)
@@ -1484,8 +1485,8 @@ class DemoTrader:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 fut_dsm = pool.submit(summaries, fetch_live_nws_dsm_reports, "DSM")
                 fut_cli = pool.submit(summaries, fetch_live_nws_cli_reports, "CLI")
-                dsm_rows = fut_dsm.result()
-                cli_rows = fut_cli.result()
+                dsm_rows = self._weather_read(fut_dsm.result)
+                cli_rows = self._weather_read(fut_cli.result)
             if not dsm_rows:
                 logger.warning(
                     "Live NWS DSM refresh returned 0 bulletins; keeping previously stored DSM rows."
@@ -1530,7 +1531,8 @@ class DemoTrader:
             if last_5m <= 0.0 or (now_m - last_5m) >= 90.0:
                 failures_5m: dict[str, str] = {}
                 try:
-                    obs_5m = fetch_live_nws_5min_observations(
+                    obs_5m = self._weather_read(
+                        fetch_live_nws_5min_observations,
                         icaos,
                         limit=6,
                         # NWS routinely exceeds 4s around the top of the hour, when
@@ -1648,7 +1650,9 @@ class DemoTrader:
                     hourly_url = st.get("nws_forecast_hourly_url")
                     if (not daily_url or not hourly_url) and st.get("latitude") is not None:
                         try:
-                            pt = nws.get_point_metadata(float(st["latitude"]), float(st["longitude"]))
+                            pt = self._weather_read(
+                                nws.get_point_metadata, float(st["latitude"]), float(st["longitude"])
+                            )
                             daily_url = daily_url or pt.get("forecast_url")
                             hourly_url = hourly_url or pt.get("forecast_hourly_url")
                         except Exception as exc:
@@ -1658,7 +1662,7 @@ class DemoTrader:
                         if not url:
                             continue
                         try:
-                            fc = nws.get_forecast_periods(str(url), forecast_type=ftype)
+                            fc = self._weather_read(nws.get_forecast_periods, str(url), forecast_type=ftype)
                             stored += self.storage.insert_nws_forecasts(
                                 station_icao=icao,
                                 grid_id=st.get("nws_grid_id"),
@@ -1686,7 +1690,8 @@ class DemoTrader:
         if not icaos:
             return 0
         try:
-            mos_rows = fetch_live_mos_bulletins(
+            mos_rows = self._weather_read(
+                fetch_live_mos_bulletins,
                 icaos, models=("NBS", "GFS", "LAV"), timeout_seconds=12.0,
                 budget=getattr(self, "read_budget", None),
             )
@@ -3286,6 +3291,10 @@ class DemoTrader:
         needed = int(covered) + 1
         return (0 < unit_cost < 1 and needed <= min(int(abs(qty)), max_contracts)
                 and needed * unit_cost <= room + 1e-9)
+
+    def _weather_read(self, fetch, /, *args, **kwargs):
+        """Only network calls belong here. Keep storage on the trading thread."""
+        return fetch(*args, **kwargs)
 
     def _refresh_cycle_weather(self) -> None:
         """Report actual main-thread progress without advancing the last completed scan."""
