@@ -71,6 +71,15 @@ class ReadBudget:
                     slot[1] = ready + .08
             time.sleep(delay)
 
+    def balance_received(self):
+        """Protect the one-per-second bucket when network latency eats the start margin."""
+        earliest = time.time() + 1.
+        with self._slot("balance") as (slot, _):
+            if earliest > slot[0]:
+                slot[0] = earliest
+                if slot[1] > 0:
+                    slot[1] = max(slot[1], earliest + .08)
+
     def defer(self, bucket, seconds):
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError('Invalid backoff')

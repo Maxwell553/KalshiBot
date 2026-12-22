@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import logging
 import math
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
@@ -52,6 +53,21 @@ from kalshi_weather.safety import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _throttled_read_delay(headers, attempt: int, *, market_page: bool) -> float:
+    """Back off on signed GETs even when a batch omits its bucket reading."""
+    # Keep the last market-page retry within its five-second budget.
+    floor = min(5. if market_page else 10., 1.5 * 2 ** (attempt - 1))
+    try:
+        reset = float(headers.get("X-RateLimit-Reset", ""))
+    except (TypeError, ValueError, OverflowError):
+        reset = 0.
+    # This hint is seconds until full. An invalid or epoch-sized hint
+    # must not freeze the shared reader schedule. Retry-After still wins.
+    if math.isfinite(reset) and 0 < reset <= 10:
+        floor = max(floor, reset)
+    return retry_delay(headers, floor)
 
 
 def load_private_key(pem_path: Path | str) -> Ed25519PrivateKey | RSAPrivateKey:
@@ -268,28 +284,33 @@ class KalshiDemoClient:
                 **({"timeout": self.live_read_timeout}
                    if m_up == "GET" and self.live_read_timeout is not None else {}),
             )
-            if fill_page and self.budget and resp.status_code == 429:
-                cooldown = retry_delay(resp.headers, 1.5 * attempt)
-                self.budget.defer("fills", cooldown)
-                if self.budget.role == "chart":
-                    raise YieldRead("Chart fill read deferred")
-                if cooldown > 3:
-                    resp.raise_for_status()
-            if market_page and self.budget and resp.status_code == 429:
-                cooldown = retry_delay(resp.headers, 1.5 * attempt)
-                self.budget.defer("signed-markets", cooldown)
-                if cooldown > 5:
-                    resp.raise_for_status()
-            if balance and self.budget and resp.status_code == 429:
-                cooldown = retry_delay(resp.headers, 1.5 * attempt)
-                self.budget.defer("balance", cooldown)
-                if self.budget.role == "chart":
-                    raise YieldRead("Chart deferred after throttling")
-                if cooldown > 10:
-                    resp.raise_for_status()
+            if (balance and self.budget and resp.is_success
+                    and time.monotonic() - self._last_req_mono > .10):
+                # The initial reservation is still valid if this optional
+                # extension contends. Do not discard a fresh account read.
+                try:
+                    self.budget.balance_received()
+                except sqlite3.Error:
+                    logger.warning("Balance pacing extension unavailable. Initial reservation retained.")
+            wait_s = None
+            if m_up == "GET" and resp.status_code == 429:
+                wait_s = _throttled_read_delay(resp.headers, attempt, market_page=market_page)
+                if self.budget and (fill_page or market_page or balance):
+                    if fill_page:
+                        bucket, limit = "fills", 3
+                    elif market_page:
+                        bucket, limit = "signed-markets", 5
+                    else:
+                        bucket, limit = "balance", 10
+                    self.budget.defer(bucket, wait_s)
+                    if self.budget.role == "chart":
+                        raise YieldRead("Chart deferred after throttling")
+                    if wait_s > limit:
+                        resp.raise_for_status()
             retry_codes = (429, 502, 504) if m_up in ("GET", "DELETE") else (429,)
             if resp.status_code in retry_codes and attempt < max_attempts:
-                wait_s = retry_delay(resp.headers, 1.5 * attempt)
+                if wait_s is None:
+                    wait_s = retry_delay(resp.headers, 1.5 * attempt)
                 # A long server hold exceeds this request's retry budget.
                 # Surface the failure instead of sending an early retry.
                 if wait_s > 10:
