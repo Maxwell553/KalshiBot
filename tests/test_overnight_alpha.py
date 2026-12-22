@@ -184,3 +184,22 @@ def test_depth_requires_two_usable_sizes(size):
     for key in ("bid_size", "ask_size"):
         entry = filtered_entry("spread_depth", **{key: size})
         assert entry.action == "SKIP" and "depth" in entry.reason
+
+
+@pytest.mark.parametrize("constraint", ["market/region/cash headroom", "open-cap headroom"])
+@pytest.mark.parametrize("room, fit", [(.56, 3), (.14, 0)])
+def test_passive_skip_log_separates_capacity_and_overnight_minimum(caplog, constraint, room, fit):
+    mode = "PASSIVE-TP-RW"
+    assert DemoTrader._passive_contracts_that_fit(room, .15) == fit
+    assert not DemoTrader._passive_exit_worth_quoting(
+        tp_mode=mode, tp_qty=fit, expected_exit_val=.85, overnight=True)
+    with caplog.at_level("INFO", logger="kalshi_weather.demo_trader"):
+        DemoTrader._log_passive_capacity_skip(mode, "TEST", constraint, room, .15, fit, .85)
+    assert constraint in caplog.text
+    if fit:
+        assert "fits 3 at $0.15" in caplog.text
+        assert "below overnight take-profit minimum (expected proceeds $2.55)" in caplog.text
+        assert "cannot fit" not in caplog.text
+    else:
+        assert "cannot fit 1 contract at $0.15" in caplog.text
+        assert "overnight" not in caplog.text

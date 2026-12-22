@@ -2827,6 +2827,20 @@ class DemoTrader:
         return tp_qty >= 1
 
     @staticmethod
+    def _log_passive_capacity_skip(mode, ticker, constraint, room, cost, fit_qty, exit_value):
+        if fit_qty < 1:
+            logger.info(
+                "Skipped %s close on %s: %s $%.2f cannot fit 1 contract at $%.2f",
+                mode, ticker, constraint, room, cost,
+            )
+        else:
+            logger.info(
+                "Skipped %s close on %s: %s $%.2f fits %d at $%.2f, "
+                "below overnight take-profit minimum (expected proceeds $%.2f)",
+                mode, ticker, constraint, room, fit_qty, cost, fit_qty * exit_value,
+            )
+
+    @staticmethod
     def _passive_close_leaves_unquoted_inventory(
         *,
         covered_qty: float,
@@ -4553,12 +4567,9 @@ class DemoTrader:
                             tp_qty = fit_qty
                             tp_risk = tp_qty * tp_cost_pc
                         else:
-                            logger.info(
-                                "Skipped %s close on %s: market/region/cash headroom $%.2f cannot fit 1 contract at $%.2f",
-                                tp_mode,
-                                tk,
-                                tp_avail,
-                                tp_cost_pc,
+                            self._log_passive_capacity_skip(
+                                tp_mode, tk, "market/region/cash headroom", tp_avail,
+                                tp_cost_pc, fit_qty, expected_exit_val,
                             )
                             continue
                     tp_avail = min(tp_avail, tp_rem_total)
@@ -4657,12 +4668,9 @@ class DemoTrader:
                             tp_qty = fit_qty
                             tp_risk = tp_qty * tp_cost_pc
                         else:
-                            logger.info(
-                                "Skipped %s close on %s: open-cap headroom $%.2f cannot fit 1 contract at $%.2f",
-                                tp_mode,
-                                tk,
-                                tp_avail,
-                                tp_cost_pc,
+                            self._log_passive_capacity_skip(
+                                tp_mode, tk, "open-cap headroom", tp_avail,
+                                tp_cost_pc, fit_qty, expected_exit_val,
                             )
                             continue
                     if self._fill_wakeup and self._fill_wakeup.pending:
