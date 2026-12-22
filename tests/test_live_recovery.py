@@ -978,3 +978,77 @@ def test_delayed_nws_batch_retains_weather_rows_after_mid_request_fill(account, 
     assert not trader._fill_wakeup.pending and trader._weather_fills == 1
     trader.demo_client.create_order.assert_not_called()
     trader.demo_client.cancel_order.assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "first_read", "replayed_hint", "unmatched_before_retry", "second_fill",
+    "second_gap", "second_receipted", "bad_history", "one_read",
+])
+def test_fill_fence_tracks_the_snapshot_that_was_actually_kept(account, monkeypatch, case):
+    from kalshi_weather import demo_trader
+    from kalshi_weather.kalshi_demo import DemoBalance
+
+    trader, row, _, working = account
+    trader._full_strategy = True
+    trader._fill_wakeup = wakeup = FillWakeup()
+    partial(trader, row)
+    client = trader.demo_client
+    if case != "one_read":
+        working.append(dict(row, status="resting", remaining_count_fp="1", fill_count_fp="0"))
+    clock = Clock()
+    monkeypatch.setattr(demo_trader, "time", clock)
+    first = dict(order_id="o", trade_id="f")
+    second = dict(order_id="o", trade_id="g")
+    client.get_balance.side_effect = [DemoBalance(100., 0., 0), DemoBalance(99.80, .2, 0)]
+
+    def read_fills(**kwargs):
+        # An alert after the working-order GET means the earlier cash read
+        # might be stale even if all other responses already match.
+        if client.get_fills.call_count == 1:
+            wakeup.notify(first)
+        elif case == "replayed_hint":
+            wakeup.notify(first)
+        elif case == "second_fill":
+            wakeup.notify(second)
+        elif case == "second_gap":
+            subscribe(wakeup)
+        elif case == "second_receipted":
+            # The second alert races its own balance read. Both receipts are
+            # present, but the second one may not yet be reflected in cash.
+            wakeup.notify(second)
+        return client.get_fills.return_value
+
+    def between_reads(delay):
+        assert delay == .5 and wakeup.pending
+        assert order(trader) == ("resting", 0, 1)
+        assert not trader.storage.conn.execute("SELECT 1 FROM demo_fills").fetchall()
+        working.clear()
+        if case == "unmatched_before_retry":
+            wakeup.notify(second)
+        if case == "bad_history":
+            row["maker_fees_dollars"] = "1"
+        if case == "second_receipted":
+            row["fill_count_fp"] = ".5"
+            client.get_positions.return_value[0]["position_fp"] = "-.5"
+            client.get_fills.return_value.append(dict(client.get_fills.return_value[0], fill_id="g"))
+
+    clock.sleep = between_reads
+    client.get_fills.side_effect = read_fills
+    result = trader._reconcile_account()
+    accepted = case in ("first_read", "replayed_hint")
+    assert wakeup.pending is not accepted
+    assert trader._last_reconciliation_ok == (case != "bad_history")
+    if accepted:
+        assert trader._account_session is client.trading_session and result[0] == 99.80
+    else:
+        assert trader._account_session is None
+    reads = 1 if case == "one_read" else 2
+    for read in (client.is_trading_active, client.get_balance, client.get_positions,
+                 client.get_fills, client.get_settlements):
+        assert read.call_count == reads
+    assert client.list_orders.call_count == 2 * reads
+    expected = {"bad_history": 0, "second_receipted": 2}.get(case, 1)
+    for table in ("demo_fills", "live_fill_markouts"):
+        assert trader.storage.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == expected
+    client.create_order.assert_not_called()
+    client.cancel_order.assert_not_called()

@@ -1136,7 +1136,6 @@ class DemoTrader:
         guard = getattr(self, "ws_supervisor", None)
         epoch = guard.protection.account_epoch() if guard else None
         wakeup = getattr(self, "_fill_wakeup", None)
-        fill_token = wakeup.begin() if wakeup else None
         try:
             waiting = order_transitions.awaiting_account(self.storage.conn, self._trading_env)
             recovering = any(not i["post_only"] for i in
@@ -1146,6 +1145,10 @@ class DemoTrader:
             can_refresh = bool(getattr(self, "_full_strategy", False) and wakeup)
             required_settlements = {}
             for attempt in range(2):
+                # Fence the complete read we actually keep, before its balance GET.
+                # Never acknowledge hints absent from verified history or let an
+                # event during this attempt authorize trading on earlier cash.
+                fill_token = wakeup.begin() if wakeup else None
                 session, started, bal, positions, resting_orders, fills_raw, settlements_raw = self._read_account_snapshot()
                 if not all(isinstance(rows, list) for rows in
                            (positions, resting_orders, fills_raw, settlements_raw)):
